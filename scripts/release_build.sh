@@ -136,7 +136,7 @@ ensure_work_dir() {
 sha256_of() { sha256sum -- "$1" | awk '{print $1}'; }
 
 # ═══ 0. 参数 ═════════════════════════════════════════════════════════════════
-VERSION_NAME=""; ALLOW_DIRTY=0; PUBLISH=0; PUBLISH_ONLY=0
+VERSION_NAME=""; ALLOW_DIRTY=0; PUBLISH=0; PUBLISH_ONLY=0; REARCHIVE=0
 while (( $# )); do
   case "$1" in
     --allow-dirty) ALLOW_DIRTY=1 ;;
@@ -266,9 +266,16 @@ for t in $TAG_LISTING; do
     || fail "tag $t 对应版本 $v 不在版本历史基线中（fail-closed，单调性证据链断裂）"
 done
 if [[ -n "$BEST_VER" ]]; then
-  [[ "$(printf '%s\n%s\n' "$BEST_VER" "$VERSION_NAME" | sort -V | tail -1)" == "$VERSION_NAME" && "$VERSION_NAME" != "$BEST_VER" ]] \
-    || fail "版本回退/重复: 候选 $VERSION_NAME 不大于基线最高 $BEST_VER（versionCode 会不再单调）"
-  log "基线最高版本: $BEST_VER（versionCode $BEST_CODE）"
+  if [[ "$VERSION_NAME" == "$BEST_VER" ]]; then
+    # 同版本只在"从未发布"时允许重新归档：上面已保证 tag 本地/远端均不存在；版本历史不重复追加（第 11 节）
+    grep -qE "^[0-9]+[[:space:]]+$VERSION_NAME([[:space:]]|$)" "$HISTORY_FILE" || fail "版本历史缺少 $VERSION_NAME 的基线行，无法判定同版本重归档"
+    REARCHIVE=1
+    log "版本 $VERSION_NAME 已在历史基线中（versionCode $BEST_CODE）：本次为未发布版本的重新归档（tag 本地/远端均不存在）"
+  else
+    [[ "$(printf '%s\n%s\n' "$BEST_VER" "$VERSION_NAME" | sort -V | tail -1)" == "$VERSION_NAME" ]] \
+      || fail "版本回退/重复: 候选 $VERSION_NAME 不大于基线最高 $BEST_VER（versionCode 会不再单调）"
+    log "基线最高版本: $BEST_VER（versionCode $BEST_CODE）"
+  fi
 else
   log "首版发版（无历史基线）"
 fi
@@ -289,6 +296,7 @@ if [[ -z "${NOTES//[[:space:]]/}" ]]; then
 fi
 fi  # ! PUBLISH_ONLY（第 6–7 节结束）
 
+if (( ! PUBLISH_ONLY )); then   # --publish-only 不构建、不归档：只校验既有 tag/归档并发布（第 12 节）
 # ═══ 8. 构建 + 完整验证门禁 ═══════════════════════════════════════════════════
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 EVIDENCE_DIR="$EVIDENCE_ROOT/$STAMP-$VERSION_NAME"
@@ -338,7 +346,9 @@ if (( ALLOW_DIRTY )); then OUT_APK="$REPO_ROOT/app/build/outputs/apk/release/app
 APK_VER=$(apk_field versionName "$OUT_APK"); APK_CODE=$(apk_field versionCode "$OUT_APK")
 [[ "$APK_VER" == "$VERSION_NAME" ]] || fail "产物 versionName '$APK_VER' ≠ 请求 '$VERSION_NAME'（fallback 产物不可发出）"
 [[ "$APK_CODE" =~ ^[0-9]+$ ]] || fail "无法读取产物 versionCode"
-(( APK_CODE > BEST_CODE )) || fail "产物 versionCode $APK_CODE 不大于基线最高 $BEST_CODE（回退）"
+if (( APK_CODE <= BEST_CODE )); then
+  (( REARCHIVE )) && [[ "$APK_CODE" == "$BEST_CODE" ]] || fail "产物 versionCode $APK_CODE 不大于基线最高 $BEST_CODE（回退）"
+fi
 APK_SHA=$(sha256_of "$OUT_APK")
 log "产物: versionName=$APK_VER versionCode=$APK_CODE sha256=$APK_SHA"
 "$ASSERT_SCRIPT" "$OUT_APK" "$VERSION_NAME" "$APK_CODE" "$PINNED_CERT_SHA256" "arm64-v8a" || fail "APK 断言未通过"
@@ -364,12 +374,12 @@ atomic_place() {  # atomic_place <src> <dst>：目标存在即失败（排他创
 }
 mkdir -p "$RELEASE_DIR"
 log "归档 $APK_NAME"
-TX_ARCHIVED+=("$RELEASE_DIR/$APK_NAME")
 atomic_place "$OUT_APK" "$RELEASE_DIR/$APK_NAME"
+TX_ARCHIVED+=("$RELEASE_DIR/$APK_NAME")   # 仅在挂牌成功后登记，回滚才不会误删既有归档
 log "归档 $NOTES_NAME"
 printf '%s\n' "$NOTES" > "$WORK_DIR/$NOTES_NAME"
-TX_ARCHIVED+=("$RELEASE_DIR/$NOTES_NAME")
 atomic_place "$WORK_DIR/$NOTES_NAME" "$RELEASE_DIR/$NOTES_NAME"
+TX_ARCHIVED+=("$RELEASE_DIR/$NOTES_NAME")
 [[ "$(sha256_of "$RELEASE_DIR/$APK_NAME")" == "$APK_SHA" ]] || fail "归档后 APK 字节与断言时不一致"
 # 闭窗前复核：主工作树仍干净且 HEAD 仍为 S（归档期间外部改动则中止）
 [[ "$(git rev-parse HEAD)" == "$S_COMMIT" && -z "$(git status --porcelain)" ]] || fail "归档期间 HEAD/工作树被外部改动，中止"
@@ -385,10 +395,16 @@ pass "release/ 就绪: $(ls "$RELEASE_DIR" | tr '\n' ' ')"
 
 # ═══ 11. 版本历史 + 基线 commit + annotated tag（来源证明）═════════════════════════════════════
 log "版本历史基线 + commit"
-printf '%s %s\n' "$APK_CODE" "$VERSION_NAME" >> "$HISTORY_FILE"
-[[ "$(tail -1 "$HISTORY_FILE")" == "$APK_CODE $VERSION_NAME" ]] || fail "版本历史追加后校验失败"
-git add -- scripts/release-version-history.txt
-git commit -q -m "chore(release): record versionCode $APK_CODE for $VERSION_NAME" || fail "版本历史基线 commit 失败（检查 git user.name/user.email）"
+if (( REARCHIVE )); then
+  grep -qE "^$APK_CODE[[:space:]]+$VERSION_NAME([[:space:]]|$)" "$HISTORY_FILE" || fail "同版本重归档：历史基线行 '$APK_CODE $VERSION_NAME' 缺失/不一致"
+  git commit -q --allow-empty -m "chore(release): record versionCode $APK_CODE for $VERSION_NAME (re-archive)" \
+    || fail "版本历史基线 commit 失败（检查 git user.name/user.email）"
+else
+  printf '%s %s\n' "$APK_CODE" "$VERSION_NAME" >> "$HISTORY_FILE"
+  [[ "$(tail -1 "$HISTORY_FILE")" == "$APK_CODE $VERSION_NAME" ]] || fail "版本历史追加后校验失败"
+  git add -- scripts/release-version-history.txt
+  git commit -q -m "chore(release): record versionCode $APK_CODE for $VERSION_NAME" || fail "版本历史基线 commit 失败（检查 git user.name/user.email）"
+fi
 TX_COMMIT=$(git rev-parse HEAD); TX_COMMIT_PARENT=$(git rev-parse HEAD~1)
 [[ "$TX_COMMIT_PARENT" == "$S_COMMIT" ]] || fail "基线 commit 父提交 ≠ S（HEAD 在 commit 时被推进）"
 [[ -z "$(git status --porcelain)" ]] || fail "基线 commit 后工作树不干净"
@@ -425,6 +441,8 @@ if (( ! PUBLISH )); then
   echo; pass "完成: $RELEASE_DIR/$APK_NAME  tag $TAG_NAME（未发布；对外发布用 --publish-only）"; exit 0
 fi
 
+fi  # ! PUBLISH_ONLY（第 8–11 节结束）
+
 # ═══ 12. 对外发布（Gitea）：push 固定 OID → release → 只传 APK → 对账 ═════════════════════════
 if (( PUBLISH_ONLY )); then
   log "--publish-only：校验 HEAD 对应 tag 与归档完整（不构建）"
@@ -432,6 +450,7 @@ if (( PUBLISH_ONLY )); then
   TX_TAG="$TAG_NAME"
   TX_TAG_OBJ=$(git rev-parse -q --verify "refs/tags/$TAG_NAME") || fail "本地 tag $TAG_NAME 不存在"
   TX_TAG_COMMIT=$(git rev-parse "$TX_TAG^{commit}")
+  TX_COMMIT_PARENT=$(git rev-parse "$TX_TAG_COMMIT~1")
   if [[ "$TX_TAG_COMMIT" != "$TX_COMMIT" ]]; then
     # 允许 tag 之后仅有不影响产物的提交（scripts/、docs/、根目录 *.md）；其余情况拒绝，避免发布的 APK 与 main 顶端产品源码不一致
     git merge-base --is-ancestor "$TX_TAG_COMMIT" "$TX_COMMIT" || fail "tag $TX_TAG 不是 HEAD 的祖先"
