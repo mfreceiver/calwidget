@@ -6,3 +6,4 @@
 #
 # versionCode 公式的唯一来源是 app/build.gradle.kts（major*10000 + minor*100 + patch），脚本不镜像公式，
 # 一律从已构建产物的 manifest 读取后与这里的最大值比对。
+100 0.1.0
