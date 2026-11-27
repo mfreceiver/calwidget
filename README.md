@@ -43,4 +43,5 @@
 - `M7`（综合验收与 Release 打包）已完成：全量门禁（`:core:test` 357 / `:app:testDebugUnitTest` 51 / lint 0 问题）、R8 release 产物通过
   `scripts/release_assert_apk.sh`（包名 `cn.vectory.calwidget`、仅 `arm64-v8a`、统一共享密钥签名）、`emulator-5554` + 本机 Radicale 实测：发现日历、首同步、
   编辑 PUT 走原 href、快捷创建 PUT、403 后全量对账、挂件渲染与点击、提醒通知与稍后提醒。
-- 下一步：用户在 HyperOS 4 真机验收（见 [docs/TODO.md](docs/TODO.md)），验收通过后在同一提交中删除 `scripts/release-blockers.txt` 阻断行并发版。
+- `v0.1.0` 已发布（2026-11-28）：`scripts/release_build.sh 0.1.0` 独立检出构建 + 全量门禁 + `release_assert_apk.sh` 断言 → `release/CalWidget-0.1.0.apk`（`arm64-v8a`，统一共享密钥签名）→ annotated tag `v0.1.0` → `--publish-only` 推送并创建 Gitea release（仅上传 APK，已对账）。
+- 下一步：按 [docs/TODO.md](docs/TODO.md) 在 HyperOS 4 真机上验收 v0.1.0 并处理遗留项。
