@@ -479,7 +479,7 @@ pass "远端 main 与 tag $TAG_NAME 均指向 $TX_COMMIT"
 
 ensure_work_dir
 # 凭据先于任何 API 写获取：禁交互、15s 超时；口令只经 curl -K - 配置流，绝不进 argv/环境
-CRED="$(printf 'protocol=https\nhost=%s\n\n' "$CALW_GITEA_HOST" | timeout 15 git credential fill </dev/null 2>/dev/null)" \
+CRED="$(printf 'protocol=https\nhost=%s\n\n' "$CALW_GITEA_HOST" | GIT_TERMINAL_PROMPT=0 timeout 15 git credential fill 2>/dev/null)" \
   || fail "Gitea 凭据缺失/超时（git credential fill 15s 内未非交互返回 $CALW_GITEA_HOST 凭据）"
 G_USER=$(sed -nE 's/^username=(.*)$/\1/p' <<< "$CRED"); G_PASS=$(sed -nE 's/^password=(.*)$/\1/p' <<< "$CRED")
 [[ -n "$G_USER" && -n "$G_PASS" ]] || fail "Gitea 凭据不完整"
