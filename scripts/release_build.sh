@@ -474,8 +474,8 @@ timeout 120 git push origin "$TX_TAG_OBJ:refs/tags/$TAG_NAME" || fail "git push 
 REMOTE_MAIN=$(timeout 30 git ls-remote origin refs/heads/main 2>/dev/null | awk '{print $1}') || fail "发布后远端 main 查询失败"
 [[ "$REMOTE_MAIN" == "$TX_COMMIT" ]] || fail "远端 main=$REMOTE_MAIN ≠ $TX_COMMIT"
 REMOTE_TAG=$(timeout 30 git ls-remote --tags origin "refs/tags/$TAG_NAME^{}" 2>/dev/null | awk '{print $1}') || fail "发布后远端 tag 查询失败"
-[[ "$REMOTE_TAG" == "$TX_COMMIT" ]] || fail "远端 tag $TAG_NAME（解引用）=$REMOTE_TAG ≠ $TX_COMMIT"
-pass "远端 main 与 tag $TAG_NAME 均指向 $TX_COMMIT"
+[[ "$REMOTE_TAG" == "$TX_TAG_COMMIT" ]] || fail "远端 tag $TAG_NAME（解引用）=$REMOTE_TAG ≠ $TX_TAG_COMMIT"
+pass "远端 main=$TX_COMMIT，tag $TAG_NAME → $TX_TAG_COMMIT"
 
 ensure_work_dir
 # 凭据先于任何 API 写获取：禁交互、15s 超时；口令只经 curl -K - 配置流，绝不进 argv/环境
