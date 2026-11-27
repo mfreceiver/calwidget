@@ -1,0 +1,110 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- CalDAV 双向同步（release_assert_apk.sh 要求必须声明） -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- WorkManager 周期同步需网络约束 -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <!-- M6：本地提醒与挂件 -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <uses-permission android:name="android.permission.USE_EXACT_ALARM" tools:node="remove" />
+
+    <!--
+      M0：仅声明启动 Activity 所需最小内容。
+      allowBackup=false + dataExtractionRules 全排除：CalDAV 凭据仅存于 Android Keystore 加密的 EncryptedSharedPreferences，
+      备份/还原到其他设备后密文无法解密，因此整体禁止自动备份。
+    -->
+    <application
+        android:name=".CalWidgetApplication"
+        android:allowBackup="false"
+        android:networkSecurityConfig="@xml/network_security_config"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.CalWidget.Starting">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- 挂件「+」/ 空白：快捷创建悬浮卡片 -->
+        <activity
+            android:name=".widget.WidgetQuickCreateActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:launchMode="singleInstance"
+            android:theme="@style/Theme.CalWidget.FloatingCard"
+            android:windowSoftInputMode="adjustResize" />
+
+        <!-- 挂件行 / 通知：只读查看卡片 -->
+        <activity
+            android:name=".widget.WidgetEventDetailActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:theme="@style/Theme.CalWidget.FloatingCard" />
+
+        <!-- 2×2 / 2×3 桌面挂件 -->
+        <receiver
+            android:name=".widget.Widget2x2Receiver"
+            android:exported="false"
+            android:label="@string/widget_label_2x2">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/calwidget_2x2_info" />
+        </receiver>
+        <receiver
+            android:name=".widget.Widget2x3Receiver"
+            android:exported="false"
+            android:label="@string/widget_label_2x3">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/calwidget_2x3_info" />
+        </receiver>
+
+        <!-- 挂件定时重绘（下一条日程结束 / 下一个 0 点） -->
+        <receiver
+            android:name=".widget.WidgetRerenderReceiver"
+            android:exported="false" />
+
+        <!-- 提醒触发 / 稍后提醒 -->
+        <receiver
+            android:name=".reminder.ReminderReceiver"
+            android:exported="false" />
+
+        <!-- 开机 / 时间·时区变化 / 精确闹钟权限变化 / 应用更新 -->
+        <receiver
+            android:name=".reminder.BootAndTimeReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+                <action android:name="android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED" />
+            </intent-filter>
+        </receiver>
+    </application>
+
+</manifest>

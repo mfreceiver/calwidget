@@ -1,0 +1,241 @@
+package cn.vectory.calwidget.ui.calendar
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import cn.vectory.calwidget.core.ical.EventSchedule
+import cn.vectory.calwidget.core.ical.Occurrence
+import cn.vectory.calwidget.core.ical.IcsEditor
+import cn.vectory.calwidget.core.model.Calendar
+import cn.vectory.calwidget.core.model.WeekStart
+import cn.vectory.calwidget.core.storage.CalendarRepository
+import cn.vectory.calwidget.core.storage.EventRepository
+import cn.vectory.calwidget.core.storage.OutboxRepository
+import cn.vectory.calwidget.core.sync.SyncCoordinator
+import cn.vectory.calwidget.data.settings.SettingsRepository
+import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.time.DayOfWeek
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.temporal.TemporalAdjusters
+import javax.inject.Inject
+
+/** 视图模式：单日 / 三天 / 周 / 月。 */
+enum class CalendarViewMode(val label: String, val days: Int) {
+    DAY("单日", 1),
+    THREE_DAY("三天", 3),
+    WEEK("周", 7),
+    MONTH("月", 0),
+}
+
+/** 日历页数据状态。[window] 为当前已加载的日期区间（含翻页余量），[items] 为该区间内的实例。 */
+data class CalendarUiState(
+    val mode: CalendarViewMode = CalendarViewMode.MONTH,
+    /** 当前可见窗口的首日（月视图为当月 1 日）。 */
+    val anchorDate: LocalDate = LocalDate.now(),
+    val selectedDate: LocalDate = LocalDate.now(),
+    val weekStart: WeekStart = WeekStart.MONDAY,
+    val showLunar: Boolean = true,
+    val calendars: List<Calendar> = emptyList(),
+    val items: List<EventSchedule.Scheduled> = emptyList(),
+    val windowStart: LocalDate = LocalDate.now(),
+    val windowEnd: LocalDate = LocalDate.now(),
+    val loading: Boolean = false,
+) {
+    val visibleCalendars: List<Calendar> get() = calendars.filter { it.isVisible }
+
+    fun calendarById(id: String): Calendar? = calendars.firstOrNull { it.id == id }
+
+    fun weekStartDay(): DayOfWeek = weekStart.dayOfWeek()
+
+    /** 当前视图所覆盖的日期（时间线视图）。 */
+    fun timelineDates(): List<LocalDate> {
+        val start = when (mode) {
+            CalendarViewMode.WEEK -> anchorDate.with(TemporalAdjusters.previousOrSame(weekStartDay()))
+            else -> anchorDate
+        }
+        return List(mode.days.coerceAtLeast(1)) { start.plusDays(it.toLong()) }
+    }
+
+    fun itemsOn(date: LocalDate, zone: ZoneId): List<EventSchedule.Scheduled> = items.filter { it.occurrence.covers(date, zone) }
+
+}
+
+/** 顶栏同步指示器的状态。 */
+data class SyncStatusUi(
+    val isSyncing: Boolean = false,
+    val lastSyncAtMs: Long? = null,
+    val lastSyncHadProblems: Boolean = false,
+    val pendingCount: Int = 0,
+    val conflictCount: Int = 0,
+    val firstConflictId: String? = null,
+    val hasAccount: Boolean = false,
+) {
+    val showConflictDot: Boolean get() = conflictCount > 0
+}
+
+@HiltViewModel
+class CalendarViewModel @Inject constructor(
+    private val events: EventRepository,
+    private val calendars: CalendarRepository,
+    private val outbox: OutboxRepository,
+    private val settings: SettingsRepository,
+    private val syncCoordinator: SyncCoordinator,
+    icsEditor: IcsEditor,
+    private val credentialStore: cn.vectory.calwidget.data.credential.CredentialStore,
+) : ViewModel() {
+
+    private val zone: ZoneId = ZoneId.systemDefault()
+    private val schedule = EventSchedule(icsEditor, cn.vectory.calwidget.core.ical.DefaultRecurrenceExpander())
+
+    private val _state = MutableStateFlow(CalendarUiState())
+    val state: StateFlow<CalendarUiState> = _state.asStateFlow()
+
+    private val _syncStatus = MutableStateFlow(SyncStatusUi())
+    val syncStatus: StateFlow<SyncStatusUi> = _syncStatus.asStateFlow()
+
+    /** 数据版本号：任何本地写入（详情页删除、编辑器保存、同步完成）后 +1 触发重载。 */
+    private val dataVersion = MutableStateFlow(0L)
+
+    init {
+        viewModelScope.launch {
+            combine(settings.settings, dataVersion) { s, v -> s to v }.collect { (s, _) ->
+                val first = _state.value.mode == CalendarViewMode.MONTH && _state.value.items.isEmpty()
+                _state.update { it.copy(weekStart = s.weekStart, showLunar = s.showLunar) }
+                loadCalendars()
+                reload()
+                if (first) refreshSyncCounts()
+            }
+        }
+        // 同步完成（上次同步时间变化）后刷新数据与角标
+        viewModelScope.launch {
+            settings.lastSyncAtMs.collect { reload(); refreshSyncCounts() }
+        }
+        viewModelScope.launch {
+            settings.lastSyncHadProblems.collect { had -> _syncStatus.update { it.copy(lastSyncHadProblems = had) } }
+        }
+        viewModelScope.launch { refreshSyncCounts() }
+    }
+
+    /** 页面回到前台 / 返回到日历页时调用。 */
+    fun refresh() {
+        dataVersion.update { it + 1 }
+    }
+
+    fun setMode(mode: CalendarViewMode) {
+        if (_state.value.mode == mode) return
+        _state.update { it.copy(mode = mode) }
+        reload()
+    }
+
+    fun goToToday() {
+        val today = LocalDate.now(zone)
+        _state.update { it.copy(anchorDate = today, selectedDate = today) }
+        reload()
+    }
+
+    /** 翻页落定：新的窗口首日。 */
+    fun onPageSettled(date: LocalDate) {
+        _state.update { it.copy(anchorDate = date, selectedDate = if (it.mode == CalendarViewMode.MONTH) it.selectedDate else date) }
+        reload()
+    }
+
+    fun selectDate(date: LocalDate) {
+        _state.update { it.copy(selectedDate = date) }
+    }
+
+    /** 跳转到指定日期（例如从「今天」或外部 deep link）。 */
+    fun showDate(date: LocalDate) {
+        _state.update { it.copy(anchorDate = if (it.mode == CalendarViewMode.MONTH) date.withDayOfMonth(1) else date, selectedDate = date) }
+        reload()
+    }
+
+    fun requestSync(forceFullPull: Boolean = false) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val creds = credentialStore.get()?.toCalDav() ?: return@launch
+            syncCoordinator.requestSync(creds, forceFullPull)
+            refreshSyncCounts()
+        }
+    }
+
+    /** 由页面在 RESUMED 期间周期调用：同步中的状态 + 角标计数。 */
+    fun pollSyncStatus() {
+        val running = syncCoordinator.isRunning
+        _syncStatus.update { it.copy(isSyncing = running) }
+        if (!running) refreshSyncCounts()
+    }
+
+    fun refreshSyncCounts() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val pending = outbox.listAll().size
+            val conflicts = events.listConflicts()
+            val hasAccount = credentialStore.isAvailable
+            val lastSync = settings.lastSyncAtMs.first()
+            _syncStatus.update {
+                it.copy(
+                    pendingCount = pending,
+                    conflictCount = conflicts.size,
+                    firstConflictId = conflicts.firstOrNull()?.id,
+                    hasAccount = hasAccount,
+                    lastSyncAtMs = lastSync,
+                )
+            }
+        }
+    }
+
+    private fun loadCalendars() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val list = calendars.list()
+            _state.update { it.copy(calendars = list) }
+            reload()
+        }
+    }
+
+    private fun reload() {
+        val s = _state.value
+        val (start, end) = windowFor(s.mode, s.anchorDate, s.weekStart)
+        viewModelScope.launch(Dispatchers.IO) {
+            _state.update { it.copy(loading = true) }
+            val visibleIds = _state.value.visibleCalendars.map { it.id }
+            val rows = if (visibleIds.isEmpty()) emptyList() else {
+                val startMs = start.atStartOfDay(zone).toInstant().toEpochMilli()
+                val endMs = end.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+                events.listInRange(startMs, endMs, visibleIds) + events.listRecurringMasters().filter { it.calendarId in visibleIds }
+            }
+            val items = schedule.occurrences(rows, start.atStartOfDay(zone).toInstant(), end.plusDays(1).atStartOfDay(zone).toInstant(), zone)
+            withContext(Dispatchers.Main.immediate) {
+                _state.update { it.copy(items = items, windowStart = start, windowEnd = end, loading = false) }
+            }
+        }
+    }
+
+    private fun windowFor(mode: CalendarViewMode, anchor: LocalDate, weekStart: WeekStart): Pair<LocalDate, LocalDate> = when (mode) {
+        CalendarViewMode.MONTH -> anchor.withDayOfMonth(1).minusDays(7) to anchor.withDayOfMonth(1).plusMonths(1).plusDays(7)
+        CalendarViewMode.WEEK -> {
+            val start = anchor.with(TemporalAdjusters.previousOrSame(weekStart.dayOfWeek()))
+            start.minusDays(7) to start.plusDays(14)
+        }
+        else -> anchor.minusDays(3) to anchor.plusDays(mode.days + 3L)
+    }
+}
+
+private fun Occurrence.covers(date: LocalDate, zone: ZoneId): Boolean {
+    val o = this
+    if (o.allDay) return !o.allDayStart!!.isAfter(date) && o.allDayEndExcl!!.isAfter(date)
+    val dayStart = date.atStartOfDay(zone).toInstant()
+    val dayEnd = date.plusDays(1).atStartOfDay(zone).toInstant()
+    return o.start < dayEnd && o.end > dayStart
+}
+
+private fun WeekStart.dayOfWeek(): DayOfWeek = when (this) {
+    WeekStart.MONDAY -> DayOfWeek.MONDAY
+    WeekStart.SUNDAY -> DayOfWeek.SUNDAY
+}

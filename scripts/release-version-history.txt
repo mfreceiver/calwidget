@@ -1,0 +1,8 @@
+# CalWidget 版本历史基线（versionCode 单调性的唯一证据）
+#
+# 格式：每行 `<versionCode> <X.Y.Z>`，由 scripts/release_build.sh 在每次成功归档时追加一行，
+# 并通过提交「chore(release): record versionCode N for X.Y.Z」入库。
+# 禁止手工编辑/追加；发版脚本会校验：所有 v* tag 必须出现在本文件中，且新版本名/新 versionCode 均严格大于本文件最大值。
+#
+# versionCode 公式的唯一来源是 app/build.gradle.kts（major*10000 + minor*100 + patch），脚本不镜像公式，
+# 一律从已构建产物的 manifest 读取后与这里的最大值比对。

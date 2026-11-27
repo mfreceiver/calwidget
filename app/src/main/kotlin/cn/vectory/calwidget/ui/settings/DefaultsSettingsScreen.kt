@@ -1,0 +1,74 @@
+package cn.vectory.calwidget.ui.settings
+
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
+import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import cn.vectory.calwidget.core.domain.AllDayDurationOption
+import cn.vectory.calwidget.core.domain.QuickDurationOption
+import cn.vectory.calwidget.core.model.ReminderSpec
+
+/**
+ * 默认值页（docs/REQUIREMENTS.md §7）：默认日历 / 默认持续时长 / 全天默认持续 / 定时与全天默认提醒。
+ * 全部即时持久化（SettingsRepository.update），无需保存按钮。
+ */
+@Composable
+fun DefaultsSettingsScreen(
+    onBack: () -> Unit,
+    modifier: Modifier = Modifier,
+    viewModel: DefaultsSettingsViewModel = hiltViewModel(),
+) {
+    val state by viewModel.ui.collectAsStateWithLifecycle()
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    LaunchedEffect(state.message) {
+        val message = state.message ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(message)
+        viewModel.messageShown()
+    }
+
+    val calendarChoices = remember(state.calendars) { state.calendars.map { Choice(it.id, it.displayName) } }
+    val durationChoices = remember { QuickDurationOption.entries.map { Choice(it, it.label) } }
+    val allDayDurationChoices = remember { AllDayDurationOption.entries.map { Choice(it, it.label) } }
+    // 当前值不在预设档位（历史/其它端写入）时补一个选项，避免下拉框显示「未设置」。
+    val timedChoices = remember(state.settings.timedReminderMinutes) {
+        val base = ReminderChoices.TIMED.map { Choice<Int?>(it.minutes, it.label) }
+        val current = state.settings.timedReminderMinutes
+        if (current != null && base.none { it.value == current }) base + Choice<Int?>(current, ReminderChoices.timedLabel(current)) else base
+    }
+    val allDayChoices = remember(state.settings.allDayReminder) {
+        val base = ReminderChoices.ALL_DAY.map { Choice<ReminderSpec?>(it.spec, it.label) }
+        val current = state.settings.allDayReminder as? ReminderSpec.AllDayAt
+        if (current != null && base.none { it.value == current }) base + Choice<ReminderSpec?>(current, ReminderChoices.allDayLabel(current)) else base
+    }
+
+    SettingsScaffold(title = "默认值", onBack = onBack, modifier = modifier, snackbarHostState = snackbarHostState) {
+        if (!state.loaded) {
+            SettingsProgress(visible = true)
+            return@SettingsScaffold
+        }
+        ChoiceField(
+            label = "默认日历",
+            choices = calendarChoices,
+            selected = state.settings.defaultCalendarId,
+            onSelect = viewModel::setDefaultCalendar,
+            emptyText = "当前没有可编辑的日历",
+        )
+        when {
+            state.calendars.isEmpty() -> Unit
+            state.settings.defaultCalendarId == null -> SettingsHint("尚未选择默认日历，新建事件时将使用第一个可编辑日历。")
+            state.defaultCalendar == null -> SettingsHint("默认日历已不可编辑（被隐藏或设为只读），请重新选择。", color = MaterialTheme.colorScheme.error)
+        }
+        ChoiceField("默认持续时长", durationChoices, state.settings.defaultDuration, viewModel::setDefaultDuration)
+        ChoiceField("全天事件默认持续", allDayDurationChoices, state.settings.defaultAllDayDuration, viewModel::setDefaultAllDayDuration)
+        ChoiceField("定时事件默认提醒", timedChoices, state.settings.timedReminderMinutes, viewModel::setTimedReminder)
+        ChoiceField("全天事件默认提醒", allDayChoices, state.settings.allDayReminder, viewModel::setAllDayReminder)
+        SettingsHint("默认值用于新建事件时的初始值；已有事件不受影响。")
+    }
+}

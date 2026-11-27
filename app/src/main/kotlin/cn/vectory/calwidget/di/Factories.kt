@@ -1,0 +1,36 @@
+package cn.vectory.calwidget.di
+
+import cn.vectory.calwidget.core.caldav.CalendarDiscovery
+import cn.vectory.calwidget.core.caldav.CalDavClient
+import cn.vectory.calwidget.core.caldav.DefaultCalendarDiscovery
+import cn.vectory.calwidget.core.caldav.OkHttpCalDavClient
+import cn.vectory.calwidget.core.ical.IcsEditor
+import cn.vectory.calwidget.core.storage.CalendarRepository
+import cn.vectory.calwidget.core.storage.EventRepository
+import cn.vectory.calwidget.core.storage.OutboxRepository
+import cn.vectory.calwidget.core.sync.CalDavCredentials
+import cn.vectory.calwidget.core.sync.DefaultSyncEngine
+import cn.vectory.calwidget.core.sync.SyncEngine
+import okhttp3.OkHttpClient
+import java.time.ZoneId
+
+/** 依赖图中对 M2 实现类的唯一引用点（便于替换/测试）。 */
+object CalDavClientFactory {
+    fun create(credentials: CalDavCredentials, okHttpClient: OkHttpClient): CalDavClient =
+        OkHttpCalDavClient(credentials.serverUrl, credentials.username, credentials.password, okHttpClient)
+}
+
+object CalendarDiscoveryFactory {
+    fun create(clientFactory: (CalDavCredentials) -> CalDavClient, systemZone: ZoneId): CalendarDiscovery =
+        DefaultCalendarDiscovery(clientFactory, systemZone)
+}
+
+object SyncEngineFactory {
+    fun create(
+        client: CalDavClient,
+        calendars: CalendarRepository,
+        events: EventRepository,
+        outbox: OutboxRepository,
+        icsEditor: IcsEditor,
+    ): SyncEngine = DefaultSyncEngine(client, calendars, events, outbox, icsEditor)
+}

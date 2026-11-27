@@ -1,0 +1,120 @@
+package cn.vectory.calwidget.di
+
+import android.content.Context
+import cn.vectory.calwidget.core.caldav.CalDavClient
+import cn.vectory.calwidget.core.caldav.CalendarDiscovery
+import cn.vectory.calwidget.core.ical.DefaultIcsEditor
+import cn.vectory.calwidget.core.ical.IcsEditor
+import cn.vectory.calwidget.core.storage.AccountRepository
+import cn.vectory.calwidget.core.storage.CalendarRepository
+import cn.vectory.calwidget.core.storage.EventRepository
+import cn.vectory.calwidget.core.storage.FiredReminderRepository
+import cn.vectory.calwidget.core.storage.OutboxRepository
+import cn.vectory.calwidget.core.storage.SqlDatabase
+import cn.vectory.calwidget.core.sync.SyncCoordinator
+import cn.vectory.calwidget.core.sync.SyncEngine
+import cn.vectory.calwidget.data.credential.CredentialStore
+import cn.vectory.calwidget.data.credential.EncryptedCredentialStore
+import cn.vectory.calwidget.data.db.AndroidSqlDatabase
+import cn.vectory.calwidget.data.settings.SettingsRepository
+import cn.vectory.calwidget.data.sync.RoutingCalDavClient
+import dagger.Module
+import dagger.Provides
+import dagger.hilt.InstallIn
+import dagger.hilt.android.qualifiers.ApplicationContext
+import dagger.hilt.components.SingletonComponent
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import okhttp3.OkHttpClient
+import java.time.ZoneId
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+import javax.inject.Qualifier
+import javax.inject.Singleton
+
+@Qualifier
+@Retention(AnnotationRetention.BINARY)
+annotation class ApplicationScope
+
+@Module
+@InstallIn(SingletonComponent::class)
+object AppModule {
+    @Provides
+    @Singleton
+    @ApplicationScope
+    fun provideApplicationScope(): CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    @Provides
+    @Singleton
+    fun provideDatabase(@ApplicationContext context: Context): SqlDatabase = AndroidSqlDatabase.open(context)
+
+    @Provides
+    @Singleton
+    fun provideCredentialStore(@ApplicationContext context: Context): CredentialStore = EncryptedCredentialStore(context)
+
+    @Provides
+    @Singleton
+    fun provideSettingsRepository(@ApplicationContext context: Context): SettingsRepository = SettingsRepository(context.applicationContext)
+
+    @Provides
+    @Singleton
+    fun provideIcsEditor(): IcsEditor = DefaultIcsEditor()
+
+    @Provides
+    @Singleton
+    fun provideOkHttpClient(): OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .writeTimeout(60, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .retryOnConnectionFailure(true)
+        .build()
+
+    @Provides
+    @Singleton
+    fun provideCalDavClient(store: CredentialStore, okHttpClient: OkHttpClient): CalDavClient =
+        RoutingCalDavClient(store) { creds -> CalDavClientFactory.create(creds, okHttpClient) }
+
+    @Provides
+    @Singleton
+    fun provideCalendarDiscovery(okHttpClient: OkHttpClient): CalendarDiscovery =
+        CalendarDiscoveryFactory.create({ creds -> CalDavClientFactory.create(creds, okHttpClient) }, ZoneId.systemDefault())
+
+    @Provides
+    @Singleton
+    fun provideAccountRepository(db: SqlDatabase): AccountRepository = AccountRepository(db)
+
+    @Provides
+    @Singleton
+    fun provideCalendarRepository(db: SqlDatabase): CalendarRepository = CalendarRepository(db)
+
+    @Provides
+    @Singleton
+    fun provideOutboxRepository(db: SqlDatabase): OutboxRepository = OutboxRepository(db)
+
+    @Provides
+    @Singleton
+    fun provideEventRepository(db: SqlDatabase, icsEditor: IcsEditor, outbox: OutboxRepository): EventRepository =
+        EventRepository(db, icsEditor, ZoneId.systemDefault(), { System.currentTimeMillis() }, { UUID.randomUUID().toString() }, outbox)
+
+    @Provides
+    @Singleton
+    fun provideFiredReminderRepository(db: SqlDatabase): FiredReminderRepository = FiredReminderRepository(db)
+
+    @Provides
+    @Singleton
+    fun provideSyncEngine(
+        client: CalDavClient,
+        calendars: CalendarRepository,
+        events: EventRepository,
+        outbox: OutboxRepository,
+        icsEditor: IcsEditor,
+    ): SyncEngine = SyncEngineFactory.create(client, calendars, events, outbox, icsEditor)
+
+    @Provides
+    @Singleton
+    fun provideSyncCoordinator(engine: SyncEngine, @ApplicationScope scope: CoroutineScope): SyncCoordinator =
+        SyncCoordinator(engine, scope) { report -> AppGraph.onSyncReport(report) }
+}

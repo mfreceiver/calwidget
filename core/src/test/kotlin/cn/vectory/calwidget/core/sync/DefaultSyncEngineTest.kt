@@ -1,0 +1,604 @@
+package cn.vectory.calwidget.core.sync
+
+import cn.vectory.calwidget.core.caldav.CalDavClient
+import cn.vectory.calwidget.core.ical.DefaultIcsEditor
+import cn.vectory.calwidget.core.model.Account
+import cn.vectory.calwidget.core.model.Calendar
+import cn.vectory.calwidget.core.model.Event
+import cn.vectory.calwidget.core.model.EventDraft
+import cn.vectory.calwidget.core.model.EventTiming
+import cn.vectory.calwidget.core.model.OutboxOpKind
+import cn.vectory.calwidget.core.model.SyncStatus
+import cn.vectory.calwidget.core.storage.AccountRepository
+import cn.vectory.calwidget.core.storage.CalendarRepository
+import cn.vectory.calwidget.core.storage.EventRepository
+import cn.vectory.calwidget.core.storage.EventRepository.RemoteUpsertResult
+import cn.vectory.calwidget.core.storage.OutboxRepository
+import cn.vectory.calwidget.core.storage.SqlDatabase
+import cn.vectory.calwidget.core.storage.openInMemorySchema
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.SocketPolicy
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import java.time.Instant
+import java.time.ZoneId
+import kotlinx.coroutines.runBlocking
+
+/**
+ * [DefaultSyncEngine] 对内存版 Radicale（[FakeRadicale]）走真实 HTTP 的端到端测试（DESIGN §6.2 M2 验收场景 ①–⑦）。
+ */
+class DefaultSyncEngineTest {
+
+    private class FakeClock(var current: Long) {
+        fun now(): Long = current
+    }
+
+    private lateinit var db: SqlDatabase
+    private lateinit var fake: FakeRadicale
+    private lateinit var client: SimpleHttpClient
+    private lateinit var calendars: CalendarRepository
+    private lateinit var events: EventRepository
+    private lateinit var outbox: OutboxRepository
+    private val clock = FakeClock(NOW)
+    private var idCounter = 0
+
+    @Before
+    fun setUp() {
+        db = openInMemorySchema()
+        fake = FakeRadicale().also { it.start() }
+        client = SimpleHttpClient(fake.baseUrl)
+        calendars = CalendarRepository(db, clock::now)
+        outbox = OutboxRepository(db, clock::now)
+        events = EventRepository(db, DefaultIcsEditor(), ZONE, clock::now, { "id${++idCounter}" }, outbox)
+        // calendars.account_id 外键指向 accounts；同步引擎本身不管理账户行，测试需先落一条单账户记录
+        AccountRepository(db, clock::now).upsert(
+            Account(Account.SINGLE_ACCOUNT_ID, fake.baseUrl, "user", "user", null, null, clock.now(), clock.now()),
+        )
+    }
+
+    @After
+    fun tearDown() {
+        fake.shutdown()
+        db.close()
+    }
+
+    // ----------------------------------------------------------------------------------------- 工具
+
+    private fun engine(http: CalDavClient = client) = DefaultSyncEngine(http, calendars, events, outbox, DefaultIcsEditor(), clock::now)
+
+    private suspend fun sync(forceFullPull: Boolean = false, http: CalDavClient = client): SyncReport =
+        engine(http).sync(CalDavCredentials(fake.baseUrl, "user", "pass"), forceFullPull)
+
+    private fun seedCalendar(id: String, path: String, displayName: String): Calendar {
+        fake.addCalendar(path, displayName)
+        return calendars.upsert(
+            Calendar(
+                id = id, accountId = "default", remoteUrl = path, displayName = displayName, remoteColor = null, localColor = null,
+                isVisible = true, isLocalReadonly = false, remoteReadonly = false, supportsSyncToken = true, ctag = null,
+                syncToken = null, sortOrder = 0, updatedAtMs = clock.now(),
+            ),
+        )
+    }
+
+    private fun byUid(calendarId: String, uid: String): Event? = events.listByCalendar(calendarId, includeDeleted = true).firstOrNull { it.uid == uid }
+
+    private fun draft(summary: String, day: Int = 5) = EventDraft(
+        summary = summary,
+        timing = EventTiming.Timed(Instant.parse("2026-01-%02dT02:00:00Z".format(day)), Instant.parse("2026-01-%02dT03:00:00Z".format(day))),
+    )
+
+    private fun ics(uid: String, summary: String, start: String = "20260105T100000Z", end: String = "20260105T110000Z") = """
+        BEGIN:VCALENDAR
+        VERSION:2.0
+        PRODID:-//Fake//Radicale//EN
+        BEGIN:VEVENT
+        UID:$uid
+        DTSTAMP:20260101T000000Z
+        DTSTART:$start
+        DTEND:$end
+        SUMMARY:$summary
+        END:VEVENT
+        END:VCALENDAR
+    """.trimIndent().replace("\n", "\r\n")
+
+    private fun bodyOf(method: String) = fake.requests(method).map { it.body.clone().readUtf8() }
+
+    /** 远端先改（新 ETag），本地再改别的字段，然后同步 ⇒ 412 分叉为 CONFLICT。 */
+    private suspend fun fork(calendarId: String, eventId: String, uid: String, remoteSummary: String, localSummary: String, name: String) {
+        fake.putResource("/user/work/", name, ics(uid, remoteSummary))
+        events.update(eventId, draft(localSummary))
+        val report = sync()
+        assertEquals(1, report.pushConflicts)
+        assertEquals(SyncStatus.CONFLICT, events.get(eventId)!!.syncStatus)
+        assertTrue(outbox.listAll().isEmpty())
+    }
+
+    // ----------------------------------------------------------------------------------------- 场景 ①
+
+    @Test
+    fun `非标准 href 编辑时 PUT 到存储的远端路径`() {
+        runBlocking {
+            val work = seedCalendar("work", "/user/work/", "工作")
+            val remote = fake.putResource("/user/work/", "not-a-uid-name.ics", ics("odd@calwidget", "远端标题"))
+            val inserted = events.upsertFromRemote(work.id, "odd@calwidget", "/user/work/not-a-uid-name.ics", remote.etag, remote.ics)
+            assertTrue(inserted is RemoteUpsertResult.Inserted)
+            val id = (inserted as RemoteUpsertResult.Inserted).event.id
+            events.update(id, draft("本地改"))
+            fake.clearLog()
+
+            val report = sync()
+
+            assertEquals(1, report.pushed)
+            assertEquals(report.errors.toString(), emptyList<String>(), report.errors)
+            val put = fake.requests("PUT").single()
+            assertEquals("/user/work/not-a-uid-name.ics", put.path)
+            assertEquals("\"${remote.etag}\"", put.getHeader("If-Match"))
+            assertNull(put.getHeader("If-None-Match"))
+            val row = events.get(id)!!
+            assertEquals(SyncStatus.CLEAN, row.syncStatus)
+            assertEquals("/user/work/not-a-uid-name.ics", row.remoteHref)
+            assertEquals(fake.resource("/user/work/", "not-a-uid-name.ics")!!.etag, row.etag)
+            assertEquals(1, fake.resourceCount("/user/work/"))
+        }
+    }
+
+    // ----------------------------------------------------------------------------------------- 场景 ②
+
+    @Test
+    fun `跨日历移动先 PUT 目标再 DELETE 旧资源`() {
+        runBlocking {
+            val a = seedCalendar("a", "/user/a/", "A")
+            val b = seedCalendar("b", "/user/b/", "B")
+            sync()
+            val created = events.create(a.id, draft("会议"))
+            sync()
+            val uid = created.uid
+            val oldHref = "/user/a/$uid.ics"
+            val old = fake.resource("/user/a/", "$uid.ics")
+            assertNotNull(old)
+
+            events.move(created.id, b.id)
+            assertEquals(OutboxOpKind.MOVE, outbox.get(created.id)!!.opKind)
+            fake.clearLog()
+            val report = sync()
+
+            assertEquals(report.errors.toString(), emptyList<String>(), report.errors)
+            assertEquals(1, report.pushed)
+            val put = fake.requests("PUT").single()
+            assertEquals("/user/b/$uid.ics", put.path)
+            assertEquals("*", put.getHeader("If-None-Match"))
+            val delete = fake.requests("DELETE").single()
+            assertEquals(oldHref, delete.path)
+            assertEquals("\"${old!!.etag}\"", delete.getHeader("If-Match"))
+            val row = events.get(created.id)!!
+            assertEquals(SyncStatus.CLEAN, row.syncStatus)
+            assertEquals(b.id, row.calendarId)
+            assertEquals("/user/b/$uid.ics", row.remoteHref)
+            assertNull(fake.resource("/user/a/", "$uid.ics"))
+            assertNotNull(fake.resource("/user/b/", "$uid.ics"))
+            assertTrue(outbox.listAll().isEmpty())
+        }
+    }
+
+    @Test
+    fun 跨日历移动第二步失败后只重试删除() {
+        runBlocking {
+            val a = seedCalendar("a", "/user/a/", "A")
+            val b = seedCalendar("b", "/user/b/", "B")
+            sync()
+            val created = events.create(a.id, draft("会议"))
+            sync()
+            val uid = created.uid
+            val oldHref = "/user/a/$uid.ics"
+            events.move(created.id, b.id)
+            fake.beforeResponse = { req -> if (req.method == "DELETE") MockResponse().setResponseCode(503) else null }
+            fake.clearLog()
+
+            val failed = sync()
+
+            assertEquals(0, failed.pushed)
+            assertEquals(1, failed.pushRetrying)
+            val row = events.get(created.id)!!
+            assertEquals(b.id, row.calendarId)
+            assertEquals("/user/b/$uid.ics", row.remoteHref)
+            assertNotNull(fake.resource("/user/b/", "$uid.ics")!!.etag)
+            val entry = outbox.get(created.id)!!
+            assertEquals(OutboxOpKind.MOVE, entry.opKind)
+            assertNull(entry.targetHref)
+            assertEquals(oldHref, entry.oldRemoteHref)
+            assertEquals(1, entry.attemptCount)
+            assertTrue(entry.nextAttemptAtMs!! > clock.now())
+
+            fake.beforeResponse = null
+            fake.clearLog()
+            clock.current += 31_000
+            val retried = sync()
+
+            assertEquals(retried.errors.toString(), emptyList<String>(), retried.errors)
+            assertEquals(1, retried.pushed)
+            assertTrue(fake.requests("PUT").isEmpty())
+            assertEquals(oldHref, fake.requests("DELETE").single().path)
+            val done = events.get(created.id)!!
+            assertEquals(SyncStatus.CLEAN, done.syncStatus)
+            assertEquals(b.id, done.calendarId)
+            assertTrue(outbox.listAll().isEmpty())
+        }
+    }
+
+    // ----------------------------------------------------------------------------------------- 场景 ③
+
+    @Test
+    fun `PUT 无 ETag 时 PROPFIND 回查`() {
+        runBlocking {
+            fake.omitEtagOnPut = true
+            val work = seedCalendar("work", "/user/work/", "工作")
+            val created = events.create(work.id, draft("回查"))
+            fake.clearLog()
+
+            val report = sync()
+
+            assertEquals(1, report.pushed)
+            val href = "/user/work/${created.uid}.ics"
+            assertTrue(fake.requests("PROPFIND").any { it.path == href && it.getHeader("Depth") == "0" })
+            val stored = events.get(created.id)!!
+            assertEquals(SyncStatus.CLEAN, stored.syncStatus)
+            assertEquals(fake.resource("/user/work/", "${created.uid}.ics")!!.etag, stored.etag)
+            assertEquals(href, stored.remoteHref)
+        }
+    }
+
+    // ----------------------------------------------------------------------------------------- 场景 ④
+
+    @Test
+    fun `CREATE 超时后重试遇 412 自愈`() {
+        runBlocking {
+            val work = seedCalendar("work", "/user/work/", "工作")
+            sync()
+            val created = events.create(work.id, draft("超时"))
+            val shortClient = SimpleHttpClient(fake.baseUrl, readTimeoutMs = 500)
+            fake.beforeResponse = { req -> if (req.method == "PUT") MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE) else null }
+
+            val first = sync(http = shortClient)
+
+            assertEquals(1, first.pushRetrying)
+            assertEquals(0, first.pushed)
+            var row = events.get(created.id)!!
+            assertEquals(SyncStatus.NEW_LOCAL, row.syncStatus)
+            val entry = outbox.get(created.id)!!
+            assertEquals(OutboxOpKind.CREATE, entry.opKind)
+            assertEquals(1, entry.attemptCount)
+            assertNotNull(entry.lastError)
+            assertTrue(entry.nextAttemptAtMs!! > clock.now())
+            assertEquals(1, fake.resourceCount("/user/work/")) // 服务器其实已写入
+
+            fake.beforeResponse = null
+            fake.clearLog()
+            clock.current += 31_000
+            val second = sync(http = shortClient)
+
+            assertEquals(second.errors.toString(), emptyList<String>(), second.errors)
+            assertEquals(1, second.pushed)
+            assertEquals(1, fake.requests("PUT").size)
+            assertEquals(1, fake.requests("GET").size)
+            row = events.get(created.id)!!
+            assertEquals(SyncStatus.CLEAN, row.syncStatus)
+            assertEquals("/user/work/${created.uid}.ics", row.remoteHref)
+            assertEquals(fake.resource("/user/work/", "${created.uid}.ics")!!.etag, row.etag)
+            assertTrue(outbox.listAll().isEmpty())
+            assertEquals(1, fake.resourceCount("/user/work/"))
+            assertEquals(1, events.listByCalendar(work.id).size)
+        }
+    }
+
+    // ----------------------------------------------------------------------------------------- 场景 ⑤
+
+    @Test
+    fun `UPDATE 遇 412 分叉并支持三种消解`() {
+        runBlocking {
+            val work = seedCalendar("work", "/user/work/", "工作")
+            fake.putResource("/user/work/", "u1.ics", ics("u1@calwidget", "远端标题"))
+            sync()
+            val row = byUid(work.id, "u1@calwidget")!!
+            assertEquals(SyncStatus.CLEAN, row.syncStatus)
+
+            fork(work.id, row.id, "u1@calwidget", "远端标题 v2", "本地标题", "u1.ics")
+            val forked = events.get(row.id)!!
+            assertTrue(forked.conflictRemoteIcs!!.contains("远端标题 v2"))
+            assertNotNull(forked.conflictRemoteEtag)
+            assertFalse(forked.conflictRemoteDeleted)
+
+            // 保留本地：下次同步以远端 ETag If-Match 强制覆盖
+            events.resolveConflictKeepLocal(row.id)
+            fake.clearLog()
+            val keep = sync()
+            assertEquals(keep.errors.toString(), emptyList<String>(), keep.errors)
+            assertEquals(1, keep.pushed)
+            val put = fake.requests("PUT").single()
+            assertEquals("\"${forked.conflictRemoteEtag}\"", put.getHeader("If-Match"))
+            val kept = events.get(row.id)!!
+            assertEquals(SyncStatus.CLEAN, kept.syncStatus)
+            assertEquals("本地标题", kept.summary)
+
+            // 采用远端：本地回到远端版本，不再推送
+            fork(work.id, row.id, "u1@calwidget", "远端标题 v3", "本地标题 2", "u1.ics")
+            fake.clearLog()
+            events.resolveConflictTakeRemote(row.id)
+            val take = sync()
+            assertTrue(fake.requests("PUT").isEmpty())
+            assertEquals(0, take.pushed)
+            val taken = events.get(row.id)!!
+            assertEquals(SyncStatus.CLEAN, taken.syncStatus)
+            assertEquals("远端标题 v3", taken.summary)
+
+            // 另存副本：原事件回到远端版本，副本作为新事件推送
+            fork(work.id, row.id, "u1@calwidget", "远端标题 v4", "本地标题 3", "u1.ics")
+            val copy = events.resolveConflictSaveAsCopy(row.id)
+            val original = events.get(row.id)!!
+            assertEquals(SyncStatus.CLEAN, original.syncStatus)
+            assertEquals("远端标题 v4", original.summary)
+            assertEquals(SyncStatus.NEW_LOCAL, copy.syncStatus)
+            assertEquals("本地标题 3", copy.summary)
+            fake.clearLog()
+            val copyReport = sync()
+            assertEquals(1, copyReport.pushed)
+            assertTrue(fake.requests("PUT").any { it.path == "/user/work/${copy.uid}.ics" })
+            val pushedCopy = events.get(copy.id)!!
+            assertEquals(SyncStatus.CLEAN, pushedCopy.syncStatus)
+            assertEquals(2, fake.resourceCount("/user/work/"))
+            assertEquals(2, events.listByCalendar(work.id).size)
+        }
+    }
+
+    @Test
+    fun `UPDATE 遇远端已删除时标记冲突`() {
+        runBlocking {
+            val work = seedCalendar("work", "/user/work/", "工作")
+            fake.putResource("/user/work/", "u1.ics", ics("u1@calwidget", "远端标题"))
+            sync()
+            val row = byUid(work.id, "u1@calwidget")!!
+            events.update(row.id, draft("本地标题"))
+            fake.deleteResource("/user/work/", "u1.ics")
+
+            val report = sync()
+
+            assertEquals(1, report.pushConflicts)
+            val forked = events.get(row.id)!!
+            assertEquals(SyncStatus.CONFLICT, forked.syncStatus)
+            assertTrue(forked.conflictRemoteDeleted)
+            assertEquals("本地标题", forked.summary)
+            assertTrue(outbox.listAll().isEmpty())
+        }
+    }
+
+    // ----------------------------------------------------------------------------------------- 场景 ⑥
+
+    @Test
+    fun 本地只读日历拒绝创建且不产生推送() {
+        runBlocking {
+            val work = seedCalendar("work", "/user/work/", "工作")
+            sync()
+            calendars.updateLocalFlags(work.id, true, true, null)
+
+            val error = assertThrows(IllegalStateException::class.java) { events.create(work.id, draft("只读")) }
+
+            assertEquals("日历为只读", error.message)
+            assertTrue(outbox.listAll().isEmpty())
+            fake.clearLog()
+            val report = sync()
+            assertTrue(fake.requests("PUT").isEmpty())
+            assertEquals(0, report.pushed)
+            assertTrue(events.listByCalendar(work.id).isEmpty())
+        }
+    }
+
+    // ----------------------------------------------------------------------------------------- 场景 ⑦
+
+    @Test
+    fun `sync_token 失效时清空 token 并全量对账`() {
+        runBlocking {
+            val work = seedCalendar("work", "/user/work/", "工作")
+            fake.putResource("/user/work/", "u1.ics", ics("u1@calwidget", "一"))
+            fake.putResource("/user/work/", "u2.ics", ics("u2@calwidget", "二"))
+            fake.putResource("/user/work/", "u3.ics", ics("u3@calwidget", "三"))
+            val first = sync()
+            assertEquals(first.errors.toString(), emptyList<String>(), first.errors)
+            assertEquals(3, first.pulledInserted)
+            assertEquals(1, first.pulledCalendars)
+            val after = calendars.get(work.id)!!
+            assertNotNull(after.syncToken)
+            assertNotNull(after.ctag)
+            assertTrue(after.supportsSyncToken)
+            assertEquals(3, events.listByCalendar(work.id).size)
+
+            val idle = sync()
+            assertEquals(1, idle.skippedByCtag)
+            assertEquals(0, idle.pulledInserted)
+
+            for (code in listOf(403, 412)) {
+                // 远端删除发生在 token 失效期间：增量拉取已不可能，必须全量对账才能发现
+                fake.deleteResource("/user/work/", "u2.ics")
+                fake.rejectSyncTokenStatus = code
+                fake.putResource("/user/work/", "u3.ics", ics("u3@calwidget", "三（改）"))
+                fake.clearLog()
+                val report = sync()
+                assertTrue(report.errors.toString(), report.errors.isEmpty())
+                assertEquals(0, report.skippedByCtag)
+                assertTrue(report.pulledDeleted >= 1)
+                assertNull(byUid(work.id, "u2@calwidget"))
+                assertEquals("三（改）", byUid(work.id, "u3@calwidget")!!.summary)
+                assertEquals(2, events.listByCalendar(work.id).size)
+                val reports = bodyOf("REPORT")
+                assertEquals(2, reports.size)
+                assertTrue(reports[0].contains("<d:sync-token>"))
+                assertFalse(reports[1].contains("<d:sync-token>"))
+                val refreshed = calendars.get(work.id)!!
+                assertNotNull(refreshed.syncToken)
+                // token 恢复有效后：ctag 与 token 都未变 → 再次跳过
+                fake.rejectSyncTokenStatus = null
+                val again = sync()
+                assertEquals(1, again.skippedByCtag)
+                fake.putResource("/user/work/", "u2.ics", ics("u2@calwidget", "二"))
+                sync()
+            }
+        }
+    }
+
+    @Test
+    fun `ctag 未变但 token 变化仍然拉取`() {
+        runBlocking {
+            val work = seedCalendar("work", "/user/work/", "工作")
+            fake.freezeCtag = true
+            fake.putResource("/user/work/", "u1.ics", ics("u1@calwidget", "一"))
+            sync()
+            fake.putResource("/user/work/", "u1.ics", ics("u1@calwidget", "一（改）"))
+
+            val report = sync()
+
+            assertEquals(0, report.skippedByCtag)
+            assertEquals(1, report.pulledUpdated)
+            assertEquals("一（改）", byUid(work.id, "u1@calwidget")!!.summary)
+        }
+    }
+
+    @Test
+    fun 强制全量拉取对账远端删除() {
+        runBlocking {
+            val work = seedCalendar("work", "/user/work/", "工作")
+            fake.freezeCtag = true
+            fake.putResource("/user/work/", "u1.ics", ics("u1@calwidget", "一"))
+            fake.putResource("/user/work/", "u2.ics", ics("u2@calwidget", "二"))
+            sync()
+            fake.deleteResource("/user/work/", "u2.ics")
+
+            val forced = sync(forceFullPull = true)
+
+            assertEquals(0, forced.skippedByCtag)
+            assertTrue(forced.pulledDeleted >= 1)
+            assertNull(byUid(work.id, "u2@calwidget"))
+            assertNotNull(byUid(work.id, "u1@calwidget"))
+            assertTrue(fake.requests("REPORT").none { it.body.clone().readUtf8().contains("<d:sync-token>") })
+        }
+    }
+
+    // ----------------------------------------------------------------------------------------- 退回与隔离
+
+    @Test
+    fun `sync_collection 不支持时退回时间窗查询`() {
+        runBlocking {
+            val work = seedCalendar("work", "/user/work/", "工作")
+            fake.syncCollectionStatus = 405
+            fake.putResource("/user/work/", "in.ics", ics("in@calwidget", "窗口内"))
+            fake.putResource("/user/work/", "old.ics", ics("old@calwidget", "很久以前", start = "20200301T100000Z", end = "20200301T110000Z"))
+            events.upsertFromRemote(work.id, "ghost@calwidget", "/user/work/ghost.ics", "g1", ics("ghost@calwidget", "幽灵"))
+            events.upsertFromRemote(
+                work.id, "ancient@calwidget", "/user/work/ancient.ics", "a1",
+                ics("ancient@calwidget", "远古", start = "20190301T100000Z", end = "20190301T110000Z"),
+            )
+
+            val report = sync()
+
+            assertEquals(report.errors.toString(), emptyList<String>(), report.errors)
+            assertEquals(1, report.pulledInserted)
+            assertTrue(report.pulledDeleted >= 1)
+            assertTrue(bodyOf("REPORT").any { it.contains("calendar-query") && it.contains("time-range") })
+            val after = calendars.get(work.id)!!
+            assertFalse(after.supportsSyncToken)
+            assertNotNull(after.ctag)
+            assertNull(after.syncToken)
+            assertNotNull(byUid(work.id, "in@calwidget"))
+            assertNull(byUid(work.id, "ghost@calwidget")) // 窗口内且远端已不存在 → 删除
+            assertNotNull(byUid(work.id, "ancient@calwidget")) // 窗口外不动
+
+            fake.clearLog()
+            val second = sync()
+            assertEquals(1, second.skippedByCtag)
+            assertTrue(fake.requests("REPORT").isEmpty())
+        }
+    }
+
+    @Test
+    fun 单个日历拉取失败不影响其他日历() {
+        runBlocking {
+            seedCalendar("a", "/user/a/", "A")
+            seedCalendar("b", "/user/b/", "B")
+            fake.putResource("/user/b/", "b1.ics", ics("b1@calwidget", "B 事件"))
+            fake.beforeResponse = { req -> if (req.method == "REPORT" && req.path == "/user/a/") MockResponse().setResponseCode(503) else null }
+
+            val report = sync()
+
+            assertEquals(report.errors.toString(), 1, report.errors.size)
+            assertTrue(report.errors[0], report.errors[0].startsWith("拉取 A"))
+            assertEquals(1, report.pulledInserted)
+            assertEquals(1, report.pulledCalendars)
+            assertNotNull(byUid("b", "b1@calwidget"))
+        }
+    }
+
+    // ----------------------------------------------------------------------------------------- 删除
+
+    @Test
+    fun `本地删除推送 DELETE 并移除行`() {
+        runBlocking {
+            val work = seedCalendar("work", "/user/work/", "工作")
+            val remote = fake.putResource("/user/work/", "u1.ics", ics("u1@calwidget", "一"))
+            sync()
+            val row = byUid(work.id, "u1@calwidget")!!
+            events.delete(row.id)
+            assertEquals(OutboxOpKind.DELETE, outbox.get(row.id)!!.opKind)
+            fake.clearLog()
+
+            val report = sync()
+
+            assertEquals(1, report.pushed)
+            val delete = fake.requests("DELETE").single()
+            assertEquals("/user/work/u1.ics", delete.path)
+            assertEquals("\"${remote.etag}\"", delete.getHeader("If-Match"))
+            assertNull(events.get(row.id))
+            assertTrue(outbox.listAll().isEmpty())
+            assertNull(fake.resource("/user/work/", "u1.ics"))
+        }
+    }
+
+    @Test
+    fun `DELETE 遇 412 标记错误后可选择强制删除`() {
+        runBlocking {
+            val work = seedCalendar("work", "/user/work/", "工作")
+            fake.putResource("/user/work/", "u1.ics", ics("u1@calwidget", "一"))
+            sync()
+            val row = byUid(work.id, "u1@calwidget")!!
+            events.delete(row.id)
+            val changed = fake.putResource("/user/work/", "u1.ics", ics("u1@calwidget", "一（他人改）"))
+
+            val report = sync()
+
+            assertEquals(1, report.pushConflicts)
+            val errored = events.get(row.id)!!
+            assertEquals(SyncStatus.ERROR, errored.syncStatus)
+            assertNotNull(errored.deletedAtMs) // 状态被打成 ERROR，但 deleted_at_ms 保留，供「强制删除」回到 DELETED_LOCAL
+            assertNotNull(errored.lastError)
+            assertEquals(changed.etag, errored.conflictRemoteEtag)
+            assertTrue(outbox.listAll().isEmpty())
+
+            events.resolveConflictKeepLocal(row.id)
+            assertEquals(SyncStatus.DELETED_LOCAL, events.get(row.id)!!.syncStatus)
+            fake.clearLog()
+            val forced = sync()
+            assertEquals(1, forced.pushed)
+            assertEquals("\"${changed.etag}\"", fake.requests("DELETE").single().getHeader("If-Match"))
+            assertNull(events.get(row.id))
+            assertNull(fake.resource("/user/work/", "u1.ics"))
+        }
+    }
+
+    companion object {
+        private val ZONE = ZoneId.of("Asia/Shanghai")
+        private const val NOW = 1_768_000_000_000L
+    }
+}

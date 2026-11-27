@@ -1,0 +1,34 @@
+# Gradle / IDE / Kotlin
+*.iml
+.gradle/
+/local.properties
+.idea/
+.DS_Store
+/build
+**/build/
+.kotlin/
+/captures
+.externalNativeBuild
+.cxx
+
+# Release / 签名 / 打包产物（严禁入库）
+*.apk
+/apk/
+/release/
+*.keystore
+*.jks
+keystore.properties
+.signing/
+
+# 本地凭据、数据库与环境文件（严禁入库）
+*.db
+*.db-wal
+*.db-shm
+*.env
+*.env.*
+
+# 调试截图、日志与临时交接
+/.screenshots/
+/log/
+/.handoff/
+__pycache__/

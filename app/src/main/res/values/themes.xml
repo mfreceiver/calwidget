@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+
+    <style name="Theme.CalWidget" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowBackground">@color/window_background</item>
+    </style>
+
+    <!--
+        启动瞬间：core-splashscreen 系统启动画面，内容就绪后切回 Theme.CalWidget。
+        Starting 主题同时是 Manifest 里的 Activity 主题，任何 recreate（如深浅色切换）都以它开场，
+        因此 windowBackground 同样跟随深浅色 token，避免深色模式下闪白（对齐 dshdroid 的经验）。
+    -->
+    <style name="Theme.CalWidget.Starting" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">@color/splash_background</item>
+        <item name="android:windowBackground">@color/window_background</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/ic_launcher_foreground</item>
+        <item name="postSplashScreenTheme">@style/Theme.CalWidget</item>
+    </style>
+
+    <!--
+        挂件/通知入口的悬浮卡片 Activity（对齐 miwidget DetailDialogTheme）：
+        透明 + 背景压暗 + 非 floating（非浮动窗口才能配合 adjustResize 为 IME 让位，快捷创建需要键盘）。
+    -->
+    <style name="Theme.CalWidget.FloatingCard" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowIsFloating">false</item>
+        <item name="android:backgroundDimEnabled">true</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowContentOverlay">@null</item>
+        <item name="android:windowAnimationStyle">@android:style/Animation.Dialog</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
+
+</resources>

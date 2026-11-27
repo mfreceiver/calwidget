@@ -1,0 +1,241 @@
+package cn.vectory.calwidget.core.caldav
+
+import java.io.StringReader
+import javax.xml.XMLConstants
+import javax.xml.parsers.DocumentBuilderFactory
+import org.w3c.dom.Element
+import org.w3c.dom.Node
+import org.xml.sax.InputSource
+
+/**
+ * WebDAV `DAV:multistatus` 的小型 DOM 解析器（`javax.xml.parsers`，纯 JVM / Android 均可用）。
+ *
+ * - 命名空间感知：`DAV:`、CalDAV、CalendarServer、Apple iCal 命名空间按 URI 匹配；
+ *   未知命名空间（或未声明 xmlns 的前缀）退化为按 local name 匹配，大小写不敏感；
+ * - 对畸形 XML 绝不抛异常：整体不可解析时返回空结果，可解析的 `response` 尽量保留；
+ * - 所有文本均去除首尾空白；`href` 的 URL 解码由调用方交给 [HrefNormalizer] 处理。
+ */
+data class DavPropstat(val status: Int, val props: Map<String, DavProp>)
+
+/**
+ * `D:multistatus` 中的一个 `D:response`。
+ * [props] 只合并状态行为 2xx 的 [DavPropstat]；位于 404 等 propstat 中的占位属性视为缺失。
+ */
+data class DavResponseElement(
+    val href: String,
+    /** 资源整体状态码（`D:status`，如 sync-collection 中被删除条目的 404）；缺失时为 null。 */
+    val status: Int?,
+    val propstats: List<DavPropstat>,
+) {
+    /** 键为小写 local name；同名属性以首个非空者为准。 */
+    val props: Map<String, DavProp> = mergeDavProps(propstats)
+
+    fun prop(name: String): DavProp? = props[name.lowercase()]
+}
+
+class DavMultistatus(val responses: List<DavResponseElement>) {
+    /** 按 href 查找 response（先精确匹配，再忽略末尾 `/` 匹配）。 */
+    fun first(href: String): DavResponseElement? =
+        responses.firstOrNull { it.href == href }
+            ?: responses.firstOrNull { it.href.trimEnd('/') == href.trimEnd('/') }
+
+    fun prop(href: String, name: String): DavProp? = first(href)?.prop(name)
+}
+
+/**
+ * `propstat/prop` 下的一个属性元素（保留 DOM 节点以便按需深入），例如 `displayname`、`resourcetype`、
+ * `current-user-principal`（文本在子元素 `href` 中）。
+ */
+class DavProp(val element: Element) {
+    /** 属性 local name（不含前缀）。 */
+    val name: String get() = element.davLocalName()
+
+    /** 属性命名空间 URI；未声明 xmlns 时为 null。 */
+    val namespace: String? get() = element.namespaceURI
+
+    /** 既无子元素也无文本（例如位于 404 propstat 中的占位属性）。 */
+    val isEmpty: Boolean get() = !element.hasElementChildren() && davTextOf(element).isBlank()
+}
+
+/** 属性自身的文本内容（去首尾空白）；空白或缺失时为 null。 */
+fun DavProp.text(): String? = davTextOf(element).trim().ifEmpty { null }
+
+/** 第一个名为 [name] 的直接子元素的文本；不存在或为空时为 null。 */
+fun DavProp.childText(name: String): String? = element.firstChild(null, name)?.let(::davTextOf)?.trim()?.ifEmpty { null }
+
+/** 第一个命名空间匹配 [namespace]（null 表示任意）且名为 [name] 的直接子元素的文本。 */
+fun DavProp.childText(namespace: String?, name: String): String? =
+    element.firstChild(namespace, name)?.let(::davTextOf)?.trim()?.ifEmpty { null }
+
+/** 所有名为 [name] 的直接子元素的文本（如 `calendar-home-set` 的多个 `href`），忽略空文本。 */
+fun DavProp.childTexts(name: String): List<String> =
+    element.children().filter { it.davMatches(null, name) }.map { davTextOf(it).trim() }.filter { it.isNotEmpty() }
+
+/** 是否存在名为 [name]（任意命名空间）的后代元素（不含自身）。 */
+fun DavProp.hasDescendant(name: String): Boolean = hasDescendant(null, name)
+
+/**
+ * 是否存在命名空间匹配 [namespace] 且名为 [name] 的后代元素（不含自身）。
+ * [namespace] 为 null 表示任意命名空间；否则要求命名空间相等或为未知命名空间。
+ */
+fun DavProp.hasDescendant(namespace: String?, name: String): Boolean =
+    element.descendants().drop(1).any { it.davMatches(namespace, name) }
+
+object DavXml {
+    /** WebDAV 核心命名空间（RFC 4918）。 */
+    const val NS_DAV = "DAV:"
+
+    /** CalDAV 命名空间（RFC 4791）。 */
+    const val NS_CALDAV = "urn:ietf:params:xml:ns:caldav"
+
+    /** CalendarServer 扩展命名空间（`getctag` 等）。 */
+    const val NS_CALENDAR_SERVER = "http://calendarserver.org/ns/"
+
+    /** Apple iCal 扩展命名空间（`calendar-color` 等）。 */
+    const val NS_APPLE_ICAL = "http://apple.com/ns/ical/"
+
+    private val STATUS_LINE = Regex("""HTTP/\d+(?:\.\d+)?\s+(\d{3})""")
+
+    /**
+     * 解析 multistatus 文档，返回所有带 href 的 `response` 元素（文档顺序）。
+     * 空文档、非 XML、根元素不是 multistatus 等情况返回空列表，绝不抛异常。
+     */
+    fun parseMultistatus(xml: String): DavMultistatus {
+        val root = parseRootElement(xml) ?: return DavMultistatus(emptyList())
+        val responses = root.descendants()
+            .filter { it.davMatches(null, "response") }
+            .mapNotNull(::parseResponse)
+            .toList()
+        return DavMultistatus(responses)
+    }
+
+    /** 从 `HTTP/1.1 200 OK`（或裸 `200`）中取状态码；无法识别返回 null。 */
+    fun statusFromLine(line: String?): Int? {
+        val text = line?.trim() ?: return null
+        STATUS_LINE.find(text)?.let { return it.groupValues[1].toIntOrNull() }
+        return text.toIntOrNull()?.takeIf { it in 100..599 }
+    }
+
+    private fun parseResponse(element: Element): DavResponseElement? {
+        val href = element.firstChild(null, "href")?.let(::davTextOf)?.trim().orEmpty()
+        if (href.isEmpty()) return null
+        val status = element.firstChild(NS_DAV, "status")?.let(::davTextOf)?.let(::statusFromLine)
+        val propstats = element.children().filter { it.davMatches(null, "propstat") }.mapNotNull(::parsePropstat)
+        return DavResponseElement(href, status, propstats)
+    }
+
+    private fun parsePropstat(element: Element): DavPropstat? {
+        val status = element.firstChild(NS_DAV, "status")?.let(::davTextOf)?.let(::statusFromLine) ?: 200
+        val prop = element.firstChild(null, "prop") ?: return null
+        val props = LinkedHashMap<String, DavProp>()
+        for (child in prop.children()) {
+            val key = child.davLocalName().lowercase()
+            val candidate = DavProp(child)
+            val existing = props[key]
+            if (existing == null || (existing.isEmpty && !candidate.isEmpty)) props[key] = candidate
+        }
+        return DavPropstat(status, props)
+    }
+
+    /** 先按命名空间感知解析；失败（如前缀未声明）再退化为非命名空间解析；仍失败返回 null。 */
+    private fun parseRootElement(xml: String): Element? {
+        val text = xml.removePrefix("\uFEFF")
+        if (text.isBlank()) return null
+        val root = runCatching { parseDocument(text, namespaceAware = true) }
+            .recoverCatching { parseDocument(text, namespaceAware = false) }
+            .getOrNull()
+        return root
+    }
+
+    private fun parseDocument(xml: String, namespaceAware: Boolean): Element? =
+        newParser(namespaceAware).newDocumentBuilder().parse(InputSource(StringReader(xml))).documentElement
+
+    private fun newParser(namespaceAware: Boolean): DocumentBuilderFactory = DocumentBuilderFactory.newInstance().apply {
+        isNamespaceAware = namespaceAware
+        isValidating = false
+        // 禁用 DTD / 外部实体（防 XXE）；不同 JDK/Android 实现支持的特性集不同，逐项容错。
+        runCatching { setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true) }
+        runCatching { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
+        runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
+        runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
+        runCatching { setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false) }
+        runCatching { isExpandEntityReferences = false }
+    }
+}
+
+// ---- 文件内 DOM 辅助（无递归，抵抗深层嵌套） ----
+
+private val DAV_KNOWN_NAMESPACES = setOf(DavXml.NS_DAV, DavXml.NS_CALDAV, DavXml.NS_CALENDAR_SERVER, DavXml.NS_APPLE_ICAL)
+
+/** 合并 2xx propstat 的属性：键为小写 local name，同名属性以首个非空者为准。 */
+private fun mergeDavProps(propstats: List<DavPropstat>): Map<String, DavProp> {
+    val merged = LinkedHashMap<String, DavProp>()
+    for (propstat in propstats) {
+        if (propstat.status !in 200..299) continue
+        for ((key, candidate) in propstat.props) {
+            val existing = merged[key]
+            if (existing == null || (existing.isEmpty && !candidate.isEmpty)) merged[key] = candidate
+        }
+    }
+    return merged
+}
+
+private fun Element.davLocalName(): String = localName ?: nodeName.substringAfter(':', nodeName)
+
+private fun Element.davMatches(expectedNamespace: String?, localName: String): Boolean {
+    if (!davLocalName().equals(localName, ignoreCase = true)) return false
+    if (expectedNamespace == null) return true
+    val ns = namespaceURI
+    return ns.isNullOrEmpty() || ns == expectedNamespace || ns !in DAV_KNOWN_NAMESPACES
+}
+
+private fun Element.children(): List<Element> {
+    val result = ArrayList<Element>(childNodes.length)
+    for (i in 0 until childNodes.length) {
+        val node = childNodes.item(i)
+        if (node is Element) result += node
+    }
+    return result
+}
+
+private fun Element.hasElementChildren(): Boolean {
+    for (i in 0 until childNodes.length) if (childNodes.item(i) is Element) return true
+    return false
+}
+
+private fun Element.firstChild(namespace: String?, name: String): Element? = children().firstOrNull { it.davMatches(namespace, name) }
+
+/** 自身及全部后代元素，文档顺序（前序遍历）。 */
+private fun Element.descendants(): Sequence<Element> = sequence {
+    val stack = ArrayDeque<Element>()
+    stack.addLast(this@descendants)
+    while (stack.isNotEmpty()) {
+        val current = stack.removeLast()
+        yield(current)
+        val children = current.children()
+        for (i in children.indices.reversed()) stack.addLast(children[i])
+    }
+}
+
+/** 元素内全部文本与 CDATA 的拼接（不含注释），等价于 DOM `getTextContent()`。 */
+private fun davTextOf(element: Element): String {
+    val sb = StringBuilder()
+    val stack = ArrayDeque<Node>()
+    stack.addLast(element)
+    while (stack.isNotEmpty()) {
+        val node = stack.removeLast()
+        when (node.nodeType) {
+            Node.TEXT_NODE, Node.CDATA_SECTION_NODE -> sb.append(node.nodeValue)
+            Node.ELEMENT_NODE -> {
+                val children = node.childNodes
+                for (i in children.length - 1 downTo 0) {
+                    val child = children.item(i)
+                    if (child.nodeType == Node.ELEMENT_NODE || child.nodeType == Node.TEXT_NODE || child.nodeType == Node.CDATA_SECTION_NODE) {
+                        stack.addLast(child)
+                    }
+                }
+            }
+        }
+    }
+    return sb.toString()
+}

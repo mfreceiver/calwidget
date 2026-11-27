@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 自适应图标前景：白色日历页 + 品牌色页眉 + 装订环 + 日期点。安全区为 108dp 画布中央 66dp，本图形位于 32..78 之内。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- 装订环 -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M41.5,25.5 h3 a1.5,1.5 0 0 1 1.5,1.5 v9 a1.5,1.5 0 0 1 -1.5,1.5 h-3 a1.5,1.5 0 0 1 -1.5,-1.5 v-9 a1.5,1.5 0 0 1 1.5,-1.5 z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M63.5,25.5 h3 a1.5,1.5 0 0 1 1.5,1.5 v9 a1.5,1.5 0 0 1 -1.5,1.5 h-3 a1.5,1.5 0 0 1 -1.5,-1.5 v-9 a1.5,1.5 0 0 1 1.5,-1.5 z" />
+
+    <!-- 日历页 -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M36,31.5 h36 a4.5,4.5 0 0 1 4.5,4.5 v38 a4.5,4.5 0 0 1 -4.5,4.5 H36 a4.5,4.5 0 0 1 -4.5,-4.5 V36 a4.5,4.5 0 0 1 4.5,-4.5 z" />
+
+    <!-- 页眉 -->
+    <path
+        android:fillColor="#FF2F6BFF"
+        android:pathData="M36,31.5 h36 a4.5,4.5 0 0 1 4.5,4.5 v8.5 H31.5 V36 a4.5,4.5 0 0 1 4.5,-4.5 z" />
+
+    <!-- 日期点 -->
+    <path
+        android:fillColor="#FF2F6BFF"
+        android:pathData="M42,51.5 a2.5,2.5 0 1 0 0,5 a2.5,2.5 0 1 0 0,-5 z M54,51.5 a2.5,2.5 0 1 0 0,5 a2.5,2.5 0 1 0 0,-5 z M66,51.5 a2.5,2.5 0 1 0 0,5 a2.5,2.5 0 1 0 0,-5 z M42,62 a2.5,2.5 0 1 0 0,5 a2.5,2.5 0 1 0 0,-5 z M54,62 a2.5,2.5 0 1 0 0,5 a2.5,2.5 0 1 0 0,-5 z M66,62 a2.5,2.5 0 1 0 0,5 a2.5,2.5 0 1 0 0,-5 z" />
+</vector>

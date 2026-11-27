@@ -1,0 +1,143 @@
+package cn.vectory.calwidget.ui.settings
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import cn.vectory.calwidget.core.caldav.CalendarDiscovery
+import cn.vectory.calwidget.core.caldav.DiscoveryOutcome
+import cn.vectory.calwidget.core.model.Calendar
+import cn.vectory.calwidget.core.storage.CalendarRepository
+import cn.vectory.calwidget.data.credential.CredentialStore
+import cn.vectory.calwidget.di.AppGraph
+import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import javax.inject.Inject
+
+/** 日历管理页的一个日历条目（仅 UI 需要的字段）。 */
+data class CalendarItem(
+    val id: String,
+    val displayName: String,
+    val remoteUrl: String,
+    val remoteColor: String?,
+    val localColor: String?,
+    val isVisible: Boolean,
+    val isLocalReadonly: Boolean,
+    val remoteReadonly: Boolean,
+) {
+    val isReadonly: Boolean get() = isLocalReadonly || remoteReadonly
+    val isEditable: Boolean get() = isVisible && !isReadonly
+
+    /** 远端集合名（URL 末段），与显示名不同时作为副标题展示。 */
+    val remoteName: String?
+        get() = remoteUrl.trimEnd('/').substringAfterLast('/').takeIf { it.isNotEmpty() && it != displayName }
+}
+
+data class CalendarManagementUiState(
+    val loaded: Boolean = false,
+    val calendars: List<CalendarItem> = emptyList(),
+    val hasAccount: Boolean = false,
+    val isRediscovering: Boolean = false,
+    /** 最近一次「重新发现日历」的结果。 */
+    val outcome: DiscoveryOutcome? = null,
+    val addedCount: Int? = null,
+    val message: String? = null,
+) {
+    val failureText: String? get() = (outcome as? DiscoveryOutcome.Failure)?.let { DiscoveryMessages.describe(it.failure, it.detail) }
+}
+
+@HiltViewModel
+class CalendarManagementViewModel @Inject constructor(
+    private val credentialStore: CredentialStore,
+    private val calendarRepository: CalendarRepository,
+    private val discovery: CalendarDiscovery,
+) : ViewModel() {
+
+    private val _ui = MutableStateFlow(CalendarManagementUiState())
+    val ui: StateFlow<CalendarManagementUiState> = _ui
+
+    init {
+        refresh()
+    }
+
+    fun refresh() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val calendars = calendarRepository.list().map(Calendar::toItem)
+            val hasAccount = credentialStore.get() != null
+            _ui.update { it.copy(loaded = true, calendars = calendars, hasAccount = hasAccount) }
+        }
+    }
+
+    fun setVisible(id: String, isVisible: Boolean) = updateFlags(id) { it.copy(isVisible = isVisible) }
+
+    fun setLocalReadonly(id: String, isLocalReadonly: Boolean) = updateFlags(id) { it.copy(isLocalReadonly = isLocalReadonly) }
+
+    fun setLocalColor(id: String, localColor: String?) = updateFlags(id) { it.copy(localColor = localColor) }
+
+    /** 「恢复远端颜色」。 */
+    fun resetColor(id: String) = setLocalColor(id, null)
+
+    /** 乐观更新：先改 UI 再落库；失败时回滚为数据库实际状态并提示。 */
+    private fun updateFlags(id: String, transform: (CalendarItem) -> CalendarItem) {
+        val before = _ui.value.calendars
+        val target = before.firstOrNull { it.id == id }?.let(transform) ?: return
+        _ui.update { it.copy(calendars = before.map { calendar -> if (calendar.id == id) target else calendar }) }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                calendarRepository.updateLocalFlags(id, target.isVisible, target.isLocalReadonly, target.localColor)
+                // 可见性 / 颜色变化需立即重绘挂件并重算提醒（REQUIREMENTS §5/§6）
+                AppGraph.widgetRerender?.invoke()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val fresh = calendarRepository.list().map(Calendar::toItem)
+                _ui.update { it.copy(calendars = fresh, message = "保存失败：${e.message ?: e.javaClass.simpleName}") }
+            }
+        }
+    }
+
+    /** 「重新发现日历」：用已保存的凭据发现并只补入新日历（已有日历的本地标志不动）。 */
+    fun rediscover() {
+        if (_ui.value.isRediscovering) return
+        _ui.update { it.copy(isRediscovering = true, outcome = null, addedCount = null) }
+        viewModelScope.launch {
+            val stored = withContext(Dispatchers.IO) { credentialStore.get() }
+            if (stored == null) {
+                _ui.update { it.copy(isRediscovering = false, message = "请先配置账户", hasAccount = false) }
+                return@launch
+            }
+            when (val result = discovery.discoverSafely(stored.serverUrl, stored.username, stored.password)) {
+                is DiscoveryOutcome.Success -> {
+                    val (calendars, added) = withContext(Dispatchers.IO) {
+                        val now = System.currentTimeMillis()
+                        val count = CalendarImport.importNew(calendarRepository, result.result.calendars, now)
+                        calendarRepository.list().map(Calendar::toItem) to count
+                    }
+                    if (added > 0) AppGraph.requestSyncIfConfigured()
+                    _ui.update { it.copy(isRediscovering = false, outcome = result, addedCount = added, calendars = calendars) }
+                }
+                is DiscoveryOutcome.Failure -> _ui.update { it.copy(isRediscovering = false, outcome = result) }
+            }
+        }
+    }
+
+    fun messageShown() {
+        _ui.update { it.copy(message = null) }
+    }
+
+}
+
+private fun Calendar.toItem() = CalendarItem(
+    id = id,
+    displayName = displayName,
+    remoteUrl = remoteUrl,
+    remoteColor = remoteColor,
+    localColor = localColor,
+    isVisible = isVisible,
+    isLocalReadonly = isLocalReadonly,
+    remoteReadonly = remoteReadonly,
+)

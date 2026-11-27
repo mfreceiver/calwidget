@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  lint 基线（app 模块）。只关闭「项目策略已明确决定」的检查，其余保持默认，让每个里程碑的 lint 输出只剩真正需要处理的项。
+-->
+<lint>
+    <!-- 依赖版本由 AGENTS.md §2 白名单钉死（对齐 dshdroid），升级需用户确认，因此关闭“有更新版本”类提示 -->
+    <issue id="GradleDependency" severity="ignore" />
+    <issue id="NewerVersionAvailable" severity="ignore" />
+
+    <!-- targetSdk = 34 是产品基线（HyperOS 4 / Android 14），不是遗漏 -->
+    <issue id="OldTargetApi" severity="ignore" />
+
+    <!-- release 仅打包 arm64-v8a（真机 ABI），x86_64 只用于 debug 模拟器包 -->
+    <issue id="ChromeOsAbiSupport" severity="ignore" />
+
+    <!-- 自适应图标按惯例放在 mipmap-anydpi-v26（与 dshdroid / miwidget 一致）；minSdk 34 下 v26 限定符虽冗余但无害 -->
+    <issue id="ObsoleteSdkInt">
+        <ignore regexp="mipmap-anydpi-v26" />
+    </issue>
+</lint>

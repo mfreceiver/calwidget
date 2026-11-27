@@ -1,0 +1,593 @@
+package cn.vectory.calwidget.core.ical
+
+import cn.vectory.calwidget.core.model.EventDraft
+import cn.vectory.calwidget.core.model.EventTiming
+import cn.vectory.calwidget.core.model.RecurrencePreset
+import cn.vectory.calwidget.core.model.ReminderSpec
+import cn.vectory.calwidget.core.model.RruleEdit
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+import java.time.DayOfWeek
+import java.time.Duration
+import java.time.Instant
+import java.time.LocalDate
+import java.time.LocalTime
+
+/** RecurrencePreset.Freq 嵌套在 data class 内，这里起个别名。 */
+private typealias Freq = RecurrencePreset.Freq
+
+class DefaultIcsEditorTest : IcsTestBase() {
+    private val now = Instant.parse("2026-02-01T00:00:00Z")
+    private val t0 = Instant.parse("2026-01-01T01:00:00Z") // 2026-01-01 09:00 Asia/Shanghai
+
+    private val longX = "X-LONG-NOTE:" + "a".repeat(89) // 100 字节
+    private val attendee = "ATTENDEE;CN=\"Zhang, San; Mr.\";ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION:mailto:zhangsan@example.com"
+    private val location = "LOCATION;X-ORDER=2;LANGUAGE=zh-CN:3F 大会议室"
+    private val foldedRrule1 = "RRULE:FREQ=YEARLY;BYMONTH=1,2,3,4,5,6,7,8,9,10,11,12;BYMONTHDAY=1,2,3,4,5,6,7"
+    private val foldedRrule2 = " ,8,9,10,11,12,13,14,15;COUNT=100"
+
+    private val audioValarm = listOf("BEGIN:VALARM", "ACTION:AUDIO", "TRIGGER:-PT30M", "END:VALARM")
+
+    private fun richIcs(): String = ics(
+        "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Example//Test//ZH", "CALSCALE:GREGORIAN", "METHOD:PUBLISH", "X-WR-CALNAME:工作",
+        "BEGIN:VTIMEZONE", "TZID:Asia/Shanghai", "BEGIN:STANDARD", "DTSTART:19700101T000000", "TZOFFSETFROM:+0800", "TZOFFSETTO:+0800", "TZNAME:CST", "END:STANDARD", "END:VTIMEZONE",
+        "BEGIN:VEVENT", "UID:e1", "CREATED:20251201T000000Z", "DTSTAMP:20251201T000000Z", "LAST-MODIFIED:20251201T000000Z",
+        "DTSTART;TZID=Asia/Shanghai:20260101T090000", "DTEND;TZID=Asia/Shanghai:20260101T100000", "SUMMARY:旧标题",
+        "DESCRIPTION:旧描述\\n第二行", location, attendee, longX, "STATUS:CONFIRMED", "CLASS:PRIVATE", "URL:http://example.com/x",
+        *audioValarm.toTypedArray(),
+        "BEGIN:VALARM", "ACTION:DISPLAY", "DESCRIPTION:old", "TRIGGER:-PT10M", "END:VALARM",
+        "END:VEVENT", "END:VCALENDAR",
+    )
+
+    private fun line(text: String, prefix: String): String = logical(text).single { it.startsWith(prefix) }
+
+    private fun timedDraft(
+        ics: String, uid: String, zone: java.time.ZoneId = shanghai, summary: String = "x", shift: Duration = Duration.ZERO,
+        reminders: List<ReminderSpec> = emptyList(), recurrence: RruleEdit = RruleEdit.None, description: String? = null, location: String? = null,
+    ): EventDraft {
+        val idx = editor.index(ics, uid, zone)
+        return EventDraft(summary, EventTiming.Timed(Instant.ofEpochMilli(idx.startEpochMs).plus(shift), Instant.ofEpochMilli(idx.endEpochMs).plus(shift)), description, location, recurrence, reminders)
+    }
+
+    // ------------------------------------------------------------------ create
+
+    @Test
+    fun createTimedEventIsCanonical() {
+        val draft = EventDraft(
+            summary = "周会", timing = EventTiming.Timed(t0, t0.plusSeconds(3600)),
+            description = "带 \n 换行", location = "A;B, C", reminders = listOf(ReminderSpec.BeforeStart(15)),
+        )
+        val out = editor.create(draft, "uid-1", now)
+        val expected = ics(
+            "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//CalWidget//Android Calendar//ZH", "CALSCALE:GREGORIAN",
+            "BEGIN:VEVENT", "UID:uid-1", "DTSTAMP:20260201T000000Z", "CREATED:20260201T000000Z", "LAST-MODIFIED:20260201T000000Z", "SEQUENCE:0",
+            "DTSTART:20260101T010000Z", "DTEND:20260101T020000Z", "SUMMARY:周会", "DESCRIPTION:带 \\n 换行", "LOCATION:A\\;B\\, C",
+            "BEGIN:VALARM", "ACTION:DISPLAY", "DESCRIPTION:周会", "TRIGGER:-PT15M", "END:VALARM",
+            "END:VEVENT", "END:VCALENDAR",
+        )
+        assertEquals(expected, out)
+        assertEquals(out, IcsDocument.parse(out).serialize()) // 已是规范折行形态
+        val parsed = editor.parse(out)
+        assertEquals("-//CalWidget//Android Calendar//ZH", parsed.prodId)
+        val e = parsed.events.single()
+        assertEquals("uid-1", e.uid)
+        assertEquals("周会", e.summary)
+        assertEquals("带 \n 换行", e.description)
+        assertEquals("A;B, C", e.location)
+        assertEquals(IcsDateTime("20260101T010000Z", isUtc = true), e.dtStart)
+        assertEquals(AlarmTrigger.Relative(Duration.ofMinutes(-15), relatedStart = true), e.alarms.single().trigger)
+        assertTrue(e.alarms.single().isDisplay)
+        assertEquals(0, e.sequence)
+        val idx = editor.index(out, "uid-1", berlin)
+        assertEquals(t0.toEpochMilli(), idx.startEpochMs)
+        assertEquals(t0.plusSeconds(3600).toEpochMilli(), idx.endEpochMs)
+        assertFalse(idx.isAllDay)
+        assertFalse(idx.isFloating)
+        assertNull(idx.timezoneId)
+        assertEquals(15, idx.reminderMinutes)
+    }
+
+    @Test
+    fun createAllDayEventUsesExclusiveDates() {
+        val out = editor.create(EventDraft("全天", EventTiming.AllDay(LocalDate.of(2026, 1, 1), LocalDate.of(2026, 1, 3))), "uid-2", now)
+        val lines = logical(out)
+        assertEquals(listOf("DTSTART;VALUE=DATE:20260101"), lines.filter { it.startsWith("DTSTART") })
+        assertEquals(listOf("DTEND;VALUE=DATE:20260103"), lines.filter { it.startsWith("DTEND") })
+        assertFalse(lines.any { it.startsWith("VALARM") || it.startsWith("BEGIN:VALARM") })
+        val idx = editor.index(out, "uid-2", shanghai)
+        assertTrue(idx.isAllDay)
+        assertEquals(LocalDate.of(2026, 1, 1), idx.allDayStartDate)
+        assertEquals(LocalDate.of(2026, 1, 3), idx.allDayEndDateExcl)
+        assertNull(idx.reminderMinutes)
+    }
+
+    @Test
+    fun createAllDayRemindersAreSignedDurationsFromStartOfDay() {
+        val timing = EventTiming.AllDay(LocalDate.of(2026, 1, 1), LocalDate.of(2026, 1, 2))
+        val both = editor.create(EventDraft("全天", timing, reminders = listOf(ReminderSpec.AllDayAt(0, LocalTime.of(9, 0)), ReminderSpec.AllDayAt(-1, LocalTime.of(21, 0)))), "u", now)
+        assertEquals(
+            ics(
+                "BEGIN:VALARM", "ACTION:DISPLAY", "DESCRIPTION:全天", "TRIGGER;RELATED=START:-PT3H", "END:VALARM",
+                "BEGIN:VALARM", "ACTION:DISPLAY", "DESCRIPTION:全天", "TRIGGER;RELATED=START:PT9H", "END:VALARM",
+            ),
+            logical(both).filter { it.startsWith("BEGIN:VALARM") || it.startsWith("ACTION") || it.startsWith("DESCRIPTION:全天") || it.startsWith("TRIGGER") || it.startsWith("END:VALARM") }
+                .joinToString("\r\n", "", "\r\n"),
+        )
+        assertEquals(180, editor.index(both, "u", shanghai).reminderMinutes)
+        val morningOnly = editor.create(EventDraft("全天", timing, reminders = listOf(ReminderSpec.AllDayAt(0, LocalTime.of(9, 0)))), "u", now)
+        assertEquals("TRIGGER;RELATED=START:PT9H", line(morningOnly, "TRIGGER"))
+        assertEquals(-540, editor.index(morningOnly, "u", shanghai).reminderMinutes)
+        val eveningOnly = editor.create(EventDraft("全天", timing, reminders = listOf(ReminderSpec.AllDayAt(-1, LocalTime.of(21, 0)))), "u", now)
+        assertEquals("TRIGGER;RELATED=START:-PT3H", line(eveningOnly, "TRIGGER"))
+        assertEquals(180, editor.index(eveningOnly, "u", berlin).reminderMinutes)
+    }
+
+    @Test
+    fun createFloatingTimedEventUsesSystemDefaultWallTime() {
+        val out = editor.create(EventDraft("浮动", EventTiming.Timed(t0, t0.plusSeconds(3600), floating = true)), "u", now)
+        assertEquals(listOf("DTSTART:20260101T090000"), logical(out).filter { it.startsWith("DTSTART") })
+        assertEquals(listOf("DTEND:20260101T100000"), logical(out).filter { it.startsWith("DTEND") })
+        val idx = editor.index(out, "u", shanghai)
+        assertTrue(idx.isFloating)
+        assertEquals(t0.toEpochMilli(), idx.startEpochMs)
+        assertNull(idx.timezoneId)
+        // BeforeStart(0) → PT0S
+        val zero = editor.create(EventDraft("零", EventTiming.Timed(t0, t0.plusSeconds(3600)), reminders = listOf(ReminderSpec.BeforeStart(0))), "u", now)
+        assertEquals("TRIGGER:PT0S", line(zero, "TRIGGER"))
+    }
+
+    @Test
+    fun createWritesRruleOnlyForPreset() {
+        val timing = EventTiming.Timed(t0, t0.plusSeconds(3600))
+        val preset = RecurrencePreset(Freq.WEEKLY, byDay = listOf(DayOfWeek.WEDNESDAY, DayOfWeek.MONDAY), count = 10)
+        val out = editor.create(EventDraft("重复", timing, recurrence = RruleEdit.Preset(preset)), "u", now)
+        assertEquals("RRULE:FREQ=WEEKLY;WKST=MO;BYDAY=MO,WE;COUNT=10", line(out, "RRULE"))
+        assertEquals(preset.toRruleText(false), RecurrencePreset.fromRruleText(line(out, "RRULE").substringAfter(":"))?.toRruleText(false)) // BYDAY 顺序无关
+        assertEquals("UNTIL=20260331T235959Z", RecurrencePreset(Freq.DAILY, until = LocalDate.of(2026, 3, 31)).toRruleText(allDay = false).substringAfter(";"))
+        assertFalse(logical(editor.create(EventDraft("不重复", timing), "u", now)).any { it.startsWith("RRULE") })
+        assertFalse(logical(editor.create(EventDraft("保留", timing, recurrence = RruleEdit.KeepOriginal), "u", now)).any { it.startsWith("RRULE") })
+    }
+
+    // ------------------------------------------------------------------ parse
+
+    @Test
+    fun parseExtractsEventsTimezonesAndAlarms() {
+        val parsed = editor.parse(richIcs())
+        assertEquals("-//Example//Test//ZH", parsed.prodId)
+        assertEquals(listOf("Asia/Shanghai"), parsed.vtimezones.keys.toList())
+        assertTrue(parsed.vtimezones.getValue("Asia/Shanghai").startsWith("BEGIN:VTIMEZONE\r\n"))
+        assertTrue(parsed.vtimezones.getValue("Asia/Shanghai").endsWith("TZOFFSETTO:+0800\r\nTZNAME:CST\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n"))
+        val e = parsed.events.single()
+        assertEquals("e1", e.uid)
+        assertEquals("旧标题", e.summary)
+        assertEquals("旧描述\n第二行", e.description)
+        assertEquals("3F 大会议室", e.location)
+        assertEquals(IcsDateTime("20260101T090000", tzid = "Asia/Shanghai"), e.dtStart)
+        assertEquals(IcsDateTime("20260101T100000", tzid = "Asia/Shanghai"), e.dtEnd)
+        assertNull(e.duration)
+        assertNull(e.rrule)
+        assertEquals("CONFIRMED", e.status)
+        assertNull(e.sequence)
+        assertEquals(listOf("AUDIO", "DISPLAY"), e.alarms.map { it.action })
+        assertEquals(AlarmTrigger.Relative(Duration.ofMinutes(-30), relatedStart = true), e.alarms[0].trigger)
+        assertEquals("old", e.alarms[1].description)
+        assertEquals(listOf(e.alarms[1]), e.displayAlarms)
+        assertEquals(e, parsed.mainEvent("e1"))
+        assertEquals(e, parsed.mainEvent())
+    }
+
+    @Test
+    fun parseReadsAbsoluteAndEndRelatedTriggers() {
+        val text = ics(
+            "BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:a", "DTSTART:20260101T010000Z", "DTEND:20260101T020000Z",
+            "BEGIN:VALARM", "ACTION:DISPLAY", "TRIGGER;VALUE=DATE-TIME:20260101T003000Z", "END:VALARM",
+            "BEGIN:VALARM", "ACTION:DISPLAY", "TRIGGER;RELATED=END:-PT10M", "END:VALARM",
+            "BEGIN:VALARM", "ACTION:DISPLAY", "TRIGGER;VALUE=DURATION:-PT5M", "END:VALARM",
+            "BEGIN:VALARM", "ACTION:NONE", "TRIGGER;VALUE=DATE-TIME;TZID=Asia/Shanghai:20260101T003000", "END:VALARM",
+            "END:VEVENT", "END:VCALENDAR",
+        )
+        val triggers = editor.parse(text).events.single().alarms.map { it.trigger }
+        assertEquals(AlarmTrigger.Absolute(Instant.parse("2026-01-01T00:30:00Z"), utc), triggers[0])
+        assertEquals(AlarmTrigger.Relative(Duration.ofMinutes(-10), relatedStart = false), triggers[1])
+        assertEquals(AlarmTrigger.Relative(Duration.ofMinutes(-5), relatedStart = true), triggers[2])
+        assertEquals(AlarmTrigger.Absolute(Instant.parse("2025-12-31T16:30:00Z"), shanghai), triggers[3])
+        val idx = editor.index(text, "a", utc)
+        assertEquals(30, idx.reminderMinutes) // END 相关的 -PT10M 触发于 01:50Z → 提前量 -50，取最早的 00:30Z → 30
+    }
+
+    @Test
+    fun parseWithoutVeventGivesEmptyCalendar() {
+        val parsed = editor.parse(ics("BEGIN:VCALENDAR", "BEGIN:VTODO", "UID:t", "END:VTODO", "END:VCALENDAR"))
+        assertTrue(parsed.events.isEmpty())
+        assertNull(parsed.mainEvent())
+        assertNull(parsed.mainEvent("nope"))
+    }
+
+    // ------------------------------------------------------------------ index
+
+    @Test
+    fun indexAllDayEpochsDependOnZone() {
+        val text = ics("BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:a", "DTSTART;VALUE=DATE:20260101", "DTEND;VALUE=DATE:20260102", "SUMMARY:元旦", "END:VEVENT", "END:VCALENDAR")
+        val inShanghai = editor.index(text, "a", shanghai)
+        val inBerlin = editor.index(text, "a", berlin)
+        val inUtc = editor.index(text, "a", utc)
+        assertEquals(LocalDate.of(2026, 1, 1).atStartOfDay(shanghai).toInstant().toEpochMilli(), inShanghai.startEpochMs)
+        assertEquals(LocalDate.of(2026, 1, 2).atStartOfDay(shanghai).toInstant().toEpochMilli(), inShanghai.endEpochMs)
+        assertEquals(LocalDate.of(2026, 1, 1).atStartOfDay(berlin).toInstant().toEpochMilli(), inBerlin.startEpochMs)
+        assertEquals(Instant.parse("2026-01-01T00:00:00Z").toEpochMilli(), inUtc.startEpochMs)
+        assertNotEquals(inShanghai.startEpochMs, inBerlin.startEpochMs)
+        assertEquals(inShanghai.startEpochMs + 8 * 3600_000L, inUtc.startEpochMs)
+        assertTrue(inUtc.isAllDay)
+        assertEquals("元旦", inUtc.summary)
+        assertNull(inUtc.timezoneId)
+        assertFalse(inUtc.isFloating)
+        assertEquals(LocalDate.of(2026, 1, 1), inUtc.allDayStartDate)
+        assertEquals(LocalDate.of(2026, 1, 2), inUtc.allDayEndDateExcl)
+        // 无 DTEND 的全天事件 = 一天
+        val single = editor.index(ics("BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:a", "DTSTART;VALUE=DATE:20260101", "END:VEVENT", "END:VCALENDAR"), "a", utc)
+        assertEquals(single.startEpochMs + 86_400_000L, single.endEpochMs)
+        // 全天 + DURATION
+        val twoDays = editor.index(ics("BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:a", "DTSTART;VALUE=DATE:20260101", "DURATION:P2D", "END:VEVENT", "END:VCALENDAR"), "a", utc)
+        assertEquals(LocalDate.of(2026, 1, 3), twoDays.allDayEndDateExcl)
+    }
+
+    @Test
+    fun indexTimedVariants() {
+        val durationBased = editor.index(ics("BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:a", "DTSTART:20260101T090000Z", "DURATION:P1DT1H", "END:VEVENT", "END:VCALENDAR"), "a", berlin)
+        assertEquals(Instant.parse("2026-01-01T09:00:00Z").toEpochMilli(), durationBased.startEpochMs)
+        assertEquals(Instant.parse("2026-01-02T10:00:00Z").toEpochMilli(), durationBased.endEpochMs)
+        assertNull(durationBased.timezoneId)
+        assertFalse(durationBased.isFloating)
+
+        val floating = editor.index(ics("BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:a", "DTSTART:20260101T090000", "DTEND:20260101T100000", "END:VEVENT", "END:VCALENDAR"), "a", berlin)
+        assertEquals(Instant.parse("2026-01-01T08:00:00Z").toEpochMilli(), floating.startEpochMs)
+        assertTrue(floating.isFloating)
+        assertNull(floating.timezoneId)
+
+        val zoned = editor.index(ics("BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:a", "DTSTART;TZID=Asia/Shanghai:20260101T090000", "DTEND:20260101T030000Z", "END:VEVENT", "END:VCALENDAR"), "a", berlin)
+        assertEquals(Instant.parse("2026-01-01T01:00:00Z").toEpochMilli(), zoned.startEpochMs)
+        assertEquals("Asia/Shanghai", zoned.timezoneId)
+
+        val windows = editor.index(ics("BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:a", "DTSTART;TZID=China Standard Time:20260101T090000", "END:VEVENT", "END:VCALENDAR"), "a", berlin)
+        assertEquals(zoned.startEpochMs, windows.startEpochMs)
+        assertEquals("Asia/Shanghai", windows.timezoneId)
+        assertEquals(windows.startEpochMs, windows.endEpochMs) // 无 DTEND/DURATION → 零时长
+
+        val utcNamed = editor.index(ics("BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:a", "DTSTART;TZID=UTC:20260101T090000", "END:VEVENT", "END:VCALENDAR"), "a", berlin)
+        assertNull(utcNamed.timezoneId)
+    }
+
+    @Test
+    fun indexReminderMinutes() {
+        fun withAlarm(vararg alarm: String): Int? = editor.index(
+            ics("BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:a", "DTSTART:20260101T010000Z", "DTEND:20260101T020000Z", *alarm, "END:VEVENT", "END:VCALENDAR"), "a", utc,
+        ).reminderMinutes
+
+        assertEquals(15, withAlarm("BEGIN:VALARM", "ACTION:DISPLAY", "TRIGGER:-PT15M", "END:VALARM"))
+        assertEquals(30, withAlarm("BEGIN:VALARM", "ACTION:DISPLAY", "TRIGGER;VALUE=DATE-TIME:20260101T003000Z", "END:VALARM"))
+        assertEquals(-10, withAlarm("BEGIN:VALARM", "ACTION:DISPLAY", "TRIGGER:PT10M", "END:VALARM"))
+        assertEquals(30, withAlarm("BEGIN:VALARM", "ACTION:DISPLAY", "TRIGGER:-PT10M", "END:VALARM", "BEGIN:VALARM", "ACTION:DISPLAY", "TRIGGER:-PT30M", "END:VALARM"))
+        assertEquals(60, withAlarm("BEGIN:VALARM", "ACTION:DISPLAY", "TRIGGER:-PT1H", "END:VALARM", "BEGIN:VALARM", "ACTION:DISPLAY", "TRIGGER:-PT10M", "END:VALARM"))
+        assertNull(withAlarm("BEGIN:VALARM", "ACTION:AUDIO", "TRIGGER:-PT10M", "END:VALARM"))
+        assertNull(withAlarm("BEGIN:VALARM", "ACTION:DISPLAY", "TRIGGER;VALUE=DATE-TIME:garbage", "END:VALARM"))
+        assertNull(withAlarm())
+    }
+
+    @Test
+    fun indexWithoutVeventThrows() {
+        try {
+            editor.index(ics("BEGIN:VCALENDAR", "END:VCALENDAR"), "x", utc)
+            fail("expected IllegalArgumentException")
+        } catch (e: IllegalArgumentException) {
+            assertEquals("VCALENDAR 中没有 VEVENT", e.message)
+        }
+        try {
+            editor.update(ics("BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:b", "DTSTART:20260101T010000Z", "END:VEVENT", "END:VCALENDAR"), "missing", timedDraft(richIcs(), "e1"), now, utc)
+            fail("expected IllegalArgumentException")
+        } catch (e: IllegalArgumentException) {
+            assertTrue(e.message!!.contains("missing"))
+        }
+    }
+
+    // ------------------------------------------------------------------ update
+
+    @Test
+    fun updatePreservesUnrelatedBytesAndBumpsRevision() {
+        val input = richIcs()
+        val out = editor.update(input, "e1", timedDraft(input, "e1", summary = "新标题", description = "旧描述\n第二行", location = "3F 大会议室", reminders = listOf(ReminderSpec.BeforeStart(15))), now, shanghai)
+        val lines = logical(out)
+        // 未受管内容逐字节不变（含 100 字节的 X- 行、不寻常参数顺序的 LOCATION、带引号参数的 ATTENDEE）
+        listOf(attendee, longX, location, "STATUS:CONFIRMED", "CLASS:PRIVATE", "URL:http://example.com/x", "CREATED:20251201T000000Z",
+            "DTSTART;TZID=Asia/Shanghai:20260101T090000", "DTEND;TZID=Asia/Shanghai:20260101T100000", "METHOD:PUBLISH", "X-WR-CALNAME:工作", "PRODID:-//Example//Test//ZH").forEach {
+            assertTrue(it, lines.contains(it))
+        }
+        assertTrue(out.contains("\r\n$longX\r\n")) // 原本未折行的长行保持原物理形态
+        assertEquals(component(input, "VTIMEZONE"), component(out, "VTIMEZONE"))
+        // 受管内容
+        assertEquals(listOf("SUMMARY:新标题"), lines.filter { it.startsWith("SUMMARY") })
+        assertEquals("DTSTAMP:20260201T000000Z", line(out, "DTSTAMP"))
+        assertEquals("LAST-MODIFIED:20260201T000000Z", line(out, "LAST-MODIFIED"))
+        assertEquals("SEQUENCE:1", line(out, "SEQUENCE")) // 缺失 → 1
+        // DISPLAY VALARM 按草稿重写（原位）；AUDIO VALARM 逐字节不变
+        assertEquals(ics(*audioValarm.toTypedArray()), component(out, "VALARM", 0))
+        assertEquals(ics("BEGIN:VALARM", "ACTION:DISPLAY", "DESCRIPTION:新标题", "TRIGGER:-PT15M", "END:VALARM"), component(out, "VALARM", 1))
+        val vevent = IcsDocument.parse(out).findComponents("VEVENT").single()
+        assertEquals(listOf("VALARM", "VALARM"), vevent.children.map { it.name })
+        assertEquals(listOf("SUMMARY:新标题"), vevent.props("SUMMARY").map { it.raw }) // 只看 VEVENT 直接属性（VALARM 内也有 DESCRIPTION）
+        assertEquals(listOf("DESCRIPTION:旧描述\\n第二行"), vevent.props("DESCRIPTION").map { it.raw })
+    }
+
+    @Test
+    fun updateReplacesDisplayAlarmsAndKeepsAudioByteForByte() {
+        val input = richIcs()
+        val out = editor.update(input, "e1", timedDraft(input, "e1", summary = "新标题", description = "旧描述\n第二行", location = "3F 大会议室", reminders = listOf(ReminderSpec.BeforeStart(15))), now, shanghai)
+        val lines = logical(out)
+        assertEquals(1, lines.count { it == "ACTION:DISPLAY" })
+        assertEquals(1, lines.count { it.startsWith("TRIGGER") && it.contains("PT15M") })
+        assertFalse(lines.contains("TRIGGER:-PT10M"))
+        assertEquals(component(input, "VALARM", 0), component(out, "VALARM", 0))
+        assertEquals(ics("BEGIN:VALARM", "ACTION:DISPLAY", "DESCRIPTION:新标题", "TRIGGER:-PT15M", "END:VALARM"), component(out, "VALARM", 1))
+        assertEquals(15, editor.index(out, "e1", shanghai).reminderMinutes)
+        // DISPLAY 数量多于原有 → 追加到末尾；少于原有 → 原位替换并移除多余
+        val two = editor.update(input, "e1", timedDraft(input, "e1", summary = "旧标题", reminders = listOf(ReminderSpec.BeforeStart(5), ReminderSpec.BeforeStart(30))), now, shanghai)
+        val alarms = IcsDocument.parse(two).findComponents("VEVENT").single().children
+        assertEquals(listOf("VALARM", "VALARM", "VALARM"), alarms.map { it.name })
+        assertEquals(ics("BEGIN:VALARM", "ACTION:DISPLAY", "DESCRIPTION:旧标题", "TRIGGER:-PT30M", "END:VALARM"), component(two, "VALARM", 1)) // 原位替换（按触发先后排序）
+        assertEquals(ics("BEGIN:VALARM", "ACTION:DISPLAY", "DESCRIPTION:旧标题", "TRIGGER:-PT5M", "END:VALARM"), component(two, "VALARM", 2)) // 多出的追加到末尾
+        assertEquals(30, editor.index(two, "e1", shanghai).reminderMinutes)
+    }
+
+    @Test
+    fun updateRemovesDescriptionWhenClearedAndInsertsWhenAdded() {
+        val cleared = editor.update(richIcs(), "e1", timedDraft(richIcs(), "e1"), now, shanghai)
+        assertFalse(logical(cleared).any { it.startsWith("DESCRIPTION") })
+        val noDesc = ics("BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:e1", "DTSTAMP:20251201T000000Z", "DTSTART:20260101T010000Z", "DTEND:20260101T020000Z", "SUMMARY:s", "END:VEVENT", "END:VCALENDAR")
+        val added = editor.update(noDesc, "e1", EventDraft("s", EventTiming.Timed(t0, t0.plusSeconds(3600)), description = "备注", location = "A"), now, utc)
+        val lines = logical(added)
+        assertEquals(listOf("DESCRIPTION:备注"), lines.filter { it.startsWith("DESCRIPTION") })
+        assertEquals(listOf("LOCATION:A"), lines.filter { it.startsWith("LOCATION") })
+        assertTrue(lines.indexOf("SUMMARY:s") < lines.indexOf("DESCRIPTION:备注"))
+        assertTrue(lines.indexOf("DESCRIPTION:备注") < lines.indexOf("LOCATION:A"))
+        assertEquals("SUMMARY:s", line(added, "SUMMARY"))
+    }
+
+    @Test
+    fun updateWritesDtendAndRemovesDuration() {
+        val input = ics("BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:d", "DTSTAMP:20251201T000000Z", "DTSTART:20260101T090000Z", "DURATION:PT1H30M", "SUMMARY:x", "END:VEVENT", "END:VCALENDAR")
+        val same = editor.update(input, "d", timedDraft(input, "d", utc), now, utc)
+        assertEquals("DTEND:20260101T103000Z", line(same, "DTEND"))
+        assertFalse(logical(same).any { it.startsWith("DURATION") })
+        assertEquals(Instant.parse("2026-01-01T10:30:00Z").toEpochMilli(), editor.index(same, "d", utc).endEpochMs)
+
+        val shifted = editor.update(input, "d", timedDraft(input, "d", utc, shift = Duration.ofHours(1)), now, utc)
+        val lines = logical(shifted)
+        assertEquals(listOf("DTSTART:20260101T100000Z"), lines.filter { it.startsWith("DTSTART") })
+        assertEquals(listOf("DTEND:20260101T113000Z"), lines.filter { it.startsWith("DTEND") })
+        assertFalse(lines.any { it.startsWith("DURATION") })
+        // DTEND 紧跟 DTSTART
+        assertEquals(lines.indexOf("DTSTART:20260101T100000Z") + 1, lines.indexOf("DTEND:20260101T113000Z"))
+
+        // 带 TZID 的 DTSTART + DURATION → DTEND 沿用 TZID
+        val zoned = ics("BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:d", "DTSTART;TZID=Asia/Shanghai:20260101T090000", "DURATION:PT1H30M", "SUMMARY:x", "END:VEVENT", "END:VCALENDAR")
+        assertEquals("DTEND;TZID=Asia/Shanghai:20260101T103000", line(editor.update(zoned, "d", timedDraft(zoned, "d", shanghai), now, shanghai), "DTEND"))
+    }
+
+    @Test
+    fun updateKeepsStartValueTypeWhenShifted() {
+        val shifted = editor.update(richIcs(), "e1", timedDraft(richIcs(), "e1", shift = Duration.ofHours(1)), now, shanghai)
+        val event = logical(component(shifted, "VEVENT"))
+        assertEquals(listOf("DTSTART;TZID=Asia/Shanghai:20260101T100000"), event.filter { it.startsWith("DTSTART") })
+        assertEquals(listOf("DTEND;TZID=Asia/Shanghai:20260101T110000"), event.filter { it.startsWith("DTEND") })
+        assertEquals("DTSTART:19700101T000000", line(component(shifted, "VTIMEZONE"), "DTSTART")) // VTIMEZONE 不受影响
+
+        val floating = ics("BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:f", "DTSTART:20260101T090000", "DTEND:20260101T100000", "SUMMARY:s", "END:VEVENT", "END:VCALENDAR")
+        val floatingOut = editor.update(floating, "f", timedDraft(floating, "f", shanghai, shift = Duration.ofHours(1)), now, shanghai)
+        assertEquals(listOf("DTSTART:20260101T100000"), logical(floatingOut).filter { it.startsWith("DTSTART") })
+        assertEquals(listOf("DTEND:20260101T110000"), logical(floatingOut).filter { it.startsWith("DTEND") })
+
+        val utcEvent = ics("BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:u", "DTSTART:20260101T010000Z", "DTEND:20260101T020000Z", "SUMMARY:s", "END:VEVENT", "END:VCALENDAR")
+        val utcOut = editor.update(utcEvent, "u", timedDraft(utcEvent, "u", utc, shift = Duration.ofMinutes(30)), now, utc)
+        assertEquals(listOf("DTSTART:20260101T013000Z"), logical(utcOut).filter { it.startsWith("DTSTART") })
+
+        val windows = ics("BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:w", "DTSTART;TZID=China Standard Time:20260101T090000", "DTEND;TZID=China Standard Time:20260101T100000", "END:VEVENT", "END:VCALENDAR")
+        val windowsOut = editor.update(windows, "w", timedDraft(windows, "w", shanghai, shift = Duration.ofHours(1)), now, shanghai)
+        assertEquals(listOf("DTSTART;TZID=China Standard Time:20260101T100000"), logical(windowsOut).filter { it.startsWith("DTSTART") })
+        assertEquals(Instant.parse("2026-01-01T02:00:00Z").toEpochMilli(), editor.index(windowsOut, "w", shanghai).startEpochMs)
+    }
+
+    @Test
+    fun updateConvertsBetweenAllDayAndTimed() {
+        val allDay = ics("BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:a", "DTSTART;VALUE=DATE:20260101", "DTEND;VALUE=DATE:20260102", "SUMMARY:s", "END:VEVENT", "END:VCALENDAR")
+        val toTimed = editor.update(allDay, "a", EventDraft("s", EventTiming.Timed(t0, t0.plusSeconds(3600))), now, utc)
+        assertEquals(listOf("DTSTART:20260101T010000Z"), logical(toTimed).filter { it.startsWith("DTSTART") })
+        assertEquals(listOf("DTEND:20260101T020000Z"), logical(toTimed).filter { it.startsWith("DTEND") })
+        assertFalse(logical(toTimed).any { it.contains("VALUE=DATE") })
+
+        val timed = richIcs()
+        val toAllDay = editor.update(timed, "e1", EventDraft("s", EventTiming.AllDay(LocalDate.of(2026, 1, 3), LocalDate.of(2026, 1, 5))), now, shanghai)
+        val allDayEvent = logical(component(toAllDay, "VEVENT"))
+        assertEquals(listOf("DTSTART;VALUE=DATE:20260103"), allDayEvent.filter { it.startsWith("DTSTART") })
+        assertEquals(listOf("DTEND;VALUE=DATE:20260105"), allDayEvent.filter { it.startsWith("DTEND") })
+
+        val shiftedAllDay = editor.update(allDay, "a", EventDraft("s", EventTiming.AllDay(LocalDate.of(2026, 1, 2), LocalDate.of(2026, 1, 4))), now, utc)
+        assertEquals(listOf("DTSTART;VALUE=DATE:20260102"), logical(shiftedAllDay).filter { it.startsWith("DTSTART") })
+        assertEquals(listOf("DTEND;VALUE=DATE:20260104"), logical(shiftedAllDay).filter { it.startsWith("DTEND") })
+
+        // 全天事件的提醒按相对当天 00:00 的带符号时长写出
+        val evening = editor.update(allDay, "a", EventDraft("s", EventTiming.AllDay(LocalDate.of(2026, 1, 1), LocalDate.of(2026, 1, 2)), reminders = listOf(ReminderSpec.AllDayAt(-1, LocalTime.of(21, 0)))), now, utc)
+        assertEquals("TRIGGER;RELATED=START:-PT3H", line(evening, "TRIGGER"))
+        assertEquals(180, editor.index(evening, "a", shanghai).reminderMinutes)
+    }
+
+    @Test
+    fun updateRruleFidelity() {
+        val base = listOf("BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:r", "DTSTAMP:20251201T000000Z", "DTSTART;TZID=Asia/Shanghai:20260101T090000", "DTEND;TZID=Asia/Shanghai:20260101T100000")
+        val simple = ics(*base.toTypedArray(), "RRULE:FREQ=MONTHLY;BYDAY=2TU;BYSETPOS=1", "RDATE:20260108T010000Z", "SUMMARY:complex", "END:VEVENT", "END:VCALENDAR")
+        val folded = ics(*base.toTypedArray(), foldedRrule1, foldedRrule2, "SUMMARY:complex", "END:VEVENT", "END:VCALENDAR")
+
+        val keep = editor.update(simple, "r", timedDraft(simple, "r", summary = "complex", recurrence = RruleEdit.KeepOriginal), now, shanghai)
+        listOf("UID:r", "DTSTART;TZID=Asia/Shanghai:20260101T090000", "DTEND;TZID=Asia/Shanghai:20260101T100000", "RDATE:20260108T010000Z", "SUMMARY:complex")
+            .forEach { assertTrue(it, logical(keep).contains(it)) }
+        assertTrue(logical(keep).indexOf("RRULE:FREQ=MONTHLY;BYDAY=2TU;BYSETPOS=1") < logical(keep).indexOf("SUMMARY:complex")) // 行本身逐字节保留，仅因插入 LAST-MODIFIED/SEQUENCE 而后移
+        val keepFolded = editor.update(folded, "r", timedDraft(folded, "r", summary = "complex", recurrence = RruleEdit.KeepOriginal), now, shanghai)
+        assertTrue(keepFolded.contains("\r\n$foldedRrule1\r\n$foldedRrule2\r\n")) // 原折行形态逐字节保留
+
+        val none = editor.update(simple, "r", timedDraft(simple, "r", recurrence = RruleEdit.None), now, shanghai)
+        assertFalse(logical(none).any { it.startsWith("RRULE") })
+        assertEquals(listOf("RDATE:20260108T010000Z"), logical(none).filter { it.startsWith("RDATE") }) // RDATE 保留
+
+        val preset = editor.update(simple, "r", timedDraft(simple, "r", recurrence = RruleEdit.Preset(RecurrencePreset(Freq.DAILY, interval = 3))), now, shanghai)
+        val presetLines = logical(preset)
+        assertEquals(listOf("RRULE:FREQ=DAILY;INTERVAL=3"), presetLines.filter { it.startsWith("RRULE") })
+        assertEquals(logical(keep).indexOf("RRULE:FREQ=MONTHLY;BYDAY=2TU;BYSETPOS=1"), presetLines.indexOf("RRULE:FREQ=DAILY;INTERVAL=3")) // 原位替换
+
+        // 语义相同（仅 part 顺序 / BYDAY 顺序不同）→ 原文逐字节保留
+        val reordered = ics(*base.toTypedArray(), "RRULE:INTERVAL=2;FREQ=MONTHLY", "SUMMARY:complex", "END:VEVENT", "END:VCALENDAR")
+        val unchanged = editor.update(reordered, "r", timedDraft(reordered, "r", recurrence = RruleEdit.Preset(RecurrencePreset(Freq.MONTHLY, interval = 2))), now, shanghai)
+        assertEquals(listOf("RRULE:INTERVAL=2;FREQ=MONTHLY"), logical(unchanged).filter { it.startsWith("RRULE") })
+        val reversedDays = ics(*base.toTypedArray(), "RRULE:FREQ=WEEKLY;BYDAY=WE,MO;WKST=MO", "SUMMARY:complex", "END:VEVENT", "END:VCALENDAR")
+        assertEquals("RRULE:FREQ=WEEKLY;BYDAY=WE,MO;WKST=MO", line(editor.update(reversedDays, "r", timedDraft(reversedDays, "r", recurrence = RruleEdit.Preset(RecurrencePreset(Freq.WEEKLY, byDay = listOf(DayOfWeek.MONDAY, DayOfWeek.WEDNESDAY)))), now, shanghai), "RRULE"))
+        // part 集合不同（如多出 INTERVAL=1、BYSETPOS）→ 以预设重写
+        val redundantInterval = ics(*base.toTypedArray(), "RRULE:INTERVAL=1;FREQ=DAILY", "SUMMARY:complex", "END:VEVENT", "END:VCALENDAR")
+        assertEquals("RRULE:FREQ=DAILY", line(editor.update(redundantInterval, "r", timedDraft(redundantInterval, "r", recurrence = RruleEdit.Preset(RecurrencePreset(Freq.DAILY))), now, shanghai), "RRULE"))
+        val complex = ics(*base.toTypedArray(), "RRULE:BYSETPOS=1;FREQ=MONTHLY;BYDAY=2TU", "SUMMARY:complex", "END:VEVENT", "END:VCALENDAR")
+        assertEquals("RRULE:FREQ=MONTHLY", line(editor.update(complex, "r", timedDraft(complex, "r", recurrence = RruleEdit.Preset(RecurrencePreset(Freq.MONTHLY))), now, shanghai), "RRULE"))
+    }
+
+    @Test
+    fun updateIncrementsSequenceAndKeepsCreated() {
+        val seq7 = richIcs().replace("DTSTAMP:20251201T000000Z", "SEQUENCE:7\r\nDTSTAMP:20251201T000000Z")
+        val out = editor.update(seq7, "e1", timedDraft(seq7, "e1"), now, shanghai)
+        assertEquals("SEQUENCE:8", line(out, "SEQUENCE"))
+        assertEquals("CREATED:20251201T000000Z", line(out, "CREATED"))
+        assertEquals("DTSTAMP:20260201T000000Z", line(out, "DTSTAMP"))
+        assertEquals("LAST-MODIFIED:20260201T000000Z", line(out, "LAST-MODIFIED"))
+        val bogus = richIcs().replace("DTSTAMP:20251201T000000Z", "SEQUENCE:abc\r\nDTSTAMP:20251201T000000Z")
+        assertEquals("SEQUENCE:1", line(editor.update(bogus, "e1", timedDraft(bogus, "e1"), now, shanghai), "SEQUENCE"))
+        // 缺 LAST-MODIFIED → 补上
+        val noLast = ics("BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:n", "DTSTART:20260101T010000Z", "DTEND:20260101T020000Z", "SUMMARY:s", "END:VEVENT", "END:VCALENDAR")
+        val outNoLast = editor.update(noLast, "n", timedDraft(noLast, "n", utc), now, utc)
+        assertEquals(listOf("LAST-MODIFIED:20260201T000000Z"), logical(outNoLast).filter { it.startsWith("LAST-MODIFIED") })
+        assertEquals(listOf("DTSTAMP:20260201T000000Z"), logical(outNoLast).filter { it.startsWith("DTSTAMP") })
+    }
+
+    @Test
+    fun updateWithNullUidTargetsMainEvent() {
+        val out = editor.update(richIcs(), null, timedDraft(richIcs(), "e1", summary = "无 uid"), now, shanghai)
+        assertEquals("SUMMARY:无 uid", line(out, "SUMMARY"))
+    }
+
+    // ------------------------------------------------------------------ RECURRENCE-ID
+
+    @Test
+    fun detachedExceptionIsParsedAndMasterIsSelected() {
+        val input = ics(
+            "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Example//Test//ZH",
+            "BEGIN:VEVENT", "UID:m1", "DTSTART;TZID=Asia/Shanghai:20260101T090000", "DTEND;TZID=Asia/Shanghai:20260101T100000", "RRULE:FREQ=WEEKLY;BYDAY=TH", "SUMMARY:master", "END:VEVENT",
+            "BEGIN:VEVENT", "UID:m1", "RECURRENCE-ID;TZID=Asia/Shanghai:20260108T090000", "DTSTART;TZID=Asia/Shanghai:20260108T150000", "DTEND;TZID=Asia/Shanghai:20260108T160000", "SUMMARY:moved", "END:VEVENT",
+            "END:VCALENDAR",
+        )
+        val parsed = editor.parse(input)
+        assertEquals(2, parsed.events.size)
+        assertNull(parsed.events[0].recurrenceId)
+        assertEquals(IcsDateTime("20260108T090000", tzid = "Asia/Shanghai"), parsed.events[1].recurrenceId)
+        val main = parsed.mainEvent("m1")!!
+        assertEquals("master", main.summary)
+        assertEquals("master", parsed.mainEvent()?.summary)
+
+        val exceptionText = ics("BEGIN:VCALENDAR", *logical(component(input, "VEVENT", 1)).toTypedArray(), "END:VCALENDAR")
+        val exceptionIndex = editor.index(exceptionText, "m1", shanghai)
+        assertEquals("20260108T090000", exceptionIndex.recurrenceId)
+        assertEquals(Instant.parse("2026-01-08T07:00:00Z").toEpochMilli(), exceptionIndex.startEpochMs)
+
+        assertEquals("master", editor.index(input, "m1", shanghai).summary)
+        assertNull(editor.index(input, "m1", shanghai).recurrenceId)
+        // 更新只动主事件，例外组件逐字节不变
+        val out = editor.update(input, "m1", timedDraft(input, "m1", summary = "master2"), now, shanghai)
+        assertEquals(component(input, "VEVENT", 1), component(out, "VEVENT", 1))
+        assertEquals("SUMMARY:master2", line(component(out, "VEVENT", 0), "SUMMARY"))
+        assertEquals("SUMMARY:moved", line(component(out, "VEVENT", 1), "SUMMARY"))
+    }
+
+    // ------------------------------------------------------------------ addExdate
+
+    private fun recurring(startLine: String, vararg extra: String): String =
+        ics("BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:r", "DTSTAMP:20251201T000000Z", "SEQUENCE:0", startLine, "RRULE:FREQ=WEEKLY;BYDAY=TH", "SUMMARY:r", *extra, "END:VEVENT", "END:VCALENDAR")
+
+    private val jan8 = Instant.parse("2026-01-08T01:00:00Z") // 周四 09:00 Asia/Shanghai
+    private val jan15 = Instant.parse("2026-01-15T01:00:00Z")
+
+    @Test
+    fun addExdateMatchesStartValueType() {
+        val tz = editor.addExdate(recurring("DTSTART;TZID=Asia/Shanghai:20260101T090000", "DTEND;TZID=Asia/Shanghai:20260101T100000"), "r", jan8, berlin)
+        assertEquals(listOf("EXDATE;TZID=Asia/Shanghai:20260108T090000"), logical(tz).filter { it.startsWith("EXDATE") })
+
+        val floating = editor.addExdate(recurring("DTSTART:20260101T090000"), "r", jan8, shanghai)
+        assertEquals(listOf("EXDATE:20260108T090000"), logical(floating).filter { it.startsWith("EXDATE") })
+
+        val utcEvent = editor.addExdate(recurring("DTSTART:20260101T010000Z"), "r", jan8, berlin)
+        assertEquals(listOf("EXDATE:20260108T010000Z"), logical(utcEvent).filter { it.startsWith("EXDATE") })
+
+        val date = editor.addExdate(recurring("DTSTART;VALUE=DATE:20260101"), "r", jan8, shanghai)
+        assertEquals(listOf("EXDATE;VALUE=DATE:20260108"), logical(date).filter { it.startsWith("EXDATE") })
+
+        val dateBerlin = editor.addExdate(recurring("DTSTART;VALUE=DATE:20260101"), "r", Instant.parse("2026-01-08T22:30:00Z"), berlin)
+        assertEquals(listOf("EXDATE;VALUE=DATE:20260108"), logical(dateBerlin).filter { it.startsWith("EXDATE") }) // 柏林当地仍是 8 日 23:30
+
+        val windows = editor.addExdate(recurring("DTSTART;TZID=China Standard Time:20260101T090000"), "r", jan8, berlin)
+        assertEquals(listOf("EXDATE;TZID=China Standard Time:20260108T090000"), logical(windows).filter { it.startsWith("EXDATE") })
+    }
+
+    @Test
+    fun addExdateMergesAndDoesNotDuplicate() {
+        val input = recurring("DTSTART;TZID=Asia/Shanghai:20260101T090000")
+        val once = editor.addExdate(input, "r", jan8, shanghai)
+        assertEquals("EXDATE;TZID=Asia/Shanghai:20260108T090000", line(once, "EXDATE"))
+        assertEquals("SEQUENCE:1", line(once, "SEQUENCE"))
+        assertEquals("LAST-MODIFIED", line(once, "LAST-MODIFIED").substringBefore(":")) // 缺失 → 补上
+        val stamp = line(once, "DTSTAMP")
+        assertTrue(stamp, Regex("^DTSTAMP:\\d{8}T\\d{6}Z$").matches(stamp) && stamp != "DTSTAMP:20251201T000000Z")
+        assertTrue(stamp.endsWith("Z") && stamp.length == "DTSTAMP:".length + 16)
+        // 已存在 → 原样返回（不再升版本）
+        assertEquals(once, editor.addExdate(once, "r", jan8, shanghai))
+        assertEquals(once, editor.addExdate(once, "r", Instant.parse("2026-01-08T01:00:00Z").plusSeconds(0), berlin))
+        // 同类型合并到同一行
+        val twice = editor.addExdate(once, "r", jan15, shanghai)
+        assertEquals(listOf("EXDATE;TZID=Asia/Shanghai:20260108T090000,20260115T090000"), logical(twice).filter { it.startsWith("EXDATE") })
+        assertEquals("SEQUENCE:2", line(twice, "SEQUENCE"))
+        // 既有 EXDATE 同样参与去重 / 合并；位置紧随 RRULE
+        val existing = recurring("DTSTART;TZID=Asia/Shanghai:20260101T090000", "EXDATE;TZID=Asia/Shanghai:20260108T090000")
+        val merged = editor.addExdate(existing, "r", jan15, shanghai)
+        assertEquals(listOf("EXDATE;TZID=Asia/Shanghai:20260108T090000,20260115T090000"), logical(merged).filter { it.startsWith("EXDATE") })
+        assertEquals(existing, editor.addExdate(existing, "r", jan8, shanghai))
+        val lines = logical(twice)
+        assertEquals(lines.indexOf("RRULE:FREQ=WEEKLY;BYDAY=TH") + 1, lines.indexOf("EXDATE;TZID=Asia/Shanghai:20260108T090000,20260115T090000"))
+        // 解析侧能看到两个例外
+        assertEquals(listOf("20260108T090000", "20260115T090000"), editor.parse(twice).events.single().exdates.map { it.raw })
+    }
+
+    // ------------------------------------------------------------------ replaceDisplayAlarms
+
+    @Test
+    fun replaceDisplayAlarmsOnlyTouchesAlarmsAndRevision() {
+        val input = richIcs()
+        val out = editor.replaceDisplayAlarms(input, "e1", listOf(ReminderSpec.BeforeStart(60)), allDay = false, now = now, systemZone = shanghai)
+        val lines = logical(out)
+        assertEquals(listOf("TRIGGER:-PT1H"), lines.filter { it.startsWith("TRIGGER") && !it.contains("PT30M") })
+        assertEquals("DESCRIPTION:旧标题", lines.single { it.startsWith("DESCRIPTION:") && !it.contains("第二行") })
+        assertEquals(component(input, "VALARM", 0), component(out, "VALARM", 0))
+        assertEquals("SUMMARY:旧标题", line(out, "SUMMARY"))
+        assertEquals("DESCRIPTION:旧描述\\n第二行", line(out, "DESCRIPTION:旧描述"))
+        assertEquals("SEQUENCE:1", line(out, "SEQUENCE"))
+        assertEquals(60, editor.index(out, "e1", shanghai).reminderMinutes)
+        val cleared = editor.replaceDisplayAlarms(input, "e1", emptyList(), allDay = false, now = now, systemZone = shanghai)
+        assertFalse(logical(cleared).contains("ACTION:DISPLAY"))
+        assertEquals(1, IcsDocument.parse(cleared).findComponents("VEVENT").single().children.size)
+    }
+}
+

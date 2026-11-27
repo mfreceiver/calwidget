@@ -1,0 +1,169 @@
+package cn.vectory.calwidget.ui.navigation
+
+import androidx.compose.animation.AnimatedContentTransitionScope
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.navigation.NavBackStackEntry
+import androidx.navigation.NavHostController
+import androidx.navigation.NavType
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.navArgument
+import cn.vectory.calwidget.ui.calendar.CalendarActions
+import cn.vectory.calwidget.ui.calendar.CalendarScreen
+import cn.vectory.calwidget.ui.detail.EventDetailScreen
+import cn.vectory.calwidget.ui.editor.FullEditorScreen
+import cn.vectory.calwidget.ui.quickcreate.QuickCreateScreen
+import cn.vectory.calwidget.ui.settings.AccountSettingsScreen
+import cn.vectory.calwidget.ui.settings.CalendarManagementScreen
+import cn.vectory.calwidget.ui.settings.DefaultsSettingsScreen
+import cn.vectory.calwidget.ui.settings.SettingsHomeScreen
+import cn.vectory.calwidget.ui.settings.SyncSettingsScreen
+import cn.vectory.calwidget.ui.settings.ViewSettingsScreen
+
+/**
+ * 应用导航图：日历（起点）→ 详情 / 快速创建 / 设置；详情 → 完整编辑器；快速创建 → 完整编辑器（草稿经
+ * `DraftHandoff` 由 QuickCreateViewModel 交接，并把快速创建页从返回栈弹出）。设置各子页使用横向滑入 / 滑出过渡，返回统一 popBackStack。
+ */
+@Composable
+fun CalWidgetNavHost(navController: NavHostController, modifier: Modifier = Modifier) {
+    NavHost(navController = navController, startDestination = Routes.CALENDAR, modifier = modifier) {
+        composable(Routes.CALENDAR) {
+            CalendarScreen(
+                CalendarActions(
+                    onOpenSettings = { navController.navigate(Routes.SETTINGS) },
+                    onOpenQuickCreate = { date, time -> navController.navigate(Routes.quickCreate(date?.toString(), time?.toString(), null)) },
+                    onOpenDetail = { id, conflict -> navController.navigate(Routes.detail(id, conflict)) },
+                    onOpenEditor = { id -> navController.navigate(Routes.editor(id)) },
+                ),
+            )
+        }
+
+        composable(
+            route = Routes.DETAIL,
+            arguments = listOf(
+                navArgument(Routes.ARG_EVENT_ID) { type = NavType.StringType },
+                navArgument(Routes.ARG_CONFLICT) { type = NavType.BoolType; defaultValue = false },
+                navArgument(Routes.ARG_OCCURRENCE_START) { type = NavType.StringType; defaultValue = "" },
+            ),
+        ) { entry ->
+            EventDetailScreen(
+                eventId = entry.arguments?.getString(Routes.ARG_EVENT_ID).orEmpty(),
+                conflict = entry.arguments?.getBoolean(Routes.ARG_CONFLICT) ?: false,
+                onOpenEditor = { navController.navigate(Routes.editor(it)) },
+                onClosed = { navController.popBackStack() },
+                occurrenceStart = entry.optionalString(Routes.ARG_OCCURRENCE_START)?.toLongOrNull(),
+            )
+        }
+
+        composable(
+            route = Routes.QUICK_CREATE,
+            arguments = Routes.optionalQueryArguments(),
+        ) { entry ->
+            QuickCreateScreen(
+                date = entry.optionalString(Routes.ARG_DATE),
+                time = entry.optionalString(Routes.ARG_TIME),
+                calendarId = entry.optionalString(Routes.ARG_CALENDAR_ID),
+                // 草稿交接由 QuickCreateViewModel.switchToFullMode() 写入 DraftHandoff（含当前标题 / 日期 / 时刻），这里只负责导航。
+                onOpenFullEditor = { _, _ ->
+                    navController.navigate(Routes.editor(Routes.NEW_EVENT_ID)) {
+                        popUpTo(Routes.QUICK_CREATE) { inclusive = true }
+                    }
+                },
+                onSaved = { navController.popBackStack() },
+                onCancelled = { navController.popBackStack() },
+            )
+        }
+
+        composable(
+            route = Routes.EDITOR,
+            arguments = listOf(navArgument(Routes.ARG_EVENT_ID) { type = NavType.StringType }) + Routes.optionalQueryArguments(),
+        ) { entry ->
+            FullEditorScreen(
+                eventId = entry.arguments?.getString(Routes.ARG_EVENT_ID).orEmpty(),
+                date = entry.optionalString(Routes.ARG_DATE),
+                time = entry.optionalString(Routes.ARG_TIME),
+                calendarId = entry.optionalString(Routes.ARG_CALENDAR_ID),
+                onSaved = { navController.popBackStack() },
+                onCancelled = { navController.popBackStack() },
+            )
+        }
+
+        composable(Routes.SETTINGS, enterTransition = SlideIn, exitTransition = SlideOut, popEnterTransition = PopSlideIn, popExitTransition = PopSlideOut) {
+            SettingsHomeScreen(
+                onBack = { navController.popBackStack() },
+                onOpenAccount = { navController.navigate(Routes.SETTINGS_ACCOUNT) },
+                onOpenCalendars = { navController.navigate(Routes.SETTINGS_CALENDARS) },
+                onOpenDefaults = { navController.navigate(Routes.SETTINGS_DEFAULTS) },
+                onOpenView = { navController.navigate(Routes.SETTINGS_VIEW) },
+                onOpenSync = { navController.navigate(Routes.SETTINGS_SYNC) },
+            )
+        }
+
+        composable(Routes.SETTINGS_ACCOUNT, enterTransition = SlideIn, exitTransition = SlideOut, popEnterTransition = PopSlideIn, popExitTransition = PopSlideOut) {
+            AccountSettingsScreen(
+                onBack = { navController.popBackStack() },
+                onSaved = { navController.popBackStack() },
+            )
+        }
+
+        composable(Routes.SETTINGS_CALENDARS, enterTransition = SlideIn, exitTransition = SlideOut, popEnterTransition = PopSlideIn, popExitTransition = PopSlideOut) {
+            CalendarManagementScreen(
+                onBack = { navController.popBackStack() },
+                onOpenAccount = { navController.navigate(Routes.SETTINGS_ACCOUNT) },
+            )
+        }
+
+        composable(Routes.SETTINGS_DEFAULTS, enterTransition = SlideIn, exitTransition = SlideOut, popEnterTransition = PopSlideIn, popExitTransition = PopSlideOut) {
+            DefaultsSettingsScreen(onBack = { navController.popBackStack() })
+        }
+
+        composable(Routes.SETTINGS_VIEW, enterTransition = SlideIn, exitTransition = SlideOut, popEnterTransition = PopSlideIn, popExitTransition = PopSlideOut) {
+            ViewSettingsScreen(onBack = { navController.popBackStack() })
+        }
+
+        composable(Routes.SETTINGS_SYNC, enterTransition = SlideIn, exitTransition = SlideOut, popEnterTransition = PopSlideIn, popExitTransition = PopSlideOut) {
+            SyncSettingsScreen(
+                onBack = { navController.popBackStack() },
+                onOpenConflicts = { eventId -> navController.navigate(Routes.detail(eventId, conflict = true)) },
+                onOpenAccount = { navController.navigate(Routes.SETTINGS_ACCOUNT) },
+            )
+        }
+    }
+}
+
+/** 前进：新页面从右侧滑入。 */
+private val SlideIn: AnimatedContentTransitionScope<NavBackStackEntry>.() -> EnterTransition = {
+    slideInHorizontally(initialOffsetX = { it }) + fadeIn()
+}
+
+/** 前进：旧页面向左轻移并淡出。 */
+private val SlideOut: AnimatedContentTransitionScope<NavBackStackEntry>.() -> ExitTransition = {
+    slideOutHorizontally(targetOffsetX = { -it / 3 }) + fadeOut()
+}
+
+/** 返回：上层页面从左侧滑回。 */
+private val PopSlideIn: AnimatedContentTransitionScope<NavBackStackEntry>.() -> EnterTransition = {
+    slideInHorizontally(initialOffsetX = { -it / 3 }) + fadeIn()
+}
+
+/** 返回：当前页面向右滑出。 */
+private val PopSlideOut: AnimatedContentTransitionScope<NavBackStackEntry>.() -> ExitTransition = {
+    slideOutHorizontally(targetOffsetX = { it }) + fadeOut()
+}
+
+/** `Routes.quickCreate(...)` / `Routes.editor(...)` 的三个可空查询参数（缺省为空串）。 */
+private fun Routes.optionalQueryArguments() = listOf(
+    navArgument(ARG_DATE) { type = NavType.StringType; defaultValue = "" },
+    navArgument(ARG_TIME) { type = NavType.StringType; defaultValue = "" },
+    navArgument(ARG_CALENDAR_ID) { type = NavType.StringType; defaultValue = "" },
+)
+
+/** 空串视为未提供（`Routes.quickCreate(null, …)` 会生成 `date=` 这类空参数）。 */
+private fun NavBackStackEntry.optionalString(name: String): String? = arguments?.getString(name)?.takeIf { it.isNotBlank() }
