@@ -270,9 +270,10 @@ fi
 pass "版本单调性预检通过"
 
 # ═══ 7. notes 必须已写入 CHANGELOG（强制变更日志纪律；--allow-dirty 仅告警）═════════════════════
+# 兼容 Keep a Changelog 两种标题：`## [X.Y.Z]` 与 `## [X.Y.Z] - YYYY-MM-DD`
 extract_notes() {
   awk -v tag="## [$VERSION_NAME]" '
-    $0 == tag { insec = 1; next }
+    !insec && ($0 == tag || index($0, tag " - ") == 1) { insec = 1; next }
     insec && /^## \[/ { exit }
     insec { print }
   ' "$CHANGELOG_FILE" | sed -e :a -e '/^\n*$/{$d;N;ba' -e '}'
