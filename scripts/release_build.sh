@@ -234,6 +234,11 @@ fi
 pass "无阻断项"
 
 # ═══ 6. 版本唯一性 + 单调性（fail-closed，含远端查询失败）══════════════════════════════════════
+# --publish-only 面向的是已由构建型模式打好 tag/归档的版本，唯一性与单调性已在该次运行中验证过，
+# 其证据改由第 12 节的 tag/归档/来源记录一致性校验提供，这里跳过（否则会被"tag 已存在"误拦）。
+if (( PUBLISH_ONLY )); then
+  BEST_VER=""; BEST_CODE=0
+else
 log "版本唯一性检查: $VERSION_NAME"
 git rev-parse -q --verify "refs/tags/$TAG_NAME" >/dev/null 2>&1 && fail "本地 tag $TAG_NAME 已存在（构建型模式禁止同版本重出）"
 REMOTE_TAGS=$(timeout 30 git ls-remote --tags origin "refs/tags/$TAG_NAME" 2>&1) \
@@ -282,6 +287,7 @@ NOTES=$(extract_notes)
 if [[ -z "${NOTES//[[:space:]]/}" ]]; then
   if (( ALLOW_DIRTY )); then warn "CHANGELOG.md 缺少 '## [$VERSION_NAME]' 小节（正式发版前必须补齐）"; NOTES="(未提供)"; else fail "CHANGELOG.md 缺少 '## [$VERSION_NAME]' 小节：请先写变更日志"; fi
 fi
+fi  # ! PUBLISH_ONLY（第 6–7 节结束）
 
 # ═══ 8. 构建 + 完整验证门禁 ═══════════════════════════════════════════════════
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
@@ -423,13 +429,19 @@ fi
 if (( PUBLISH_ONLY )); then
   log "--publish-only：校验 HEAD 对应 tag 与归档完整（不构建）"
   TX_COMMIT=$(git rev-parse HEAD)
-  TX_COMMIT_PARENT=$(git rev-parse HEAD~1)
   TX_TAG="$TAG_NAME"
   TX_TAG_OBJ=$(git rev-parse -q --verify "refs/tags/$TAG_NAME") || fail "本地 tag $TAG_NAME 不存在"
-  [[ "$(git rev-parse "$TX_TAG^{commit}")" == "$TX_COMMIT" ]] || fail "tag $TX_TAG 不指向 HEAD"
+  TX_TAG_COMMIT=$(git rev-parse "$TX_TAG^{commit}")
+  if [[ "$TX_TAG_COMMIT" != "$TX_COMMIT" ]]; then
+    # 允许 tag 之后仅有不影响产物的提交（scripts/、docs/、根目录 *.md）；其余情况拒绝，避免发布的 APK 与 main 顶端产品源码不一致
+    git merge-base --is-ancestor "$TX_TAG_COMMIT" "$TX_COMMIT" || fail "tag $TX_TAG 不是 HEAD 的祖先"
+    NON_PRODUCT=$(git diff --name-only "$TX_TAG_COMMIT" "$TX_COMMIT" | grep -vE '^(scripts/|docs/|[^/]+\.md$)' || true)
+    [[ -z "$NON_PRODUCT" ]] || fail "tag $TX_TAG 不指向 HEAD，且其后的提交改动了产物相关文件: $(echo "$NON_PRODUCT" | tr '\n' ' ')"
+    log "tag 指向 HEAD 的祖先；其后仅有 scripts/docs/*.md 提交（不影响产物）"
+  fi
   git cat-file -p "$TX_TAG_OBJ" | grep -q 'CalWidget-Release-Provenance-V1' || fail "tag 缺少来源证明记录（旧归档不补造、不移 tag）"
   PROV_COMMIT=$(git cat-file -p "$TX_TAG_OBJ" | sed -nE 's/^commit: ([0-9a-f]{40})$/\1/p')
-  [[ "$TX_COMMIT_PARENT" == "$PROV_COMMIT" ]] || fail "基线 commit 父提交 ≠ tag 记录的 S"
+  [[ "$(git rev-parse "$TX_TAG_COMMIT~1")" == "$PROV_COMMIT" ]] || fail "基线 commit 父提交 ≠ tag 记录的 S"
   APK_SHA=$(git cat-file -p "$TX_TAG_OBJ" | sed -nE 's/^apk-sha256: ([0-9a-f]{64})$/\1/p')
   APK_CODE=$(git cat-file -p "$TX_TAG_OBJ" | sed -nE 's/^version-code: ([0-9]+)$/\1/p')
   [[ -f "$RELEASE_DIR/$APK_NAME" ]] || fail "归档缺失: release/$APK_NAME"
