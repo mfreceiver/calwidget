@@ -347,8 +347,14 @@ fi
 # ═══ 10. 归档（同文件系统私有写 + link 原子排他挂牌）+ notes + SHA256SUMS（只留最新）═══════════
 TX_ACTIVE=1
 atomic_place() {  # atomic_place <src> <dst>：目标存在即失败（排他创建，无半文件）
-  local src=$1 dst=$2
-  ln -- "$src" "$dst" 2>/dev/null || fail "原子挂牌失败（目标存在/跨文件系统？）: $dst"
+  local src=$1 dst=$2 tmp
+  if ln -- "$src" "$dst" 2>/dev/null; then return 0; fi
+  [[ -e "$dst" ]] && fail "原子挂牌失败（目标已存在）: $dst"
+  # 跨文件系统（如工作目录在 tmpfs）无法硬链接：先在同文件系统写入私有临时文件，再用 link 排他挂牌；调用方随后按 sha256 复核字节
+  tmp=$(mktemp "$(dirname -- "$dst")/.calw-place.XXXXXX") || fail "mktemp 失败: $(dirname -- "$dst")"
+  if ! cp -- "$src" "$tmp"; then rm -f -- "$tmp"; fail "复制到归档目录失败: $src"; fi
+  if ! ln -- "$tmp" "$dst" 2>/dev/null; then rm -f -- "$tmp"; fail "原子挂牌失败（目标存在？）: $dst"; fi
+  rm -f -- "$tmp"
 }
 mkdir -p "$RELEASE_DIR"
 log "归档 $APK_NAME"
