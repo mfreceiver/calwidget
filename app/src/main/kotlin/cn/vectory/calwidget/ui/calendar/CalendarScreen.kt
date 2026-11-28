@@ -87,13 +87,7 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
     var jump by remember(state.mode, state.weekStart, state.pagerGeneration) { mutableStateOf<LocalDate?>(null) }
     var detail by remember { mutableStateOf<Pair<String, Long?>?>(null) }
 
-    // 首次组合（含界面重建后）Pager 回到落定页、没有待完成的滑动：丢弃残留的「今」目标；之后每次回到前台只刷新数据，不打断进行中的滑动。
-    var firstResume = remember { true }
     LifecycleResumeEffect(Unit) {
-        if (firstResume) {
-            firstResume = false
-            vm.onPagerRecreated()
-        }
         vm.refresh()
         onPauseOrDispose { }
     }
@@ -171,7 +165,7 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
                         SmallFloatingActionButton(
                             onClick = {
                                 // 目标日期由 ViewModel 在点击时现取（回调可能跨过午夜才触发），并记为落页目标。
-                                if (showReturnToToday && jump == null) jump = vm.requestReturnToToday()
+                                if (showReturnToToday && jump == null) jump = vm.today()
                             },
                             shape = CircleShape,
                             containerColor = MaterialTheme.colorScheme.secondaryContainer,
@@ -224,7 +218,7 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
                 if (state.mode == CalendarViewMode.MONTH) {
                     MonthPager(
                         state = state, zone = zone, today = today, jump = jump, onJumpConsumed = { jump = null },
-                        onSettled = { date -> vm.onPageSettled(pager, date) }, onUserDrag = vm::cancelTodayLanding, onJumpAbandoned = vm::cancelTodayLanding, callbacks = monthCallbacks,
+                        onSettled = { date, landing -> vm.onPageSettled(pager, date, landing) }, callbacks = monthCallbacks,
                     )
                 } else {
                     TimelinePager(

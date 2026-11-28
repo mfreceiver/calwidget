@@ -7,12 +7,8 @@ import cn.vectory.calwidget.ui.calendar.CalendarViewMode.MONTH
 import cn.vectory.calwidget.ui.calendar.CalendarViewMode.THREE_DAY
 import cn.vectory.calwidget.ui.calendar.CalendarViewMode.WEEK
 import cn.vectory.calwidget.ui.calendar.PagerIdentity
-import cn.vectory.calwidget.ui.calendar.TodayLanding
-import cn.vectory.calwidget.ui.calendar.afterLanding
-import cn.vectory.calwidget.ui.calendar.dateFor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -459,24 +455,6 @@ class CalendarPagingTest {
         // 目标不在落页网格内（动画被接管后落回原页，目标已被清除）：按普通翻页处理。
         assertEquals(LocalDate.of(2026, 10, 15), month(selected = LocalDate.of(2026, 10, 15)).settledOn(LocalDate.of(2026, 10, 1), today, landing = today).selectedDate)
         assertEquals(LocalDate.of(2026, 10, 15), month(selected = LocalDate.of(2026, 10, 15)).settledOn(LocalDate.of(2026, 10, 1), today).selectedDate)
-    }
-
-    @Test
-    fun todayLandingIsConsumedOnLandingAndDroppedWithItsPager() {
-        // 目标绑定发起它的 Pager 代次：只有该代次的落页才消费；选中目标日期（同月直接选中或跨页落页）即消费；Pager 被替换即作废。
-        val requested = TodayLanding(today, 3)
-        assertEquals(today, requested.dateFor(3))
-        assertNull(requested.dateFor(2))
-        assertNull(requested.afterLanding(3, today))
-        assertEquals(requested, requested.afterLanding(3, LocalDate.of(2026, 11, 1)))
-        assertNull(requested.afterLanding(4, LocalDate.of(2026, 11, 1)))
-        assertNull((null as TodayLanding?).dateFor(3))
-        // A12 反例：同月点「今」直接选中后目标已消费，随后两次普通落页（12 月 → 回 11 月）按普通规则保留网格内选中日。
-        val samePage = month(selected = LocalDate.of(2026, 11, 20)).copy(pagerGeneration = 3).selectMonthDate(PagerIdentity(MONTH, WeekStart.MONDAY, 3), today)
-        assertEquals(today, samePage.selectedDate)
-        val december = samePage.settledOn(LocalDate.of(2026, 12, 1), today)
-        assertEquals(LocalDate.of(2026, 12, 1), december.selectedDate)
-        assertEquals(LocalDate.of(2026, 12, 1), december.settledOn(LocalDate.of(2026, 11, 1), today).selectedDate)
     }
 
     @Test

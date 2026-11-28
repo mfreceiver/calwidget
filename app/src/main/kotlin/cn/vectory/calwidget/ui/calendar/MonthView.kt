@@ -38,6 +38,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -79,17 +80,18 @@ internal fun MonthPager(
     today: LocalDate,
     jump: LocalDate?,
     onJumpConsumed: () -> Unit,
-    onJumpAbandoned: () -> Unit,
-    onSettled: (LocalDate) -> Unit,
-    onUserDrag: () -> Unit,
+    /** 落页回调：[LocalDate] 是落定月的首日；第二个参数是这次滚动由「今」发起时的目标日期（只随该次滚动的落页带回一次）。 */
+    onSettled: (LocalDate, LocalDate?) -> Unit,
     callbacks: MonthCallbacks,
     modifier: Modifier = Modifier,
 ) {
     val initialPage = remember { PagerEpoch.pageForMonth(state.anchorDate) }
     val pagerState = rememberPagerState(initialPage = initialPage, pageCount = { PagerEpoch.MONTH_PAGES })
+    // 「今」的目标只属于本 Pager 实例和它发起的那一次滚动：用户开始拖动页面（含接管「今」动画）即丢弃，之后的落页按普通翻页处理；
+    // 本 Pager 离开组合（切换视图 / 改周首日 / 界面重建）目标随之消失，不会影响下一个 Pager。
+    var landing by remember { mutableStateOf<LocalDate?>(null) }
     LaunchedEffect(pagerState) {
-        // 用户的手指开始拖动页面（含接管「今」动画）：之后的落页按普通翻页处理。
-        pagerState.interactionSource.interactions.collect { if (it is DragInteraction.Start) onUserDrag() }
+        pagerState.interactionSource.interactions.collect { if (it is DragInteraction.Start) landing = null }
     }
     // rememberSaveable 恢复的是离开前保存的页码与偏移，锚点可能在离开期间已变（改周首日后重新定位、切换视图、进程重建）：
     // 以锚点为准在首次测量前校正，翻页中途的偏移也不恢复，首帧不会闪现过期的页或露出相邻页的格子。
@@ -104,9 +106,12 @@ internal fun MonthPager(
     val weekStart = state.weekStartDay()
     LaunchedEffect(pagerState) {
         // 每次滚动结束（动画或手势）都上报落页，页码没变也上报：选中日由 ViewModel 按最终落页与「今」目标决定
-        // （目标日期在落页网格内就选中它），「今」动画被手势接管后无需 Pager 补选。
+        // （目标日期在落页网格内就选中它）。目标只随「今」之后的第一落页带回一次并随即清除：
+        // 动画被手势接管后落在别的页按普通翻页处理，之后的无障碍翻页等普通滚动也不会再被当成「今」落页。
         snapshotFlow { pagerState.isScrollInProgress }.drop(1).filter { !it }.collect {
-            onSettled(PagerEpoch.monthFor(pagerState.settledPage))
+            val target = landing
+            landing = null
+            onSettled(PagerEpoch.monthFor(pagerState.settledPage), target)
         }
     }
     LaunchedEffect(jump) {
@@ -114,18 +119,20 @@ internal fun MonthPager(
         val page = PagerEpoch.pageForMonth(date)
         var completed = false
         try {
-            if (pagerState.currentPage != page || pagerState.currentPageOffsetFraction != 0f || pagerState.isScrollInProgress) {
-                // 跨页：只负责滑动，选中今天由落页回调完成；被手势接管时按普通翻页处理。
-                pagerState.animateScrollToPage(page, animationSpec = tween(260, easing = FastOutSlowInEasing))
-            } else {
-                // 已在今天所在月：没有滚动，不会产生落页回调，直接选中（ViewModel 选中即消费目标）。
+            if (pagerState.settledPage == page && pagerState.currentPageOffsetFraction == 0f) {
+                // 已在今天所在月（即使手指正按在页上）：没有滚动、不会有落页回调，直接选中今天。
+                landing = null
                 callbacks.onSelect(date)
+            } else {
+                // 跨页：只负责滑动，选中今天由落页回调完成；被手势接管时按普通翻页处理。
+                landing = date
+                pagerState.animateScrollToPage(page, animationSpec = tween(260, easing = FastOutSlowInEasing))
             }
             completed = true
         } finally {
-            // 滑动没走完（手势接管之外的取消：切换视图 / 改周首日使本 Pager 被替换、动画被其他滚动打断）就丢弃「今」目标；
-            // 正常落稳时目标由落页回调消费，这里不能动它。
-            if (!completed) onJumpAbandoned()
+            // 滑动没能开始（切换视图 / 改周首日使本 Pager 被替换、协程在赋值与滑动之间被取消）就丢弃目标；
+            // 正常落稳时目标由落页回调带回并清除。
+            if (!completed) landing = null
             onJumpConsumed()
         }
     }
