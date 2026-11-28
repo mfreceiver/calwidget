@@ -429,14 +429,21 @@ class CalendarPagingTest {
     }
 
     @Test
-    fun settlingOnTheMonthThatHoldsTodaySelectsTodayWhenTheSelectionIsNotInTheGrid() {
-        // 「今」动画被手势接管后落到今天所在月：原选中日不在网格内 → 选中今天，「今」不再显示；不依赖中间落页。
+    fun settlingOnTheMonthThatHoldsTodaySelectsToday() {
+        // 「今」动画被手势接管后落到今天所在月 → 选中今天，「今」不再显示；不依赖中间落页。
         val landed = month(selected = LocalDate.of(2026, 10, 15)).settledOn(LocalDate.of(2026, 11, 1), today)
         assertEquals(today, landed.selectedDate)
         assertEquals(LocalDate.of(2026, 11, 1), landed.anchorDate)
         assertReturnToToday(landed, shown = false)
-        // 仍在网格内的选中日保留；不含今天的页选页首日。
-        assertEquals(LocalDate.of(2026, 11, 24), month(selected = LocalDate.of(2026, 11, 24)).settledOn(LocalDate.of(2026, 11, 1), today).selectedDate)
+        // 11 月网格到 12-06 才结束：从 12 月落回 11 月时，网格内的 12-01 也不能压过今天。
+        val december = month(selected = LocalDate.of(2026, 12, 1), displayed = YearMonth.of(2026, 12))
+        assertEquals(LocalDate.of(2026, 12, 1), december.selectedDate)
+        val backToNovember = december.settledOn(LocalDate.of(2026, 11, 1), today)
+        assertEquals(today, backToNovember.selectedDate)
+        assertReturnToToday(backToNovember, shown = false)
+        // 不含今天的页：保留仍在网格内的选中日（12 月网格从 11-30 开始），否则选页首日。
+        assertEquals(LocalDate.of(2026, 11, 30), month(selected = LocalDate.of(2026, 11, 30)).settledOn(LocalDate.of(2026, 12, 1), today).selectedDate)
+        assertEquals(LocalDate.of(2026, 12, 1), month(selected = LocalDate.of(2026, 10, 15)).settledOn(LocalDate.of(2026, 12, 1), today).selectedDate)
         val september = month(selected = LocalDate.of(2026, 10, 15)).settledOn(LocalDate.of(2026, 9, 1), today)
         assertEquals(LocalDate.of(2026, 9, 1), september.selectedDate)
         assertReturnToToday(september, shown = true)

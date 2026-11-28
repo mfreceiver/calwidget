@@ -28,6 +28,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -53,8 +54,10 @@ import cn.vectory.calwidget.ui.quickcreate.QuickCreateRequest
 import cn.vectory.calwidget.ui.editor.DraftHandoff
 import cn.vectory.calwidget.ui.quickcreate.QuickCreateSheet
 import cn.vectory.calwidget.ui.settings.SyncReportSummary
+import kotlinx.coroutines.delay
 import java.time.LocalDate
 import java.time.ZoneId
+import java.time.ZonedDateTime
 
 /** 顶栏 / 空白格动作回调。`onOpenDetail` 供路由方式打开详情（当前日历页内部使用叠加 sheet，保持翻页状态）。 */
 class CalendarActions(
@@ -88,7 +91,16 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
         onPauseOrDispose { }
     }
     val dates = remember(state.mode, state.anchorDate, state.weekStart) { state.timelineDates() }
-    val today = LocalDate.now(zone)
+    // 今天随状态变化重新取值，并在午夜刷新一次：页面长时间停在今天所在月时「今」按钮的显隐不会停留在前一天。
+    var dayTick by remember { mutableStateOf(0) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            val now = ZonedDateTime.now(zone)
+            delay(java.time.Duration.between(now, now.toLocalDate().plusDays(1).atStartOfDay(zone)).toMillis())
+            dayTick++
+        }
+    }
+    val today = remember(dayTick, state) { LocalDate.now(zone) }
     val (title, subtitle) = topBarTitle(state.mode, dates, showLunar = state.showLunar, zone = zone)
 
     val timelineCallbacks = remember(actions) {
@@ -151,7 +163,8 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
                     Box(Modifier.padding(shadowPadding)) {
                         SmallFloatingActionButton(
                             onClick = {
-                                if (showReturnToToday && jump == null) jump = today
+                                // 点击时现取今天：回调可能在上一次组合之后跨过午夜才触发。
+                                if (showReturnToToday && jump == null) jump = LocalDate.now(zone)
                             },
                             shape = CircleShape,
                             containerColor = MaterialTheme.colorScheme.secondaryContainer,

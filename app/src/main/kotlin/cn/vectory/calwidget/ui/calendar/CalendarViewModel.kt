@@ -186,14 +186,15 @@ data class CalendarUiState(
     }
 
     /**
-     * 翻页落定在首日为 [pageStart] 的页面。月视图保留仍在新网格内的选中日，否则页内含今天时选中今天，否则选中新月首日；
+     * 翻页落定在首日为 [pageStart] 的页面。月视图页内含今天时选中今天（相邻月网格会互相覆盖几天，原选中日即使在网格内
+     * 也不能压过「今」的目标），否则保留仍在新网格内的选中日，否则选中新月首日；
      * 时间轴视图没有可见的选中态：页内有今天时选中今天，否则选中页首日。
      */
     fun settledOn(pageStart: LocalDate, today: LocalDate): CalendarUiState {
         val selected = if (mode == CalendarViewMode.MONTH) {
             val weeks = MonthGrid.cells(YearMonth.from(pageStart), weekStartDay())
             val grid = weeks.first().first()..weeks.last().last()
-            selectedDate.takeIf { it in grid } ?: today.takeIf { it in grid } ?: pageStart
+            today.takeIf { it in grid } ?: selectedDate.takeIf { it in grid } ?: pageStart
         } else {
             datesFor(pageStart, mode, weekStartDay()).firstOrNull { it == today } ?: pageStart
         }
@@ -296,11 +297,12 @@ class CalendarViewModel @Inject constructor(
     internal fun onPageSettled(page: PagerIdentity, date: LocalDate) {
         val before = _state.value
         _state.update { current -> if (current.acceptsCallbacksFrom(page)) current.settledOn(date, today) else current }
-        if (_state.value !== before) {
+        // 只看锚点与选中日是否变化（落回原页时状态不变，不重复加载同一窗口）；后台加载写入 loading 不算用户翻页。
+        val after = _state.value
+        if (before.anchorDate != after.anchorDate || before.selectedDate != after.selectedDate) {
             userTouched = true
             reload()
         }
-        // Pager 每次滚动结束都上报，落回原页时状态不变，不重复加载同一窗口。
     }
 
     /** 月历格选中（含「今」动画被打断后的补救选中）；只接受仍挂载的那一代月 Pager 的回调，迟到的回调丢弃。 */
