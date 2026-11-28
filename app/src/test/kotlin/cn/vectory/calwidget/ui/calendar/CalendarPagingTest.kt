@@ -51,10 +51,10 @@ class CalendarPagingTest {
         assertEquals(anchorDate, paging.dateFor(paging.pageFor(anchorDate)))
     }
 
-    private fun assertReturnToToday(state: CalendarUiState, shown: Boolean) {
+    private fun assertReturnToToday(state: CalendarUiState, shown: Boolean, todayDate: LocalDate = today) {
         val dates = state.timelineDates()
-        assertEquals(shown, shouldShowReturnToToday(state.mode, state.anchorDate, state.selectedDate, dates, today))
-        assertEquals(shown, shown && state.canPageTo(today))
+        assertEquals(shown, shouldShowReturnToToday(state.mode, state.anchorDate, state.selectedDate, dates, todayDate))
+        assertEquals(shown, shown && state.canPageTo(todayDate))
     }
 
     @Test
@@ -455,6 +455,15 @@ class CalendarPagingTest {
         // 目标不在落页网格内（动画被接管后落回原页，目标已被清除）：按普通翻页处理。
         assertEquals(LocalDate.of(2026, 10, 15), month(selected = LocalDate.of(2026, 10, 15)).settledOn(LocalDate.of(2026, 10, 1), today, landing = today).selectedDate)
         assertEquals(LocalDate.of(2026, 10, 15), month(selected = LocalDate.of(2026, 10, 15)).settledOn(LocalDate.of(2026, 10, 1), today).selectedDate)
+        // 已有滚动恰好对齐在今天所在月时点「今」：锚点仍是上月，直接点选会被旧网格拒绝，所以目标交给这次滚动的落页——落在今天所在月就选中今天。
+        val june = LocalDate.of(2026, 6, 15)
+        val carried = month(selected = LocalDate.of(2026, 5, 15), displayed = YearMonth.of(2026, 5))
+            .settledOn(LocalDate.of(2026, 6, 1), today = june, landing = june)
+        assertEquals(june, carried.selectedDate)
+        assertEquals(LocalDate.of(2026, 6, 1), carried.anchorDate)
+        assertReturnToToday(carried, shown = false, todayDate = june)
+        // 滚动被带到别的月份：即使那个月的溢出格里有目标日期，也按普通翻页处理（12 月周一起的网格首格是 11-30）。
+        assertEquals(LocalDate.of(2026, 12, 1), month(selected = LocalDate.of(2026, 10, 15)).settledOn(LocalDate.of(2026, 12, 1), today, landing = LocalDate.of(2026, 11, 30)).selectedDate)
     }
 
     @Test

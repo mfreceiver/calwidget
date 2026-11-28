@@ -106,8 +106,8 @@ internal fun MonthPager(
     val weekStart = state.weekStartDay()
     LaunchedEffect(pagerState) {
         // 每次滚动结束（动画或手势）都上报落页，页码没变也上报：选中日由 ViewModel 按最终落页与「今」目标决定
-        // （目标日期在落页网格内就选中它）。目标只随「今」之后的第一落页带回一次并随即清除：
-        // 动画被手势接管后落在别的页按普通翻页处理，之后的无障碍翻页等普通滚动也不会再被当成「今」落页。
+        // （落页正是目标日期所在月就选中它）。目标只随「今」之后的第一落页带回一次并随即清除：
+        // 动画被手势接管后落在别的月按普通翻页处理，之后的无障碍翻页等普通滚动也不会再被当成「今」落页。
         snapshotFlow { pagerState.isScrollInProgress }.drop(1).filter { !it }.collect {
             val target = landing
             landing = null
@@ -120,11 +120,16 @@ internal fun MonthPager(
         var completed = false
         try {
             if (pagerState.currentPage == page && pagerState.currentPageOffsetFraction == 0f) {
-                // 已经停在今天所在月（即使手指正按在页上、或正在进行的滚动恰好经过它）：与 animateScrollToPage 的提前返回条件完全相同，
-                // 保证只要进入下面的动画分支就一定会开始一次新的滚动（否则目标会被已有滚动的落页错误带走）；这里没有新的滚动、
-                // 不会有属于本次请求的落页回调，直接选中今天且不留目标，之后已有滚动的落页按普通翻页处理。
-                landing = null
-                callbacks.onSelect(date)
+                // 已经对齐在今天所在月：与 animateScrollToPage 的提前返回条件完全相同，保证只要进入下面的动画分支就一定会开始一次新的滚动。
+                if (pagerState.isScrollInProgress) {
+                    // 已有滚动（拖动 / 回弹 / 无障碍翻页）恰好经过今天所在月：锚点仍是上一次落定的月份，现在点选今天会被按旧网格拒绝；
+                    // 记下目标交给这次滚动的落页——落在今天所在月就选中今天，被带到别的月就按普通翻页处理。
+                    landing = date
+                } else {
+                    // 静止在今天所在月：没有新的滚动、不会有属于本次请求的落页回调，直接选中今天且不留目标。
+                    landing = null
+                    callbacks.onSelect(date)
+                }
             } else {
                 // 跨页：只负责滑动，选中今天由落页回调完成；被手势接管时按普通翻页处理。
                 landing = date
