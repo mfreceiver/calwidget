@@ -7,6 +7,7 @@ import cn.vectory.calwidget.ui.calendar.CalendarViewMode.MONTH
 import cn.vectory.calwidget.ui.calendar.CalendarViewMode.THREE_DAY
 import cn.vectory.calwidget.ui.calendar.CalendarViewMode.WEEK
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.DayOfWeek
@@ -20,8 +21,9 @@ class CalendarPagingTest {
     private val thisMonday = LocalDate.of(2026, 11, 23)
     private val nextMonday = LocalDate.of(2026, 11, 30)
 
-    private fun month(selected: LocalDate = today) =
-        CalendarUiState(mode = MONTH, anchorDate = selected.withDayOfMonth(1), selectedDate = selected)
+    /** [displayed] 是月视图当前显示的月份；选中日可能来自网格里相邻月份的溢出格。 */
+    private fun month(selected: LocalDate = today, displayed: YearMonth = YearMonth.from(selected)) =
+        CalendarUiState(mode = MONTH, anchorDate = displayed.atDay(1), selectedDate = selected)
 
     private fun week(pageStart: LocalDate, selected: LocalDate, weekStart: WeekStart = WeekStart.MONDAY) =
         CalendarUiState(mode = WEEK, anchorDate = pageStart, selectedDate = selected, weekStart = weekStart)
@@ -34,7 +36,9 @@ class CalendarPagingTest {
         if (mode == MONTH) {
             val weeks = MonthGrid.cells(YearMonth.from(anchorDate), weekStartDay())
             assertTrue("$mode 的网格未包含选中日 $selectedDate", selectedDate in weeks.first().first()..weeks.last().last())
-            assertEquals(selectedDate.withDayOfMonth(1), anchorDate)
+            // 锚点月是选中日所在月；相邻月溢出格的日期若所在月超出可翻页月份（如 2063-12 网格里的 2064-01），则夹到最近的月份。
+            val pageableMonths = YearMonth.from(PagerEpoch.DATE)..YearMonth.from(PagerEpoch.monthFor(PagerEpoch.MONTH_PAGES - 1))
+            assertEquals(YearMonth.from(selectedDate).coerceIn(pageableMonths), YearMonth.from(anchorDate))
             return
         }
         val dates = timelineDates()
@@ -83,7 +87,9 @@ class CalendarPagingTest {
     fun monthWithAnAdjacentMonthDaySelectedSwitchesToItsOwnWeek() {
         // 月视图网格里点选了相邻月份的日期：仍以它为锚点，而不是以当前显示的月份为准。
         val selected = LocalDate.of(2026, 12, 1)
-        val state = month(selected = selected).switchedTo(WEEK)
+        val before = month(selected = selected, displayed = YearMonth.of(2026, 11))
+        assertEquals(LocalDate.of(2026, 11, 1), before.anchorDate)
+        val state = before.switchedTo(WEEK)
 
         assertEquals(nextMonday, state.anchorDate)
         assertEquals(selected, state.selectedDate)
@@ -205,6 +211,117 @@ class CalendarPagingTest {
         assertEquals(today, threeDay(today.minusDays(2), today.minusDays(2)).settledOn(today.minusDays(2), today).selectedDate)
         assertEquals(nextMonday, threeDay(nextMonday, today).settledOn(nextMonday, today).selectedDate)
         assertEquals(DayOfWeek.MONDAY, week(thisMonday, today).settledOn(thisMonday, today).anchorDate.dayOfWeek)
+    }
+
+    @Test
+    fun monthWithADayFromNextYearSelectedSwitchesToThatDate() {
+        // 2026-12 网格的末行跨年：点选 2027-01-01（周五）后切换，各视图都落在 2027 年并保留它。
+        val selected = LocalDate.of(2027, 1, 1)
+        val from = month(selected = selected, displayed = YearMonth.of(2026, 12))
+
+        val week = from.switchedTo(WEEK)
+        assertEquals(LocalDate.of(2026, 12, 28), week.anchorDate)
+        val threeDay = from.switchedTo(THREE_DAY)
+        assertEquals(listOf(selected, selected.plusDays(1), selected.plusDays(2)), threeDay.timelineDates())
+        assertEquals("2027年1月" to "第53周", topBarTitle(THREE_DAY, threeDay.timelineDates()))
+        assertEquals(listOf(selected), from.switchedTo(DAY).timelineDates())
+        for (state in listOf(week, threeDay, from.switchedTo(DAY))) {
+            assertEquals(selected, state.selectedDate)
+            state.assertAnchoredOnSelected()
+        }
+        assertEquals(selected.withDayOfMonth(1), threeDay.switchedTo(MONTH).anchorDate)
+    }
+
+    @Test
+    fun weekSettledOnItsFifthDaySwitchesToThatDay() {
+        // 本周翻页落定后选中的是页内第 5 天（周五 11-27）：切三日以它为首日，切单日显示它，切月仍定位 11 月。
+        val friday = LocalDate.of(2026, 11, 27)
+        val settled = week(thisMonday, thisMonday).settledOn(thisMonday, friday)
+        assertEquals(friday, settled.selectedDate)
+
+        val threeDay = settled.switchedTo(THREE_DAY)
+        assertEquals(listOf(friday, today, today.plusDays(1)), threeDay.timelineDates())
+        val day = settled.switchedTo(DAY)
+        assertEquals(listOf(friday), day.timelineDates())
+        val month = settled.switchedTo(MONTH)
+        assertEquals(LocalDate.of(2026, 11, 1), month.anchorDate)
+        for (state in listOf(threeDay, day, month)) {
+            assertEquals(friday, state.selectedDate)
+            state.assertAnchoredOnSelected()
+        }
+    }
+
+    @Test
+    fun switchingFromTheFirstOrLastPageKeepsTheSelectedDateVisible() {
+        // 周日开周时 2024-01 网格首格是 2023-12-31，早于时间轴起点：切三日夹到起点 2024-01-01，标题与首屏一致；切周仍显示它所在的周。
+        val beforeEpoch = month(selected = PagerEpoch.DATE.minusDays(1), displayed = YearMonth.from(PagerEpoch.DATE))
+            .copy(weekStart = WeekStart.SUNDAY)
+        val threeDay = beforeEpoch.switchedTo(THREE_DAY)
+        assertEquals(listOf(PagerEpoch.DATE, PagerEpoch.DATE.plusDays(1), PagerEpoch.DATE.plusDays(2)), threeDay.timelineDates())
+        assertEquals(PagerEpoch.DATE, threeDay.selectedDate)
+        assertEquals("2024年1月" to "第1周", topBarTitle(THREE_DAY, threeDay.timelineDates()))
+        threeDay.assertAnchoredOnSelected()
+        assertEquals(listOf(PagerEpoch.DATE), beforeEpoch.switchedTo(DAY).timelineDates())
+        val firstWeek = beforeEpoch.switchedTo(WEEK)
+        assertEquals(PagerEpoch.DATE.minusDays(1), firstWeek.anchorDate)
+        firstWeek.assertAnchoredOnSelected()
+
+        // 单日视图末页 2064-01-30 超出月视图末页（2063-12）的网格：切月夹到网格内最近的日期并高亮它；时间轴之间切换保留它。
+        val lastDay = PagerEpoch.DATE.plusDays((PagerEpoch.TIMELINE_PAGES - 1).toLong())
+        assertEquals(LocalDate.of(2064, 1, 30), lastDay)
+        val lastPage = CalendarUiState(mode = DAY, anchorDate = lastDay, selectedDate = lastDay)
+        for (weekStart in WeekStart.entries) {
+            val month = lastPage.copy(weekStart = weekStart).switchedTo(MONTH)
+            val gridEnd = if (weekStart == WeekStart.MONDAY) LocalDate.of(2064, 1, 6) else LocalDate.of(2064, 1, 5)
+            assertEquals(gridEnd, month.selectedDate)
+            assertEquals(LocalDate.of(2063, 12, 1), month.anchorDate)
+            assertEquals("2063年12月" to "", topBarTitle(MONTH, month.timelineDates()))
+            month.assertAnchoredOnSelected()
+            for (mode in listOf(WEEK, THREE_DAY, DAY)) {
+                val timeline = lastPage.copy(weekStart = weekStart).switchedTo(mode)
+                assertEquals(lastDay, timeline.selectedDate)
+                timeline.assertAnchoredOnSelected()
+            }
+        }
+    }
+
+    @Test
+    fun changingWeekStartKeepsTheSelectedDateOnScreen() {
+        // 周日开周时点「今」：选中的是页末的今天 11-28。改成周一开周后旧页首 11-22 落到上一周，须改为选中日所在的 11-23 周。
+        val sunday = WeekStart.SUNDAY
+        val monday = WeekStart.MONDAY
+        val returned = week(thisMonday.minusDays(1), thisMonday.minusDays(1), sunday).settledOn(thisMonday.minusDays(1), today)
+        val state = returned.withWeekStart(monday)
+        assertEquals(thisMonday, state.anchorDate)
+        assertEquals(today, state.selectedDate)
+        state.assertAnchoredOnSelected()
+        assertReturnToToday(state, shown = false)
+
+        // 反向：周一开周的页 [11-23, 11-29] 仍含今天，改周日开周后停在它所在的 11-22 周，页不跳动；改回原值得到同一状态。
+        val back = state.withWeekStart(sunday)
+        assertEquals(thisMonday.minusDays(1), back.anchorDate)
+        assertEquals(today, back.selectedDate)
+        back.assertAnchoredOnSelected()
+        assertReturnToToday(back, shown = false)
+        assertEquals(state, back.withWeekStart(monday))
+        val unchanged = week(nextMonday, nextMonday)
+        assertSame(unchanged, unchanged.withWeekStart(monday))
+
+        // 三日页 [11-26, 11-28] 选中的是页末的今天：分页与周首日无关，页不动。
+        assertEquals(threeDay(today.minusDays(2), today), threeDay(today.minusDays(2), today).withWeekStart(sunday).copy(weekStart = monday))
+        // 不含今天的周页（选中页首 11-30）改周日开周：停到它所在的 11-29 周，「今」仍显示。
+        val away = week(nextMonday, nextMonday).withWeekStart(sunday)
+        assertEquals(nextMonday.minusDays(1), away.anchorDate)
+        assertEquals(nextMonday, away.selectedDate)
+        away.assertAnchoredOnSelected()
+        assertReturnToToday(away, shown = true)
+
+        // 月视图改周首日：选中日仍在新网格里就停在当月（11 月网格里选的 12-01），否则定位到选中日所在月（12-06）。
+        val kept = month(selected = LocalDate.of(2026, 12, 1), displayed = YearMonth.of(2026, 11)).withWeekStart(sunday)
+        assertEquals(LocalDate.of(2026, 11, 1), kept.anchorDate)
+        val moved = month(selected = LocalDate.of(2026, 12, 6), displayed = YearMonth.of(2026, 11)).withWeekStart(sunday)
+        assertEquals(LocalDate.of(2026, 12, 1), moved.anchorDate)
+        moved.assertAnchoredOnSelected()
     }
 
     @Test

@@ -2,6 +2,7 @@ package cn.vectory.calwidget.ui.calendar
 
 import java.time.DayOfWeek
 import java.time.LocalDate
+import java.time.YearMonth
 import java.time.temporal.ChronoUnit
 import java.time.temporal.TemporalAdjusters
 
@@ -15,6 +16,20 @@ internal fun pageStartFor(mode: CalendarViewMode, selected: LocalDate, weekStart
     CalendarViewMode.MONTH -> selected.withDayOfMonth(1)
     CalendarViewMode.WEEK -> selected.with(TemporalAdjusters.previousOrSame(weekStart))
     CalendarViewMode.THREE_DAY, CalendarViewMode.DAY -> selected
+}
+
+/**
+ * [mode] 能翻到的日期范围：月视图为可翻页的月份（2024-01 至 2063-12）；
+ * 时间轴视图自 [PagerEpoch.DATE] 起共 [PagerEpoch.TIMELINE_PAGES] 天（周视图按周首日对齐，首页可能更早）。
+ * 范围外的选中日切换时夹到范围内最近的日期，保证新视图首屏与标题一致。
+ */
+internal fun pageableRange(mode: CalendarViewMode, weekStart: DayOfWeek): ClosedRange<LocalDate> = when (mode) {
+    CalendarViewMode.MONTH ->
+        PagerEpoch.DATE..YearMonth.from(PagerEpoch.monthFor(PagerEpoch.MONTH_PAGES - 1)).atEndOfMonth()
+    else -> {
+        val paging = TimelinePaging.of(mode, PagerEpoch.DATE, weekStart)
+        paging.dateFor(0)..paging.dateFor(paging.pageCount - 1).plusDays((paging.days - 1).toLong())
+    }
 }
 
 /**
