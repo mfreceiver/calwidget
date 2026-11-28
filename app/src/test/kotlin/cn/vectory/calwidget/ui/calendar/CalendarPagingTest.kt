@@ -369,6 +369,26 @@ class CalendarPagingTest {
     private fun lastDay() = PagerEpoch.DATE.plusDays((PagerEpoch.TIMELINE_PAGES - 1).toLong())
 
     @Test
+    fun coldStartAnchorsOnThePageShowingTodayEvenBeyondTheLastMonth() {
+        val inside = initialCalendarState(LocalDate.of(2063, 12, 31))
+        assertEquals(MONTH, inside.mode)
+        assertEquals(LocalDate.of(2063, 12, 1), inside.anchorDate)
+        assertEquals(LocalDate.of(2063, 12, 31), inside.selectedDate)
+        inside.assertAnchoredOnSelected()
+
+        // 2064-01-03 所在月超出可翻页月份：锚点落在末页（2063-12），选中日保留在末页网格内（周一起的 2063-12 网格排到 2064-01-06）。
+        val beyond = initialCalendarState(LocalDate.of(2064, 1, 3))
+        assertEquals(MONTH, beyond.mode)
+        assertEquals(LocalDate.of(2063, 12, 1), beyond.anchorDate)
+        assertEquals(LocalDate.of(2064, 1, 3), beyond.selectedDate)
+        beyond.assertAnchoredOnSelected()
+        assertEquals(
+            PagerEpoch.pageForMonth(beyond.anchorDate),
+            PagerEpoch.pageForMonth(LocalDate.of(2064, 1, 3)),
+        )
+    }
+
+    @Test
     fun showDateAnchorsEveryViewOnTheDate() {
         val target = LocalDate.of(2026, 12, 3)
         for (mode in listOf(DAY, THREE_DAY, WEEK, MONTH)) {

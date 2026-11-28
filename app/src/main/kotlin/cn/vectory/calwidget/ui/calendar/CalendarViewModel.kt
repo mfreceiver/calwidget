@@ -48,6 +48,11 @@ enum class CalendarViewMode(val label: String, val days: Int) {
  */
 internal data class PagerIdentity(val mode: CalendarViewMode, val weekStart: WeekStart, val generation: Int)
 
+/** 冷启动的初始状态：月视图落在包含 [today] 的页；[today] 超出可翻页月份时与切换视图一样夹到范围内最近的日期。 */
+internal fun initialCalendarState(today: LocalDate): CalendarUiState =
+    CalendarUiState(anchorDate = today, selectedDate = today, windowStart = today, windowEnd = today)
+        .anchoredOn(CalendarViewMode.MONTH, today)
+
 /** 日历页数据状态。[window] 为当前已加载的日期区间（含翻页余量），[items] 为该区间内的实例。 */
 data class CalendarUiState(
     val mode: CalendarViewMode = CalendarViewMode.MONTH,
@@ -106,7 +111,7 @@ data class CalendarUiState(
      * 切到 [mode] 并定位到含 [date] 的页：月视图锚点为 [date] 所在月（夹到可翻页月份）并保留其网格内的选中日，
      * 否则夹到网格内最近的日期；时间轴视图锚点为含 [date]（夹到可翻页范围）的页首日。
      */
-    private fun anchoredOn(mode: CalendarViewMode, date: LocalDate): CalendarUiState {
+    internal fun anchoredOn(mode: CalendarViewMode, date: LocalDate): CalendarUiState {
         val weekStart = weekStartDay()
         val anchor = pageStartFor(mode, date.coerceIn(pageableRange(mode, weekStart)), weekStart)
         val target = if (mode == CalendarViewMode.MONTH) {
@@ -187,7 +192,8 @@ class CalendarViewModel @Inject constructor(
     private val zone: ZoneId = ZoneId.systemDefault()
     private val schedule = EventSchedule(icsEditor, cn.vectory.calwidget.core.ical.DefaultRecurrenceExpander())
 
-    private val _state = MutableStateFlow(CalendarUiState())
+    // 冷启动与切换到月视图用同一套边界规则：今天超出可翻页月份（末页网格之后）时锚点落在末页，标题与网格一致。
+    private val _state = MutableStateFlow(initialCalendarState(LocalDate.now(zone)))
     val state: StateFlow<CalendarUiState> = _state.asStateFlow()
 
     private val _syncStatus = MutableStateFlow(SyncStatusUi())

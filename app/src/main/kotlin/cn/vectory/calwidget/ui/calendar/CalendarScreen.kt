@@ -79,7 +79,8 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
     val state by vm.state.collectAsStateWithLifecycle()
     val sync by vm.syncStatus.collectAsStateWithLifecycle()
     val zone = ZoneId.systemDefault()
-    var jump by remember(state.mode, state.weekStart) { mutableStateOf<LocalDate?>(null) }
+    // 「今」的跳转请求属于发起它的那一代 Pager：切换视图 / 改周首日（含同帧内改回原值）后新 Pager 不会读到旧请求。
+    var jump by remember(state.mode, state.weekStart, state.pagerGeneration) { mutableStateOf<LocalDate?>(null) }
     var detail by remember { mutableStateOf<Pair<String, Long?>?>(null) }
 
     LifecycleResumeEffect(Unit) {
