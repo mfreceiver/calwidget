@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.isImeVisible
@@ -27,6 +28,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Check
@@ -190,12 +192,11 @@ internal fun ColumnScope.QuickCreateSheetContent(
         onOpenFullEditor(pending)
     }
 
+    // 高度受限与否看窗口高度，不看抽屉内容区的约束高度：内容区已被抽屉按输入法与导航栏压缩，临界高度下
+    //（分屏、带底部导航栏的自由窗口）把输入法高度加回来会随输入法动画越过阈值来回切换布局，重建标题输入节点而丢失焦点。
+    val compact = LocalConfiguration.current.screenHeightDp.dp < CompactHeightThreshold
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        // ModalBottomSheet 内容区已按输入法高度压缩，判定时把输入法当前高度加回来：竖屏弹出输入法
-        // 不会误切换成紧凑布局，输入法动画过程中两者之和不变，也不会来回抖动。
-        val imeHeight = with(LocalDensity.current) { WindowInsets.ime.getBottom(this).toDp() }
-        val availableHeight = maxHeight + imeHeight
-        if (availableHeight < CompactHeightThreshold) {
+        if (compact) {
             CompactSheetBody(
                 state = state, vm = vm, canDismiss = canDismiss, keypadVisible = keypadVisible,
                 titleStyle = titleStyle, titleFocus = titleFocus, onTitleFocused = onTitleFocused,
@@ -213,7 +214,9 @@ internal fun ColumnScope.QuickCreateSheetContent(
     }
 }
 
-/** 内容区可用高度（不含输入法压缩）低于该值时切换为紧凑布局：横屏 411dp 高的窗口扣掉系统栏与拖动条后约 315dp。 */
+/** 窗口高度（`Configuration.screenHeightDp`，不含系统栏）低于该值时切换为紧凑布局：横屏手机约 340–360dp，扣掉拖动条后内容区约 315dp；
+ * 竖屏手机、平板与折叠屏展开态都在 600dp 以上。按键高度预算仍按内容区的实际高度计算。
+ */
 private val CompactHeightThreshold = 480.dp
 private val CompactTitleRowHeight = 58.dp
 private val CompactTimeRowHeight = 48.dp
@@ -323,19 +326,23 @@ private fun CompactSheetBody(
                     horizontalArrangement = Arrangement.spacedBy(CompactSpacing),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    TitleCalendarRow(state, titleStyle, vm::onCalendarChange, Modifier.weight(1f)) { modifier ->
+                    TitleCalendarRow(state, titleStyle, vm::onCalendarChange, Modifier.weight(1f), inlineOnly = true) { modifier ->
                         TitleField(state, vm, titleStyle, titleFocus, canDismiss, onTitleFocused, onEditTime, modifier)
                     }
                     SheetActions(state.loading, canDismiss, onOpenFullMode, onCancelled)
                 }
-                // 「当前没有可编辑的日历」在紧凑布局里与其它错误共用同一个槽位，不额外占用标题下方的一行。
-                val compactError = if (state.candidates.isEmpty()) "当前没有可编辑的日历" else state.error
+                // 「当前没有可编辑的日历」在紧凑布局里不额外占用标题下方的一行，与其它错误一起显示在左侧槽位；
+                // 两条可以同时出现（无可写日历时跳转完整模式被拦截的原因也要可见）。
+                val compactErrors = buildList {
+                    if (state.candidates.isEmpty()) add("当前没有可编辑的日历")
+                    state.visibleError()?.let { add(it) }
+                }
                 TimeRow(state, vm, keypadVisible, Modifier.fillMaxWidth(), onEditTime)
                 if (keypadVisible) {
-                    CompactKeypadWorkspace(state, vm, canDismiss, keyHeight, compactError, onShowDatePicker)
+                    CompactKeypadWorkspace(state, vm, canDismiss, keyHeight, compactErrors, onShowDatePicker)
                 } else {
                     FlowSettings(state, vm, onDatePicker = onShowDatePicker)
-                    compactError?.let { QuickError(it, Modifier.fillMaxWidth()) }
+                    compactErrors.forEach { QuickError(it, Modifier.fillMaxWidth()) }
                     SaveButton(state, vm, canDismiss, Modifier.fillMaxWidth())
                 }
             }
@@ -411,6 +418,8 @@ private fun TitleCalendarRow(
     titleStyle: TextStyle,
     onCalendarChange: (String) -> Unit,
     modifier: Modifier = Modifier,
+    /** 紧凑布局：日历芯片始终留在标题行（放不下时横向滚动），不换到标题下方占一整行。 */
+    inlineOnly: Boolean = false,
     title: @Composable (Modifier) -> Unit,
 ) {
     val calendars = state.candidates
@@ -437,7 +446,7 @@ private fun TitleCalendarRow(
         }
 
         // 保留同一个标题输入节点，避免窗口宽度变化时丢失输入焦点。
-        val inline = groupWidth <= inlineLimit
+        val inline = inlineOnly || groupWidth <= inlineLimit
         Column(horizontalAlignment = Alignment.End) {
             Row(
                 Modifier.fillMaxWidth(),
@@ -445,7 +454,15 @@ private fun TitleCalendarRow(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 title(Modifier.weight(1f))
-                if (inline) EditorCalendarPicker(calendars, state.selectedCalendar, onCalendarChange, Modifier.widthIn(max = inlineLimit))
+                if (inline) {
+                    val picker = if (inlineOnly) {
+                        // 单行排放，超出同行上限的部分横向滚动（标准横屏约 246dp 至少露出两本，名称过长时省略号）。
+                        Modifier.widthIn(max = inlineLimit).horizontalScroll(rememberScrollState())
+                    } else {
+                        Modifier.widthIn(max = inlineLimit)
+                    }
+                    EditorCalendarPicker(calendars, state.selectedCalendar, onCalendarChange, picker, singleLine = inlineOnly)
+                }
             }
             if (!inline) EditorCalendarPicker(calendars, state.selectedCalendar, onCalendarChange)
         }
@@ -502,7 +519,7 @@ private fun KeypadWorkspace(state: QuickCreateUiState, vm: QuickCreateViewModel,
 }
 
 /**
- * 紧凑布局拨盘态：左列以拨盘高度为最小高度，「开始」「时长」在上（出错信息紧随其后），「保存日程」贴底；
+ * 紧凑布局拨盘态：左列以拨盘高度为最小高度，「开始」「时长」在上（出错信息逐条紧随其后），「保存日程」贴底；
  * 出错信息把左列撑高时整行随之增高而不是裁切。按键高度受 [LocalMinimumInteractiveComponentSize] 约束，
  * 这里把最小触控尺寸设为 44dp，按键才能从默认的 48dp 收到 44dp。
  */
@@ -512,7 +529,7 @@ private fun CompactKeypadWorkspace(
     vm: QuickCreateViewModel,
     canDismiss: Boolean,
     keyHeight: Dp,
-    error: String?,
+    errors: List<String>,
     onDatePicker: () -> Unit,
 ) {
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -523,7 +540,7 @@ private fun CompactKeypadWorkspace(
             Column(verticalArrangement = Arrangement.spacedBy(CompactSpacing)) {
                 StartDateMenu(state, vm, onDatePicker)
                 DurationMenu(state, vm)
-                error?.let { QuickError(it) }
+                errors.forEach { QuickError(it) }
             }
             SaveButton(state, vm, canDismiss, Modifier.fillMaxWidth().padding(top = CompactSpacing))
         }
@@ -743,9 +760,11 @@ private fun EditorCalendarPicker(
     selected: Calendar?,
     onSelect: (String) -> Unit,
     modifier: Modifier = Modifier,
+    /** 三本以内也单行排放、不换行（配合横向滚动），用于紧凑布局的标题行。 */
+    singleLine: Boolean = false,
 ) {
     if (candidates.size <= 3) {
-        FlowRow(modifier, horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End)) {
+        val chips: @Composable () -> Unit = {
             candidates.forEach { calendar ->
                 val checked = calendar.id == selected?.id
                 val colors = MaterialTheme.colorScheme
@@ -775,6 +794,11 @@ private fun EditorCalendarPicker(
                     }
                 }
             }
+        }
+        if (singleLine) {
+            Row(modifier, horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End), verticalAlignment = Alignment.CenterVertically) { chips() }
+        } else {
+            FlowRow(modifier, horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End)) { chips() }
         }
     } else {
         QuickMenu(

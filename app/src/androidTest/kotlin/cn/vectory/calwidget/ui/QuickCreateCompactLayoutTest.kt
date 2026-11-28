@@ -52,6 +52,7 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import cn.vectory.calwidget.MainActivity
+import cn.vectory.calwidget.ui.common.EventText
 import cn.vectory.calwidget.ui.navigation.DeepLink
 import cn.vectory.calwidget.ui.navigation.Routes
 import cn.vectory.calwidget.ui.quickcreate.QuickCreateHost
@@ -59,6 +60,7 @@ import cn.vectory.calwidget.ui.quickcreate.QuickCreateRequest
 import cn.vectory.calwidget.ui.quickcreate.QuickCreateSheetContent
 import cn.vectory.calwidget.ui.theme.CalWidgetTheme
 import java.io.File
+import java.time.LocalDate
 import kotlin.math.abs
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -82,8 +84,11 @@ class QuickCreateCompactLayoutTest {
     @Test
     fun landscapeKeypadIsFullyVisibleWithoutScrolling() {
         grantNotifications()
+        // 全天用例断言独立的日期芯片：日期取今天之后第 10 天，不会与「今天」「明天」「后天」芯片重合，与设备日期无关。
+        val allDayDate = LocalDate.now().plusDays(10)
+        val allDayLabel = EventText.monthDay(allDayDate)
         withTestCalendars(context, listOf("工作", "个人")) {
-            openQuickCreate(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE) {
+            openQuickCreate(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE, date = allDayDate.toString()) {
                 val visible = compose.onNode(sheetBody).getUnclippedBoundsInRoot()
                 assertEquals("紧凑布局下抽屉正文不应需要滚动", 0f, scrollExtent(), 0.5f)
                 compose.onNodeWithText("新建日程").assertDoesNotExist()
@@ -114,14 +119,43 @@ class QuickCreateCompactLayoutTest {
                 // 全天：拨盘收起改为「开始 / 时长」快捷芯片，摘要替代时间预览，正文仍完整可见、无需滚动。
                 inSheet(hasTextExactly("全天")).performClick()
                 compose.waitForIdle()
-                inSheet(hasText("12月2日 · 全天")).assertIsDisplayed().inside(visible)
+                inSheet(hasText("$allDayLabel · 全天")).assertIsDisplayed().inside(visible)
                 key("1").assertDoesNotExist()
-                for (chip in listOf("今天", "明天", "后天", "12月2日", "1天", "2天", "3天")) {
+                for (chip in listOf("今天", "明天", "后天", allDayLabel, "1天", "2天", "3天")) {
                     inSheet(hasTextExactly(chip)).assertIsDisplayed().inside(visible)
                 }
                 inSheet(hasTextExactly("保存日程")).assertIsDisplayed().inside(visible)
                 assertEquals("全天状态正文不应需要滚动", 0f, scrollExtent(), 0.5f)
                 snapshot("landscape-all-day")
+            }
+        }
+    }
+
+    @Test
+    fun landscapeKeepsThreeLongCalendarNamesOnTheTitleRow() {
+        grantNotifications()
+        val names = listOf("工作日历的完整中文名称", "个人日历的完整中文名称", "家庭日历的完整中文名称")
+        withTestCalendars(context, names) {
+            openQuickCreate(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE) {
+                val visible = compose.onNode(sheetBody).getUnclippedBoundsInRoot()
+                assertEquals("三本长名称日历不应把拨盘挤到需要滚动", 0f, scrollExtent(), 0.5f)
+                val title = inSheet(hasContentDescription("日程标题")).assertIsDisplayed().inside(visible)
+                for (icon in listOf("完整模式", "关闭")) {
+                    val bounds = inSheet(hasContentDescription(icon)).assertIsDisplayed().inside(visible)
+                    val centerY = bounds.top + (bounds.bottom - bounds.top) / 2
+                    assertTrue("$icon 应与标题同一行：$bounds vs $title", centerY >= title.top && centerY <= title.bottom)
+                }
+                // 芯片固定留在标题行：前两本露在同行上限内，第三本横向滚动可达，任何一本都不换到标题下方。
+                for (name in names.take(2)) {
+                    val chip = inSheet(hasContentDescription(name)).assertIsDisplayed().insideHorizontally(visible)
+                    val centerY = chip.top + (chip.bottom - chip.top) / 2
+                    assertTrue("$name 应与标题同一行：$chip vs $title", centerY >= title.top && centerY <= title.bottom)
+                    assertTrue("$name 应在标题右侧：$chip vs $title", chip.left >= title.right - 1.dp)
+                }
+                inSheet(hasContentDescription(names[2])).performScrollTo().assertIsDisplayed()
+                for (digit in listOf("1", "5", "9", "0")) key(digit).assertHeightIsAtLeast(44.dp).inside(visible)
+                inSheet(hasTextExactly("保存日程")).assertIsDisplayed().inside(visible)
+                snapshot("landscape-three-long-calendar-names")
             }
         }
     }
@@ -209,6 +243,7 @@ class QuickCreateCompactLayoutTest {
         grantNotifications()
         val names = listOf("工作日历的完整中文名称", "个人日历的完整中文名称", "家庭日历的完整中文名称", "第四本日历")
         withTestCalendars(context, names) { ids ->
+            val initialOrientation = context.resources.configuration.orientation
             ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
                 try {
                     scenario.onActivity { it.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE }
@@ -255,7 +290,7 @@ class QuickCreateCompactLayoutTest {
                     key("0").assertIsDisplayed()
                     snapshot("landscape-360dp-font-scale-2-four-calendars-scrolled")
                 } finally {
-                    restorePortrait(scenario)
+                    restoreOrientation(scenario, initialOrientation)
                 }
             }
         }
@@ -298,13 +333,15 @@ class QuickCreateCompactLayoutTest {
     ) {
         val intent = DeepLink.intent(context, Routes.quickCreate(date, time, null))
         ActivityScenario.launch<MainActivity>(intent).use { scenario ->
+            // 记下测试前的屏幕方向：结束后恢复到它（而不是假定竖屏），设备若原本锁定横屏也能还原。
+            val initialOrientation = context.resources.configuration.orientation
             try {
                 scenario.onActivity { it.requestedOrientation = orientation }
                 awaitSheetLayout(landscape = orientation == ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE)
                 compose.waitForIdle()
                 block()
             } finally {
-                restorePortrait(scenario)
+                restoreOrientation(scenario, initialOrientation)
             }
         }
     }
@@ -328,10 +365,10 @@ class QuickCreateCompactLayoutTest {
         }
     }
 
-    /** 恢复跟随传感器的竖屏，并等显示转回、旋转动画结束、输入法收起后再把模拟器留给后续测试，避免这些残留干扰它们。 */
-    private fun restorePortrait(scenario: ActivityScenario<out Activity>) {
+    /** 解除方向锁定、等显示转回测试前的方向、旋转动画结束、输入法收起后再把模拟器留给后续测试，避免这些残留干扰它们。 */
+    private fun restoreOrientation(scenario: ActivityScenario<out Activity>, orientation: Int) {
         scenario.onActivity { it.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED }
-        compose.waitUntil(10_000) { context.resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT }
+        compose.waitUntil(10_000) { context.resources.configuration.orientation == orientation }
         compose.waitUntil(10_000) { !rotationAnimating() }
         compose.waitUntil(10_000) { !imeShown() }
         compose.waitForIdle()
