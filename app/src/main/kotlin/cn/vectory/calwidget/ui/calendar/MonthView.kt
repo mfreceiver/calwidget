@@ -34,6 +34,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -81,6 +82,15 @@ internal fun MonthPager(
 ) {
     val initialPage = remember { PagerEpoch.pageForMonth(state.anchorDate) }
     val pagerState = rememberPagerState(initialPage = initialPage, pageCount = { PagerEpoch.MONTH_PAGES })
+    // rememberSaveable 恢复的是离开前保存的页码，锚点可能在离开期间已变（改周首日后重新定位、切换视图、进程重建）：
+    // 以锚点为准在首次测量前校正，首帧不会闪现过期的页。只在首次组合时判定一次；之后用户翻页不会再触发。
+    val restoredOffAnchor = remember { pagerState.currentPage != initialPage }
+    if (restoredOffAnchor) {
+        DisposableEffect(pagerState) {
+            if (!pagerState.isScrollInProgress) pagerState.requestScrollToPage(initialPage)
+            onDispose { }
+        }
+    }
     val weekStart = state.weekStartDay()
     LaunchedEffect(pagerState) {
         snapshotFlow { pagerState.settledPage }.drop(1).collect {

@@ -33,6 +33,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -112,6 +113,16 @@ internal fun TimelinePager(
     val pageCount = paging.pageCount
 
     val pagerState = rememberPagerState(initialPage = paging.pageFor(state.anchorDate), pageCount = { pageCount })
+    // rememberSaveable 恢复的是离开前保存的页码，锚点可能在离开期间已变（切换视图、进程重建）：
+    // 以锚点为准在首次测量前校正，首帧不会闪现过期的页。只在首次组合时判定一次；之后用户翻页不会再触发。
+    val anchorPage = remember { paging.pageFor(state.anchorDate) }
+    val restoredOffAnchor = remember { pagerState.currentPage != anchorPage }
+    if (restoredOffAnchor) {
+        DisposableEffect(pagerState) {
+            if (!pagerState.isScrollInProgress) pagerState.requestScrollToPage(anchorPage)
+            onDispose { }
+        }
+    }
     LaunchedEffect(pagerState) {
         snapshotFlow { pagerState.settledPage }.drop(1).collect { onSettled(paging.dateFor(it)) }
     }

@@ -32,7 +32,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -97,11 +96,9 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
             onCreateAt = { date, time -> quickCreate.open(QuickCreateRequest(date.toString(), time.toString(), null)) },
         )
     }
-    val currentMode by rememberUpdatedState(state.mode)
     val monthCallbacks = remember(actions) {
         MonthCallbacks(
-            // 「今」动画被切换视图打断时，月 Pager 的补救选中不能落到新视图上。
-            onSelect = { date -> if (currentMode == CalendarViewMode.MONTH) vm.selectDate(date) },
+            onSelect = vm::selectMonthDate,
             onOpenDetail = { id, occ -> detail = id to occ },
         )
     }
@@ -202,19 +199,18 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
         },
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
-            // Pager 的保存状态按复合键隔离：离开日历页期间锚点可能已变（如改周首日后被重新定位），
-            // 以重建时的锚点作键，避免恢复到过期的页码而与顶栏错位。
-            val pagerSeed = remember(state.mode, state.weekStart) { state.anchorDate }
-            key(state.mode, state.weekStart, pagerSeed) {
+            key(state.mode, state.weekStart) {
+                // 落页回调带上 Pager 的身份：切换视图 / 改周首日的同一帧内，旧 Pager 仍可能落页。
+                val pager = PagerIdentity(state.mode, state.weekStart)
                 if (state.mode == CalendarViewMode.MONTH) {
                     MonthPager(
                         state = state, zone = zone, jump = jump, onJumpConsumed = { jump = null },
-                        onSettled = vm::onPageSettled, callbacks = monthCallbacks,
+                        onSettled = { date -> vm.onPageSettled(pager, date) }, callbacks = monthCallbacks,
                     )
                 } else {
                     TimelinePager(
                         state = state, zone = zone, jump = jump, onJumpConsumed = { jump = null },
-                        onSettled = vm::onPageSettled, callbacks = timelineCallbacks, showLunar = state.showLunar,
+                        onSettled = { date -> vm.onPageSettled(pager, date) }, callbacks = timelineCallbacks, showLunar = state.showLunar,
                     )
                 }
             }

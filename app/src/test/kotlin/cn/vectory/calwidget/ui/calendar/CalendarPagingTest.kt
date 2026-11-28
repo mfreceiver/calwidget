@@ -67,6 +67,9 @@ class CalendarPagingTest {
         assertTrue(threeDay(PagerEpoch.DATE, PagerEpoch.DATE).canPageTo(PagerEpoch.DATE))
         assertTrue(week(LocalDate.of(2024, 1, 7), LocalDate.of(2024, 1, 7), WeekStart.SUNDAY).canPageTo(PagerEpoch.DATE))
         assertTrue(month().canPageTo(PagerEpoch.DATE))
+        // 月视图可翻页月份止于 2063-12：末页网格之后的日期翻不到。
+        assertFalse(month().canPageTo(LocalDate.of(2064, 1, 31)))
+        assertTrue(month().canPageTo(LocalDate.of(2063, 12, 31)))
     }
 
     @Test
