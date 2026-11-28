@@ -93,7 +93,7 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
     val dates = remember(state.mode, state.anchorDate, state.weekStart) { state.timelineDates() }
     // 今天随状态变化重新取值，并在午夜刷新一次：页面长时间停在今天所在月时「今」按钮的显隐不会停留在前一天。
     var dayTick by remember { mutableStateOf(0) }
-    LaunchedEffect(Unit) {
+    LaunchedEffect(zone) {
         while (true) {
             val now = ZonedDateTime.now(zone)
             delay(java.time.Duration.between(now, now.toLocalDate().plusDays(1).atStartOfDay(zone)).toMillis())
@@ -163,8 +163,8 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
                     Box(Modifier.padding(shadowPadding)) {
                         SmallFloatingActionButton(
                             onClick = {
-                                // 点击时现取今天：回调可能在上一次组合之后跨过午夜才触发。
-                                if (showReturnToToday && jump == null) jump = LocalDate.now(zone)
+                                // 目标日期由 ViewModel 在点击时现取（回调可能跨过午夜才触发），并记为落页目标。
+                                if (showReturnToToday && jump == null) jump = vm.requestReturnToToday()
                             },
                             shape = CircleShape,
                             containerColor = MaterialTheme.colorScheme.secondaryContainer,
@@ -216,8 +216,8 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
                 }
                 if (state.mode == CalendarViewMode.MONTH) {
                     MonthPager(
-                        state = state, zone = zone, jump = jump, onJumpConsumed = { jump = null },
-                        onSettled = { date -> vm.onPageSettled(pager, date) }, callbacks = monthCallbacks,
+                        state = state, zone = zone, today = today, jump = jump, onJumpConsumed = { jump = null },
+                        onSettled = { date -> vm.onPageSettled(pager, date) }, onUserDrag = vm::cancelTodayLanding, callbacks = monthCallbacks,
                     )
                 } else {
                     TimelinePager(

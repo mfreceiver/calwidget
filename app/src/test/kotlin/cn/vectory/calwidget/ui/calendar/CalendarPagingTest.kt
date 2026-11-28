@@ -429,26 +429,32 @@ class CalendarPagingTest {
     }
 
     @Test
-    fun settlingOnTheMonthThatHoldsTodaySelectsToday() {
-        // 「今」动画被手势接管后落到今天所在月 → 选中今天，「今」不再显示；不依赖中间落页。
-        val landed = month(selected = LocalDate.of(2026, 10, 15)).settledOn(LocalDate.of(2026, 11, 1), today)
+    fun monthSettlingKeepsTheSelectionAndSelectsTheRecordedTodayTarget() {
+        // 普通翻页：保留网格内选中日，否则页首日；相邻月溢出格（11 月网格到 12-06）里的 12-01 不会被今天压过。
+        val backToNovember = month(selected = LocalDate.of(2026, 12, 1), displayed = YearMonth.of(2026, 12)).settledOn(LocalDate.of(2026, 11, 1), today)
+        assertEquals(LocalDate.of(2026, 11, 1), backToNovember.anchorDate)
+        assertEquals(LocalDate.of(2026, 12, 1), backToNovember.selectedDate)
+        assertReturnToToday(backToNovember, shown = true)
+        assertEquals(LocalDate.of(2026, 11, 30), month(selected = LocalDate.of(2026, 11, 30)).settledOn(LocalDate.of(2026, 12, 1), today).selectedDate)
+        val december = month(selected = LocalDate.of(2026, 10, 15)).settledOn(LocalDate.of(2026, 12, 1), today)
+        assertEquals(LocalDate.of(2026, 12, 1), december.selectedDate)
+        assertReturnToToday(december, shown = true)
+        // 落回原页且状态不变：与原状态相等，ViewModel 不重复加载。
+        assertEquals(month(), month().settledOn(LocalDate.of(2026, 11, 1), today))
+        assertEquals(LocalDate.of(2026, 11, 24), month(selected = LocalDate.of(2026, 11, 24)).settledOn(LocalDate.of(2026, 11, 1), today).selectedDate)
+        // 「今」跨页正常落到今天所在月：目标日期在网格内 → 选中它，「今」不再显示。
+        val landed = month(selected = LocalDate.of(2026, 10, 15)).settledOn(LocalDate.of(2026, 11, 1), today, landing = today)
         assertEquals(today, landed.selectedDate)
         assertEquals(LocalDate.of(2026, 11, 1), landed.anchorDate)
         assertReturnToToday(landed, shown = false)
-        // 11 月网格到 12-06 才结束：从 12 月落回 11 月时，网格内的 12-01 也不能压过今天。
-        val december = month(selected = LocalDate.of(2026, 12, 1), displayed = YearMonth.of(2026, 12))
-        assertEquals(LocalDate.of(2026, 12, 1), december.selectedDate)
-        val backToNovember = december.settledOn(LocalDate.of(2026, 11, 1), today)
-        assertEquals(today, backToNovember.selectedDate)
-        assertReturnToToday(backToNovember, shown = false)
-        // 不含今天的页：保留仍在网格内的选中日（12 月网格从 11-30 开始），否则选页首日。
-        assertEquals(LocalDate.of(2026, 11, 30), month(selected = LocalDate.of(2026, 11, 30)).settledOn(LocalDate.of(2026, 12, 1), today).selectedDate)
-        assertEquals(LocalDate.of(2026, 12, 1), month(selected = LocalDate.of(2026, 10, 15)).settledOn(LocalDate.of(2026, 12, 1), today).selectedDate)
-        val september = month(selected = LocalDate.of(2026, 10, 15)).settledOn(LocalDate.of(2026, 9, 1), today)
-        assertEquals(LocalDate.of(2026, 9, 1), september.selectedDate)
-        assertReturnToToday(september, shown = true)
-        // 落回原页且状态不变：与原状态相等，ViewModel 不重复加载。
-        assertEquals(month(), month().settledOn(LocalDate.of(2026, 11, 1), today))
+        // 动画跨过月末午夜：点击时记下的 05-31 是目标，落页时的今天已是 06-01，仍选中 05-31（之后「今」显示）。
+        val overMidnight = month(selected = LocalDate.of(2026, 4, 15), displayed = YearMonth.of(2026, 4))
+            .settledOn(LocalDate.of(2026, 5, 1), LocalDate.of(2026, 6, 1), landing = LocalDate.of(2026, 5, 31))
+        assertEquals(LocalDate.of(2026, 5, 31), overMidnight.selectedDate)
+        assertEquals(true, shouldShowReturnToToday(overMidnight.mode, overMidnight.anchorDate, overMidnight.selectedDate, overMidnight.timelineDates(), LocalDate.of(2026, 6, 1)))
+        // 目标不在落页网格内（动画被接管后落回原页，目标已被清除）：按普通翻页处理。
+        assertEquals(LocalDate.of(2026, 10, 15), month(selected = LocalDate.of(2026, 10, 15)).settledOn(LocalDate.of(2026, 10, 1), today, landing = today).selectedDate)
+        assertEquals(LocalDate.of(2026, 10, 15), month(selected = LocalDate.of(2026, 10, 15)).settledOn(LocalDate.of(2026, 10, 1), today).selectedDate)
     }
 
     @Test

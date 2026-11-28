@@ -186,15 +186,15 @@ data class CalendarUiState(
     }
 
     /**
-     * 翻页落定在首日为 [pageStart] 的页面。月视图页内含今天时选中今天（相邻月网格会互相覆盖几天，原选中日即使在网格内
-     * 也不能压过「今」的目标），否则保留仍在新网格内的选中日，否则选中新月首日；
+     * 翻页落定在首日为 [pageStart] 的页面。月视图保留仍在新网格内的选中日，否则选中新月首日；[landing] 是「今」点击时记下的
+     * 目标日期，落页网格内有它就选中它（跨页动画正常落到今天所在月；动画被手势接管后 [landing] 已被清除，按普通翻页处理）；
      * 时间轴视图没有可见的选中态：页内有今天时选中今天，否则选中页首日。
      */
-    fun settledOn(pageStart: LocalDate, today: LocalDate): CalendarUiState {
+    fun settledOn(pageStart: LocalDate, today: LocalDate, landing: LocalDate? = null): CalendarUiState {
         val selected = if (mode == CalendarViewMode.MONTH) {
             val weeks = MonthGrid.cells(YearMonth.from(pageStart), weekStartDay())
             val grid = weeks.first().first()..weeks.last().last()
-            today.takeIf { it in grid } ?: selectedDate.takeIf { it in grid } ?: pageStart
+            landing?.takeIf { it in grid } ?: selectedDate.takeIf { it in grid } ?: pageStart
         } else {
             datesFor(pageStart, mode, weekStartDay()).firstOrNull { it == today } ?: pageStart
         }
@@ -241,6 +241,9 @@ class CalendarViewModel @Inject constructor(
     private val _state = MutableStateFlow(initialState)
     private var settingsApplied = false
     private var userTouched = false
+
+    /** 「今」跨页动画的目标日期：动画正常落到含它的月页时选中它；用户开始拖动、切换视图或界面重建（onResume 刷新）时清除。 */
+    private var todayLanding: LocalDate? = null
     val state: StateFlow<CalendarUiState> = _state.asStateFlow()
 
     private val _syncStatus = MutableStateFlow(SyncStatusUi())
@@ -279,14 +282,24 @@ class CalendarViewModel @Inject constructor(
     }
 
     fun refresh() {
+        todayLanding = null
         dataVersion.update { it + 1 }
         viewModelScope.launch { refreshSyncCounts() }
+    }
+
+    /** 「今」被点击：记下目标日期（点击时现取今天），返回给 Pager 作为滑动目标。 */
+    fun requestReturnToToday(): LocalDate = LocalDate.now(zone).also { todayLanding = it }
+
+    /** 用户开始拖动月历页：「今」动画若被接管，落页按普通翻页处理（可再次点击「今」）。 */
+    fun cancelTodayLanding() {
+        todayLanding = null
     }
 
     /** 切换视图：以当前选中日为锚点，[mode] 与 [CalendarUiState.anchorDate] 同一次更新写入，首帧即落在含选中日的页。 */
     fun setMode(mode: CalendarViewMode) {
         if (_state.value.mode == mode) return
         userTouched = true
+        todayLanding = null
         _state.update { it.switchedTo(mode) }
         reload()
     }
@@ -296,13 +309,15 @@ class CalendarViewModel @Inject constructor(
     /** 翻页落定：新的窗口首日。[page] 是发出回调的 Pager 建立时的身份；切换视图 / 改周首日（含同帧内改回原值）后旧 Pager 的过期回调丢弃。 */
     internal fun onPageSettled(page: PagerIdentity, date: LocalDate) {
         val before = _state.value
-        _state.update { current -> if (current.acceptsCallbacksFrom(page)) current.settledOn(date, today) else current }
-        // 只看锚点与选中日是否变化（落回原页时状态不变，不重复加载同一窗口）；后台加载写入 loading 不算用户翻页。
+        val landing = todayLanding
+        _state.update { current -> if (current.acceptsCallbacksFrom(page)) current.settledOn(date, today, landing) else current }
         val after = _state.value
-        if (before.anchorDate != after.anchorDate || before.selectedDate != after.selectedDate) {
-            userTouched = true
-            reload()
-        }
+        if (!after.acceptsCallbacksFrom(page)) return
+        // 当前代次 Pager 的任何滚动结束（含拖动后回弹到原页）都算用户操作过。
+        userTouched = true
+        if (landing != null && after.selectedDate == landing) todayLanding = null
+        // 只看锚点与选中日是否变化（落回原页时状态不变，不重复加载同一窗口）；后台加载写入 loading 不算用户翻页。
+        if (before.anchorDate != after.anchorDate || before.selectedDate != after.selectedDate) reload()
     }
 
     /** 月历格选中（含「今」动画被打断后的补救选中）；只接受仍挂载的那一代月 Pager 的回调，迟到的回调丢弃。 */
