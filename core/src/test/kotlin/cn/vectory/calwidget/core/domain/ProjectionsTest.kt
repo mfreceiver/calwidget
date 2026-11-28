@@ -131,16 +131,26 @@ class WidgetAgendaProjectorTest {
             item("all", "全天", allDay(today.plusDays(1), 1)),
         )
         val r = WidgetAgendaProjector.project(now, ZONE, items, 10)
-        assertEquals(listOf("14:30", "明 全天", "明 09:30", "周日 10:00"), r.rows.map { it.timeLabel })
+        assertEquals(listOf("14:30", "+1 全天", "+1 09:30", "+2 10:00"), r.rows.map { it.timeLabel })
+        assertEquals(listOf(0, 1, 1, 2), r.rows.map { it.dayOffsetDays })
+        assertEquals(listOf("14:30", "全天", "09:30", "10:00"), r.rows.map { it.timeText })
         assertEquals("11月27日 周五", r.dateLabel)
     }
 
     @Test
-    fun `跨多日全天实例显示起始日`() {
-        val occ = allDay(LocalDate.of(2026, 11, 26), 3)
-        val r = WidgetAgendaProjector.project(now, ZONE, listOf(item("x", "出差", occ)), 3)
-        assertEquals("26日 全天", r.rows[0].timeLabel)
-        assertTrue(r.rows[0].ongoing)
+    fun `跨多日进行中实例保持零偏移并标识进行中或全天`() {
+        val ongoingAllDay = allDay(LocalDate.of(2026, 11, 26), 3)
+        val ongoingTimed = timed(at(2026, 11, 26, 22, 0), at(2026, 11, 27, 12, 0))
+        val r = WidgetAgendaProjector.project(
+            now,
+            ZONE,
+            listOf(item("x", "出差", ongoingAllDay), item("y", "值班", ongoingTimed)),
+            4,
+        )
+        assertEquals(listOf(0, 0), r.rows.map { it.dayOffsetDays })
+        assertEquals(listOf("全天", "进行中"), r.rows.map { it.timeText })
+        assertEquals(listOf("全天", "进行中"), r.rows.map { it.timeLabel })
+        assertTrue(r.rows.all { it.ongoing })
     }
 
     @Test

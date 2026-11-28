@@ -5,6 +5,7 @@
     <!-- 桌面挂件（纯中文单语言，不参与多语言切换） -->
     <string name="widget_label_2x2">CalWidget · 方块</string>
     <string name="widget_label_2x3">CalWidget · 长条</string>
+    <string name="widget_label_4x2">CalWidget · 宽卡</string>
     <string name="widget_desc">未来 7 天日程</string>
     <string name="widget_loading">正在加载日程…</string>
     <string name="notification_channel_reminders">日程提醒</string>

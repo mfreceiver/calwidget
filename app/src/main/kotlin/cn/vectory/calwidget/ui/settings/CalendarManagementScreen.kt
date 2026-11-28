@@ -2,22 +2,30 @@ package cn.vectory.calwidget.ui.settings
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.LockOpen
+import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -35,9 +43,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -45,8 +55,8 @@ import cn.vectory.calwidget.core.caldav.DiscoveryOutcome
 import cn.vectory.calwidget.ui.theme.CalWidgetColors
 
 /**
- * 日历管理页（docs/REQUIREMENTS.md §2 / §7）：逐日历的显示开关、本地只读、颜色（12+ 色板 + 恢复远端颜色），
- * 顶部「重新发现日历」只补入新日历。
+ * 日历管理页（docs/REQUIREMENTS.md §2 / §7）：单卡片紧凑行，每行含颜色圆点（含编辑角标）、名称、显示/只读图标；
+ * 顶部刷新图标触发「重新发现日历」仅补入新日历。
  */
 @Composable
 fun CalendarManagementScreen(
@@ -72,7 +82,13 @@ fun CalendarManagementScreen(
         snackbarHostState = snackbarHostState,
         actions = {
             if (state.hasAccount) {
-                TextButton(onClick = viewModel::rediscover, enabled = !state.isRediscovering) { Text("重新发现日历") }
+                IconButton(onClick = viewModel::rediscover, enabled = !state.isRediscovering) {
+                    if (state.isRediscovering) {
+                        CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(Icons.Outlined.Refresh, contentDescription = "重新发现日历")
+                    }
+                }
             }
         },
     ) {
@@ -98,18 +114,21 @@ fun CalendarManagementScreen(
         }
         if (state.loaded && state.hasAccount && state.calendars.isEmpty()) {
             SettingsCardGroup(contentPadding = PaddingValues(vertical = 8.dp)) {
-                SettingsHint("尚未发现日历，点击右上角「重新发现日历」。")
+                SettingsHint("尚未发现日历，点击右上角刷新按钮重新发现。")
             }
         }
-
-        state.calendars.forEach { calendar ->
-            CalendarItemBlock(
-                calendar = calendar,
-                onVisible = { viewModel.setVisible(calendar.id, it) },
-                onLocalReadonly = { viewModel.setLocalReadonly(calendar.id, it) },
-                onPickColor = { paletteFor = calendar.id },
-                onResetColor = { viewModel.resetColor(calendar.id) },
-            )
+        if (state.calendars.isNotEmpty()) {
+            SettingsCardGroup {
+                state.calendars.forEachIndexed { index, calendar ->
+                    if (index > 0) SettingsDivider(Modifier.padding(start = 68.dp, end = 16.dp))
+                    CalendarRow(
+                        calendar = calendar,
+                        onVisible = { viewModel.setVisible(calendar.id, it) },
+                        onLocalReadonly = { viewModel.setLocalReadonly(calendar.id, it) },
+                        onPickColor = { paletteFor = calendar.id },
+                    )
+                }
+            }
         }
     }
 
@@ -117,8 +136,13 @@ fun CalendarManagementScreen(
     if (paletteCalendar != null) {
         ColorPaletteDialog(
             current = paletteCalendar.localColor ?: paletteCalendar.remoteColor,
+            hasLocalOverride = paletteCalendar.localColor != null,
             onPick = { hex ->
                 viewModel.setLocalColor(paletteCalendar.id, hex)
+                paletteFor = null
+            },
+            onReset = {
+                viewModel.resetColor(paletteCalendar.id)
                 paletteFor = null
             },
             onDismiss = { paletteFor = null },
@@ -126,58 +150,110 @@ fun CalendarManagementScreen(
     }
 }
 
-/** 单个日历：标题行（色点、名称、远端名、只读标签）+ 显示 / 本地只读 / 颜色三行。 */
+/** 紧凑单行日历条目：带编辑角标的颜色大圆点、名称、显示开关图标、只读锁图标。 */
 @Composable
-private fun CalendarItemBlock(
+private fun CalendarRow(
     calendar: CalendarItem,
     onVisible: (Boolean) -> Unit,
     onLocalReadonly: (Boolean) -> Unit,
     onPickColor: () -> Unit,
-    onResetColor: () -> Unit,
 ) {
     val color = calendarColor(calendar.localColor ?: calendar.remoteColor)
-    SettingsCardGroup {
-        SettingsListItem(
-            headline = calendar.displayName,
-            supporting = calendar.remoteName,
-            leading = { ColorDot(color, size = 20.dp) },
-            trailing = if (calendar.remoteReadonly) {
-                { TagBadge("只读") }
-            } else {
-                null
-            },
-        )
-        SettingsDivider()
-        SwitchRow(
-            title = "显示",
-            checked = calendar.isVisible,
-            onCheckedChange = onVisible,
-            subtitle = if (calendar.isVisible) null else "隐藏后该日历的事件不再显示",
-        )
-        SwitchRow(
-            title = "本地只读",
-            checked = calendar.isLocalReadonly,
-            onCheckedChange = onLocalReadonly,
-            subtitle = if (calendar.remoteReadonly) "远端已标记为只读" else if (calendar.isLocalReadonly) "本地只能查看，不能新建或修改事件" else null,
-        )
-        SettingsDivider()
-        SettingsButtonRow {
-            TextButton(onClick = onPickColor) {
-                ColorDot(color)
-                Spacer(Modifier.width(8.dp))
-                Text("选择颜色")
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 60.dp)
+            .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(42.dp)
+                .clip(CircleShape)
+                .clickable(role = Role.Button, onClickLabel = "选择颜色", onClick = onPickColor),
+            contentAlignment = Alignment.Center,
+        ) {
+            Box(
+                Modifier
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .background(color.copy(alpha = if (calendar.isVisible) 1f else 0.45f)),
+            )
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .size(16.dp)
+                    .clip(CircleShape)
+                    .background(CalWidgetColors.cardContainer)
+                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Edit,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(10.dp),
+                )
             }
-            TextButton(onClick = onResetColor, enabled = calendar.localColor != null) { Text("恢复远端颜色") }
+        }
+        Text(
+            text = calendar.displayName,
+            style = MaterialTheme.typography.bodyLarge,
+            color = if (calendar.isVisible) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f).padding(horizontal = 12.dp),
+        )
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(
+                onClick = { onVisible(!calendar.isVisible) },
+                modifier = Modifier.size(42.dp),
+            ) {
+                Icon(
+                    imageVector = if (calendar.isVisible) Icons.Outlined.Visibility else Icons.Outlined.VisibilityOff,
+                    contentDescription = if (calendar.isVisible) "隐藏日历" else "显示日历",
+                    tint = if (calendar.isVisible) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
+                )
+            }
+            val isReadonly = calendar.isReadonly
+            IconButton(
+                onClick = { onLocalReadonly(!calendar.isLocalReadonly) },
+                enabled = !calendar.remoteReadonly,
+                modifier = Modifier.size(42.dp),
+            ) {
+                Icon(
+                    imageVector = if (isReadonly) Icons.Outlined.Lock else Icons.Outlined.LockOpen,
+                    contentDescription = when {
+                        calendar.remoteReadonly -> "远端只读"
+                        calendar.isLocalReadonly -> "取消只读"
+                        else -> "设为只读"
+                    },
+                    tint = when {
+                        calendar.remoteReadonly -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+                        calendar.isLocalReadonly -> MaterialTheme.colorScheme.primary
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
+                    },
+                )
+            }
         }
     }
 }
 
 private const val PALETTE_COLUMNS = 5
 
-/** 高对比调色板，当前色带描边和对勾。 */
+/** 高对比调色板，当前色带描边和对勾；存在本地覆盖色时支持恢复远端颜色。 */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ColorPaletteDialog(current: String?, onPick: (String) -> Unit, onDismiss: () -> Unit) {
+private fun ColorPaletteDialog(
+    current: String?,
+    hasLocalOverride: Boolean,
+    onPick: (String) -> Unit,
+    onReset: () -> Unit,
+    onDismiss: () -> Unit,
+) {
     val currentArgb = ColorPalette.parseColor(current) ?: ColorPalette.parseColor(ColorPalette.DEFAULT_HEX)
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -231,6 +307,9 @@ private fun ColorPaletteDialog(current: String?, onPick: (String) -> Unit, onDis
                 SettingsHint("选择后仅影响本机显示，不会修改服务器上的日历颜色。", modifier = Modifier.padding(top = 8.dp))
             }
         },
+        dismissButton = if (hasLocalOverride) {
+            { TextButton(onClick = onReset) { Text("恢复远端颜色") } }
+        } else null,
         confirmButton = { TextButton(onClick = onDismiss) { Text("关闭") } },
     )
 }

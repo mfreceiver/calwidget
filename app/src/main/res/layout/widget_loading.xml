@@ -1,10 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Glance initialLayout：挂件首次布局前的占位（与挂件背景一致的容器 + 文本） -->
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
     android:id="@+id/widget_root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@android:color/transparent">
+    android:background="@color/widget_background"
+    tools:ignore="Overdraw">
     <TextView
         android:id="@+id/widget_loading_text"
         android:layout_width="match_parent"

@@ -43,7 +43,8 @@ data class AccountUiState(
     /** 已保存账户的「服务器 / 用户名」摘要；无已保存账户时为 null。 */
     val savedSummary: String? get() = if (hasSavedAccount) "服务器：$savedServerUrl\n用户名：$savedUsername" else null
     val form: AccountForm get() = AccountForm(serverUrl, username, password)
-    val canSave: Boolean get() = form.isVerified(verifiedFingerprint) && outcome is DiscoveryOutcome.Success && !isSaving
+    val canTest: Boolean get() = loaded && form.isCompleteAllowingSavedPassword(hasSavedAccount) && !isTesting && !isSaving
+    val canSave: Boolean get() = form.isVerifiedAllowingSavedPassword(verifiedFingerprint, hasSavedAccount) && outcome is DiscoveryOutcome.Success && !isSaving
     val failureText: String? get() = (outcome as? DiscoveryOutcome.Failure)?.let { DiscoveryMessages.describe(it.failure, it.detail) }
     val discovered get() = (outcome as? DiscoveryOutcome.Success)?.result?.calendars.orEmpty()
 }
@@ -74,30 +75,58 @@ class AccountSettingsViewModel @Inject constructor(
                     savedUsername = stored?.username.orEmpty(),
                     serverUrl = stored?.serverUrl.orEmpty(),
                     username = stored?.username.orEmpty(),
-                    password = stored?.password.orEmpty(),
+                    // 绝不将已保存的明文密码回填至 UI 状态
+                    password = "",
                 )
             }
         }
     }
 
-    fun updateServerUrl(value: String) = edit { it.copy(serverUrl = value) }
-    fun updateUsername(value: String) = edit { it.copy(username = value) }
-    fun updatePassword(value: String) = edit { it.copy(password = value) }
+    fun updateServerUrl(value: String) {
+        if (value != _ui.value.serverUrl) edit { it.copy(serverUrl = value) }
+    }
+
+    fun updateUsername(value: String) {
+        if (value != _ui.value.username) edit { it.copy(username = value) }
+    }
+
+    fun updatePassword(value: String) {
+        if (value != _ui.value.password) edit { it.copy(password = value) }
+    }
 
     /** 任何输入变化都会使先前的测试结果失效（避免用过期结果保存）。 */
     private fun edit(transform: (AccountUiState) -> AccountUiState) {
-        _ui.update { it.copy(outcome = null, addedCount = null).let(transform) }
+        _ui.update { it.copy(outcome = null, addedCount = null, verifiedFingerprint = null).let(transform) }
     }
 
     /** 「测试连接并发现日历」。 */
     fun testConnection() {
-        val form = _ui.value.form.trimmed
-        if (!form.isComplete || _ui.value.isTesting) return
-        _ui.update { it.copy(isTesting = true, outcome = null, addedCount = null) }
+        val state = _ui.value
+        if (!state.canTest) return
+        val trimmed = state.form.trimmed
+        val useSavedPassword = state.hasSavedAccount && trimmed.password.isEmpty()
+        _ui.update { it.copy(isTesting = true, outcome = null, addedCount = null, verifiedFingerprint = null) }
         viewModelScope.launch {
-            when (val result = discovery.discoverSafely(form.serverUrl, form.username, form.password)) {
-                is DiscoveryOutcome.Success -> _ui.update { it.copy(isTesting = false, outcome = result, verifiedFingerprint = form.fingerprint) }
-                is DiscoveryOutcome.Failure -> _ui.update { it.copy(isTesting = false, outcome = result, verifiedFingerprint = null) }
+            val effectivePassword = if (useSavedPassword) {
+                withContext(Dispatchers.IO) { credentialStore.get()?.password }
+            } else {
+                trimmed.password
+            }
+            if (effectivePassword == null) {
+                _ui.update { it.copy(isTesting = false, hasSavedAccount = false, message = "请重新输入密码") }
+                return@launch
+            }
+            when (val result = discovery.discoverSafely(trimmed.serverUrl, trimmed.username, effectivePassword)) {
+                is DiscoveryOutcome.Success -> _ui.update {
+                    it.copy(
+                        isTesting = false,
+                        outcome = result,
+                        verifiedFingerprint = state.form.effectiveFingerprint(state.hasSavedAccount),
+                    )
+                }
+                is DiscoveryOutcome.Failure -> _ui.update {
+                    it.copy(isTesting = false, outcome = result, verifiedFingerprint = null)
+                }
             }
         }
     }
@@ -115,8 +144,8 @@ class AccountSettingsViewModel @Inject constructor(
             when (val result = discovery.discoverSafely(stored.serverUrl, stored.username, stored.password)) {
                 is DiscoveryOutcome.Success -> {
                     val added = withContext(Dispatchers.IO) { CalendarImport.importNew(calendarRepository, result.result.calendars, System.currentTimeMillis()) }
-                    // 表单若仍是已保存的这组凭据，则这次成功同样视为「已测试」，允许直接保存。
-                    val fingerprint = AccountForm.fingerprint(stored.serverUrl, stored.username, stored.password)
+                    // 表单若仍是已保存账户且密码留空，则这次成功同样视为「已测试」，允许直接保存。
+                    val fingerprint = AccountForm.savedPasswordFingerprint(stored.serverUrl, stored.username)
                     _ui.update { it.copy(isTesting = false, outcome = result, addedCount = added, verifiedFingerprint = fingerprint) }
                 }
                 is DiscoveryOutcome.Failure -> _ui.update { it.copy(isTesting = false, outcome = result) }
@@ -124,19 +153,38 @@ class AccountSettingsViewModel @Inject constructor(
         }
     }
 
-    /** 「保存」：须三项非空且当前凭据已测试成功。 */
+    /** 「保存」：须凭据完整（已保存账户留空复用原密码）且当前输入已测试成功。 */
     fun save() {
         val state = _ui.value
         val result = state.outcome as? DiscoveryOutcome.Success ?: return
-        val form = state.form.trimmed
-        if (!form.isVerified(state.verifiedFingerprint) || state.isSaving) return
+        if (!state.canSave) return
+        val trimmed = state.form.trimmed
+        val useSavedPassword = state.hasSavedAccount && trimmed.password.isEmpty()
         _ui.update { it.copy(isSaving = true) }
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                persist(form, result)
+                val effectivePassword = if (useSavedPassword) {
+                    credentialStore.get()?.password ?: run {
+                        _ui.update { it.copy(isSaving = false, hasSavedAccount = false, message = "请重新输入密码") }
+                        return@launch
+                    }
+                } else {
+                    trimmed.password
+                }
+                val resolved = trimmed.copy(password = effectivePassword)
+                persist(resolved, result)
                 // 保存后立即做一次同步（首拉），日历页随之显示远端日程
                 AppGraph.requestSyncIfConfigured()
-                _ui.update { it.copy(isSaving = false, saved = true, hasSavedAccount = true, savedServerUrl = form.serverUrl, savedUsername = form.username) }
+                _ui.update {
+                    it.copy(
+                        isSaving = false,
+                        saved = true,
+                        hasSavedAccount = true,
+                        savedServerUrl = resolved.serverUrl,
+                        savedUsername = resolved.username,
+                        password = "",
+                    )
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

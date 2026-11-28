@@ -55,6 +55,9 @@ fun AccountSettingsScreen(
     var passwordVisible by rememberSaveable { mutableStateOf(false) }
     var confirmClear by rememberSaveable { mutableStateOf(false) }
 
+    LaunchedEffect(state.password.isEmpty()) {
+        if (state.password.isEmpty()) passwordVisible = false
+    }
     LaunchedEffect(state.message) {
         val message = state.message ?: return@LaunchedEffect
         snackbarHostState.showSnackbar(message)
@@ -99,18 +102,22 @@ fun AccountSettingsScreen(
                 value = state.password,
                 onValueChange = viewModel::updatePassword,
                 label = { Text("密码") },
+                placeholder = if (state.hasSavedAccount) { { Text("留空则不修改") } } else null,
+                supportingText = if (state.hasSavedAccount) { { Text("如需修改请填写，留空则不修改") } } else null,
                 singleLine = true,
                 enabled = state.loaded,
                 visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
-                trailingIcon = {
-                    IconButton(onClick = { passwordVisible = !passwordVisible }) {
-                        Icon(
-                            imageVector = if (passwordVisible) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
-                            contentDescription = if (passwordVisible) "隐藏密码" else "显示密码",
-                        )
+                trailingIcon = if (state.password.isNotEmpty()) {
+                    {
+                        IconButton(onClick = { passwordVisible = !passwordVisible }) {
+                            Icon(
+                                imageVector = if (passwordVisible) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                contentDescription = if (passwordVisible) "隐藏密码" else "显示密码",
+                            )
+                        }
                     }
-                },
+                } else null,
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 4.dp),
@@ -119,7 +126,7 @@ fun AccountSettingsScreen(
             SettingsButtonRow {
                 OutlinedButton(
                     onClick = viewModel::testConnection,
-                    enabled = state.loaded && state.form.isComplete && !state.isTesting && !state.isSaving,
+                    enabled = state.canTest,
                 ) { Text("测试连接并发现日历") }
                 Button(onClick = viewModel::save, enabled = state.canSave) { Text("保存") }
             }
@@ -127,7 +134,7 @@ fun AccountSettingsScreen(
                 SettingsProgress(visible = true)
                 SettingsHint("正在连接服务器并发现日历…")
             }
-            if (!state.canSave && state.form.isComplete && state.outcome !is DiscoveryOutcome.Failure && !state.isTesting) {
+            if (!state.canSave && state.form.isCompleteAllowingSavedPassword(state.hasSavedAccount) && state.outcome !is DiscoveryOutcome.Failure && !state.isTesting) {
                 SettingsHint("请先测试连接")
             }
         }
@@ -136,7 +143,6 @@ fun AccountSettingsScreen(
         if (state.hasSavedAccount) {
             SettingsCardGroup(contentPadding = PaddingValues(bottom = 12.dp)) {
                 SettingsSectionHeader("已保存的账户")
-                state.savedSummary?.let { SettingsHint(text = it) }
                 SettingsButtonRow {
                     OutlinedButton(onClick = viewModel::rediscover, enabled = !state.isTesting && !state.isSaving) { Text("重新发现日历") }
                     TextButton(

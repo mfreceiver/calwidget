@@ -1,16 +1,30 @@
 package cn.vectory.calwidget.ui.calendar
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.FloatingActionButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -21,15 +35,21 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import cn.vectory.calwidget.ui.common.EventText
 import cn.vectory.calwidget.ui.detail.EventDetailSheet
+import cn.vectory.calwidget.ui.theme.CalWidgetColors
 import kotlinx.coroutines.delay
 import java.time.LocalDate
 import java.time.LocalTime
-import java.time.YearMonth
 import java.time.ZoneId
 
 /** 顶栏 / 空白格动作回调。`onOpenDetail` 供路由方式打开详情（当前日历页内部使用叠加 sheet，保持翻页状态）。 */
@@ -82,16 +102,18 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
     }
     val topBar = TopBarCallbacks(
         onMode = vm::setMode,
-        onToday = {
-            val target = LocalDate.now(zone)
-            if (state.mode == CalendarViewMode.MONTH) vm.selectDate(target)
-            jump = target
-        },
         onSyncTap = {
             val first = sync.firstConflictId
             if (first != null) detail = first to null else vm.requestSync()
         },
         onSettings = actions.onOpenSettings,
+    )
+    val showReturnToToday = shouldShowReturnToToday(
+        mode = state.mode,
+        anchorDate = state.anchorDate,
+        selectedDate = state.selectedDate,
+        dates = dates,
+        today = today,
     )
 
     Scaffold(
@@ -103,30 +125,64 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
                 subtitle = subtitle,
                 mode = state.mode,
                 sync = sync,
-                today = today,
-                highlightToday = if (state.mode == CalendarViewMode.MONTH) {
-                    state.selectedDate != today || YearMonth.from(state.anchorDate) != YearMonth.from(today)
-                } else {
-                    today !in dates
-                },
                 callbacks = topBar,
             )
         },
         floatingActionButton = {
-            FloatingActionButton(
-                onClick = {
-                    val date = when (state.mode) {
-                        CalendarViewMode.MONTH -> state.selectedDate
-                        CalendarViewMode.WEEK, CalendarViewMode.THREE_DAY -> if (today in dates) today else dates.first()
-                        CalendarViewMode.DAY -> state.anchorDate
-                    }
-                    actions.onOpenQuickCreate(date, null)
-                },
-                shape = RoundedCornerShape(16.dp),
-                containerColor = MaterialTheme.colorScheme.primaryContainer,
-                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Icon(Icons.Outlined.Add, contentDescription = "新建日程")
+                AnimatedVisibility(
+                    visible = showReturnToToday,
+                    enter = fadeIn() + scaleIn(initialScale = 0.8f),
+                    exit = fadeOut() + scaleOut(targetScale = 0.8f),
+                ) {
+                    val primary = MaterialTheme.colorScheme.primary
+                    val frame = RoundedCornerShape(5.dp)
+                    SmallFloatingActionButton(
+                        onClick = {
+                            val target = LocalDate.now(zone)
+                            if (state.mode == CalendarViewMode.MONTH) vm.selectDate(target)
+                            jump = target
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        containerColor = CalWidgetColors.cardContainer,
+                        contentColor = primary,
+                        elevation = FloatingActionButtonDefaults.elevation(defaultElevation = 3.dp),
+                        modifier = Modifier.semantics { contentDescription = "回到今天，${EventText.monthDay(today)}" },
+                    ) {
+                        Box(
+                            Modifier.size(22.dp).clip(frame).border(1.25.dp, primary, frame).clearAndSetSemantics { },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Box(Modifier.align(Alignment.TopCenter).padding(top = 4.dp).width(12.dp).height(1.dp).background(primary))
+                            Text(
+                                today.dayOfMonth.toString(),
+                                modifier = Modifier.padding(top = 3.dp),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = primary,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+                FloatingActionButton(
+                    onClick = {
+                        val date = when (state.mode) {
+                            CalendarViewMode.MONTH -> state.selectedDate
+                            CalendarViewMode.WEEK, CalendarViewMode.THREE_DAY -> if (today in dates) today else dates.first()
+                            CalendarViewMode.DAY -> state.anchorDate
+                        }
+                        actions.onOpenQuickCreate(date, null)
+                    },
+                    shape = RoundedCornerShape(16.dp),
+                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                ) {
+                    Icon(Icons.Outlined.Add, contentDescription = "新建日程")
+                }
             }
         },
     ) { padding ->

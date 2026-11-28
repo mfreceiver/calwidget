@@ -4,28 +4,36 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Notes
+import androidx.compose.material.icons.automirrored.outlined.OpenInNew
+import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.outlined.Event
+import androidx.compose.material.icons.outlined.LocationOn
+import androidx.compose.material.icons.outlined.Notifications
+import androidx.compose.material.icons.outlined.Repeat
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -39,29 +47,22 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Event
-import androidx.compose.material.icons.outlined.LocationOn
-import androidx.compose.material.icons.outlined.Notifications
-import androidx.compose.material.icons.outlined.Repeat
-import androidx.compose.material.icons.automirrored.outlined.Notes
-import androidx.compose.material.icons.outlined.ErrorOutline
 import cn.vectory.calwidget.core.model.SyncStatus
 import cn.vectory.calwidget.ui.common.CalendarColors
 import cn.vectory.calwidget.ui.common.EventText
 import cn.vectory.calwidget.ui.theme.CalSectionCard
-import java.time.ZoneId
 import kotlinx.coroutines.launch
+import java.time.ZoneId
 
-/** 详情页动作回调；`fromWidget = true` 时显示「进入主应用」。 */
+/** 详情页动作回调；`fromWidget = true` 时在右上角提供「进入主应用」。 */
 class EventDetailActions(
     val onEdit: (eventId: String) -> Unit,
     val onClose: () -> Unit,
@@ -70,8 +71,8 @@ class EventDetailActions(
 )
 
 /**
- * 查看模式内容（先看后改）：日历名 + 只读标签 + 同步状态、标题、时间、重复/提醒摘要、位置（可复制）、备注；
- * 可编辑时显示「编辑」「删除」，只读时仅「关闭」。冲突/错误态显示对应消解动作。
+ * 查看模式内容（先看后改）：日历名 + 精简状态标签 + 右上角操作图标、标题、时间、重复/提醒摘要、位置（可复制）、备注；
+ * 冲突/错误态显示对应消解动作面板。
  */
 @Composable
 fun EventDetailContent(
@@ -101,29 +102,69 @@ fun EventDetailContent(
     val context = LocalContext.current
     var showDeleteDialog by remember { mutableStateOf(false) }
 
-    Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp)) {
-        // 顶行：日历色条 + 名称 + 只读标签 + 同步状态
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.size(12.dp).clip(CircleShape).background(color))
-            Spacer(Modifier.width(8.dp))
-            Text(calendar?.displayName ?: "未知日历", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-            if (state.readonly) {
-                Spacer(Modifier.width(6.dp))
-                DetailBadge("只读", MaterialTheme.colorScheme.secondaryContainer, MaterialTheme.colorScheme.onSecondaryContainer)
+    Column(Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 20.dp)) {
+        // 顶行：日历色点 + 名称 + 只读/待同步徽章（左侧）+ 编辑/删除/进入主应用图标（右侧）
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Box(Modifier.size(10.dp).clip(CircleShape).background(color))
+                Text(
+                    calendar?.displayName ?: "未知日历",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (state.readonly) {
+                    DetailBadge("只读", MaterialTheme.colorScheme.secondaryContainer, MaterialTheme.colorScheme.onSecondaryContainer)
+                }
+                if (event.syncStatus == SyncStatus.NEW_LOCAL ||
+                    event.syncStatus == SyncStatus.MODIFIED_LOCAL ||
+                    event.syncStatus == SyncStatus.DELETED_LOCAL
+                ) {
+                    SyncStatusChip(event.syncStatus, EventText.syncStatusText(event))
+                }
             }
-            Spacer(Modifier.weight(1f).width(6.dp))
-            SyncStatusChip(event.syncStatus, EventText.syncStatusText(event))
+            if (!state.isConflict && !state.isError) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (fromWidget) {
+                        IconButton(onClick = actions.onOpenApp, modifier = Modifier.size(40.dp)) {
+                            Icon(Icons.AutoMirrored.Outlined.OpenInNew, contentDescription = "进入主应用")
+                        }
+                    }
+                    if (state.editable) {
+                        IconButton(onClick = { actions.onEdit(event.id) }, modifier = Modifier.size(40.dp)) {
+                            Icon(Icons.Outlined.Edit, contentDescription = "编辑")
+                        }
+                        IconButton(onClick = { showDeleteDialog = true }, modifier = Modifier.size(40.dp)) {
+                            Icon(
+                                Icons.Outlined.DeleteOutline,
+                                contentDescription = "删除",
+                                tint = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                    }
+                }
+            }
         }
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(10.dp))
         Text(event.summary.ifBlank { "(无标题)" }, style = MaterialTheme.typography.headlineSmall)
         Spacer(Modifier.height(12.dp))
         CalSectionCard(
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-            contentPadding = PaddingValues(12.dp),
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
         ) {
             state.occurrence?.let { DetailLine(Icons.Outlined.Event, EventText.rangeText(it, zone)) }
             val repeatText = EventText.rruleSummary(state.parsed?.rrule, state.occurrence?.allDay == true, zone)
-            if (repeatText.isNotEmpty()) DetailLine(Icons.Outlined.Repeat, "重复：$repeatText")
+            if (repeatText.isNotEmpty()) DetailLine(Icons.Outlined.Repeat, repeatText)
             val alarms = state.parsed?.let { EventText.alarmSummaries(it, zone) }.orEmpty()
             if (alarms.isEmpty()) DetailLine(Icons.Outlined.Notifications, "不提醒")
             else alarms.forEach { DetailLine(Icons.Outlined.Notifications, it) }
@@ -133,7 +174,7 @@ fun EventDetailContent(
                     icon = Icons.Outlined.LocationOn,
                     text = location,
                     modifier = Modifier
-                        .heightIn(min = 44.dp)
+                        .clip(RoundedCornerShape(8.dp))
                         .clickable(onClickLabel = "复制地点") {
                             scope.launch {
                                 clipboard.setClipEntry(ClipEntry(android.content.ClipData.newPlainText("地点", location)))
@@ -149,7 +190,14 @@ fun EventDetailContent(
         when {
             state.isConflict -> ConflictSection(state, actions, viewModel, zone)
             state.isError -> ErrorSection(state, actions, viewModel)
-            else -> NormalSection(state, actions, fromWidget, onDelete = { showDeleteDialog = true })
+            state.isDeletedPending -> {
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    "本地已删除，等待同步到服务器",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
     }
 
@@ -176,27 +224,6 @@ fun EventDetailContent(
                 confirmButton = { TextButton(onClick = { showDeleteDialog = false; viewModel.deleteSeries() }) { Text("删除") } },
                 dismissButton = { TextButton(onClick = { showDeleteDialog = false }) { Text("取消") } },
             )
-        }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun NormalSection(state: EventDetailUiState, actions: EventDetailActions, fromWidget: Boolean, onDelete: () -> Unit) {
-    Spacer(Modifier.height(20.dp))
-    if (state.isDeletedPending) {
-        Text("本地已删除，等待同步到服务器", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Spacer(Modifier.height(8.dp))
-    }
-    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
-        if (fromWidget) {
-            OutlinedButton(onClick = actions.onOpenApp) { Text("进入主应用") }
-        }
-        if (state.editable) {
-            OutlinedButton(onClick = onDelete) { Text("删除") }
-            Button(onClick = { actions.onEdit(state.event!!.id) }) { Text("编辑") }
-        } else {
-            FilledTonalButton(onClick = actions.onClose) { Text("关闭") }
         }
     }
 }
@@ -308,8 +335,13 @@ private fun VersionCard(label: String, title: String, time: String) {
 
 @Composable
 private fun DetailLine(icon: ImageVector, text: String, modifier: Modifier = Modifier, iconDescription: String? = null) {
-    Row(modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.Top) {
-        Icon(icon, contentDescription = iconDescription, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
+    Row(modifier.fillMaxWidth().padding(vertical = 5.dp), verticalAlignment = Alignment.Top) {
+        Icon(
+            icon,
+            contentDescription = iconDescription,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(top = 1.dp).size(19.dp),
+        )
         Spacer(Modifier.width(12.dp))
         Text(text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
     }

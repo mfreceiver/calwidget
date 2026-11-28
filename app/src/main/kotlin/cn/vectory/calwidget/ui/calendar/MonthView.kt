@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -143,27 +144,30 @@ internal fun MonthView(
                 .thenBy { it.event.id },
         )
     }
-    val rowHeight = if (showLunar) 50.dp else 40.dp
+    val rowHeight = if (showLunar) 48.dp else 38.dp
     Column(modifier) {
         CalSectionCard(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
-            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
         ) {
             WeekdayHeader(weeks.first())
-            weeks.forEach { week ->
-                Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min).heightIn(min = rowHeight)) {
-                    week.forEach { date ->
-                        MonthCell(
-                            date = date,
-                            inMonth = YearMonth.from(date) == month,
-                            isToday = date == today,
-                            isSelected = date == selectedDate,
-                            lunar = if (showLunar) Lunar.label(date, zone) else null,
-                            items = byDate[date].orEmpty(),
-                            colorOf = colorOf,
-                            onClick = { callbacks.onSelect(date) },
-                            modifier = Modifier.weight(1f).fillMaxHeight(),
-                        )
+            Spacer(Modifier.height(4.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                weeks.forEach { week ->
+                    Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min).heightIn(min = rowHeight)) {
+                        week.forEach { date ->
+                            MonthCell(
+                                date = date,
+                                inMonth = YearMonth.from(date) == month,
+                                isToday = date == today,
+                                isSelected = date == selectedDate,
+                                lunar = if (showLunar) Lunar.label(date, zone) else null,
+                                items = byDate[date].orEmpty(),
+                                colorOf = colorOf,
+                                onClick = { callbacks.onSelect(date) },
+                                modifier = Modifier.weight(1f).fillMaxHeight(),
+                            )
+                        }
                     }
                 }
             }
@@ -208,7 +212,7 @@ internal fun MonthView(
         } else {
             LazyColumn(
                 Modifier.fillMaxWidth().weight(1f),
-                contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 88.dp),
+                contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 140.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 items(dayItems, key = { it.event.id + "|" + it.occurrence.start }) { scheduled ->
@@ -269,64 +273,98 @@ private fun MonthCell(
 ) {
     val colors = items.map { colorOf(it.event.calendarId) }.distinct()
     val scheme = MaterialTheme.colorScheme
+    val cellShape = RoundedCornerShape(10.dp)
+    val cellBackground = when {
+        isSelected && isToday -> scheme.primary
+        isSelected -> scheme.primaryContainer
+        isToday -> scheme.primary.copy(alpha = 0.10f)
+        else -> Color.Transparent
+    }
+    val cellBorder = when {
+        isSelected && !isToday -> Modifier.border(1.dp, scheme.primary.copy(alpha = 0.45f), cellShape)
+        !isSelected && isToday -> Modifier.border(1.25.dp, scheme.primary, cellShape)
+        else -> Modifier
+    }
     Column(
-        modifier.clip(RoundedCornerShape(8.dp)).selectable(selected = isSelected, role = Role.Button, onClick = onClick),
+        modifier
+            .padding(horizontal = 2.dp)
+            .clip(cellShape)
+            .background(cellBackground, cellShape)
+            .then(cellBorder)
+            .selectable(selected = isSelected, role = Role.Button, onClick = onClick)
+            .padding(vertical = 3.dp, horizontal = 2.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
-        Box(
-            Modifier
-                .size(28.dp)
-                .background(
-                    color = when {
-                        isSelected && isToday -> scheme.primary
-                        isSelected -> scheme.primaryContainer
-                        else -> Color.Transparent
-                    },
-                    shape = CircleShape,
-                )
-                .then(if (isToday && !isSelected) Modifier.border(1.5.dp, scheme.primary, CircleShape) else Modifier),
-            contentAlignment = Alignment.Center,
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(0.dp),
         ) {
             Text(
                 date.dayOfMonth.toString(),
                 style = MaterialTheme.typography.bodyMedium,
-                fontWeight = if (isSelected || isToday) FontWeight.SemiBold else FontWeight.Normal,
+                fontSize = 15.sp,
+                lineHeight = 17.sp,
+                fontWeight = if (isSelected || isToday) FontWeight.Bold else FontWeight.Normal,
                 color = when {
                     isSelected && isToday -> scheme.onPrimary
                     isSelected -> scheme.onPrimaryContainer
                     isToday -> scheme.primary
                     inMonth -> scheme.onSurface
-                    else -> scheme.onSurfaceVariant.copy(alpha = 0.6f)
+                    else -> scheme.onSurfaceVariant.copy(alpha = 0.5f)
                 },
-            )
-        }
-        if (lunar != null) {
-            Text(
-                lunar,
-                style = MaterialTheme.typography.labelSmall,
-                fontSize = 10.sp,
-                lineHeight = 11.sp,
-                color = if (Lunar.isMonthName(lunar)) scheme.primary else scheme.onSurfaceVariant,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
             )
+            if (lunar != null) {
+                val lunarColor = when {
+                    isSelected && isToday -> scheme.onPrimary.copy(alpha = 0.88f)
+                    isSelected -> if (Lunar.isMonthName(lunar)) scheme.primary else scheme.onPrimaryContainer.copy(alpha = 0.80f)
+                    !inMonth -> (if (Lunar.isMonthName(lunar)) scheme.primary else scheme.onSurfaceVariant).copy(alpha = 0.5f)
+                    Lunar.isMonthName(lunar) -> scheme.primary
+                    else -> scheme.onSurfaceVariant
+                }
+                Text(
+                    lunar,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontSize = 10.sp,
+                    lineHeight = 12.sp,
+                    color = lunarColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
-        DotRow(colors, items.size)
+        Spacer(Modifier.height(2.dp))
+        DotRow(colors, items.size, isSelected = isSelected, isToday = isToday)
     }
 }
 
 /** 最多 3 个颜色各异的圆点，其余日程显示数量。 */
 @Composable
-private fun DotRow(colorsHex: List<String>, total: Int) {
+private fun DotRow(colorsHex: List<String>, total: Int, isSelected: Boolean, isToday: Boolean) {
+    val scheme = MaterialTheme.colorScheme
+    val onSolidPrimary = isSelected && isToday
+    val extraColor = when {
+        onSolidPrimary -> scheme.onPrimary.copy(alpha = 0.88f)
+        isSelected -> scheme.onPrimaryContainer.copy(alpha = 0.78f)
+        else -> scheme.onSurfaceVariant
+    }
     Row(
-        Modifier.heightIn(min = 8.dp),
+        Modifier.height(8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         val dots = colorsHex.take(3)
         dots.forEach { hex ->
-            Box(Modifier.size(4.dp).background(CalendarColors.parse(hex), CircleShape))
+            Box(
+                Modifier
+                    .size(4.dp)
+                    .background(CalendarColors.parse(hex), CircleShape)
+                    .then(
+                        if (onSolidPrimary) Modifier.border(0.5.dp, scheme.onPrimary.copy(alpha = 0.7f), CircleShape)
+                        else Modifier,
+                    ),
+            )
         }
         val extra = total - dots.size
         if (extra > 0) {
@@ -335,7 +373,7 @@ private fun DotRow(colorsHex: List<String>, total: Int) {
                 style = MaterialTheme.typography.labelSmall,
                 fontSize = 8.sp,
                 lineHeight = 8.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = extraColor,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )

@@ -254,9 +254,9 @@ CREATE UNIQUE INDEX uniq_events_cal_href ON events(calendar_id, remote_href) WHE
 ## 7. UI 与交互技术规格
 
 ### 7.1 Material 3 设计体系与四视图排布
-- **全局 M3 视觉系统**：冷灰蓝多级 Surface 色阶（浅色 `#F6F8FC` 画布 + `#FFFFFF` 分组圆角卡片，深色 `#0F131A` + `#151A24`）、`CalSectionCard`（18dp 圆角 + 0.5dp 描边）、等宽数字排版（`fontFeatureSettings = "tnum"`）、Edge-to-Edge 状态栏/导航栏适配，以及可选 Android 14+ 动态取色（`AppSettings.dynamicColor`）。
-- **单行顶栏与单按钮视图切换**：`CalendarTopBar` 收敛为单行 `TopAppBar`（无 `<` `>` 箭头与分段按钮行）：周/三日标题展示 `YYYY年M月` + ISO 全年周数 `第W周`；右侧为极简同步图标/胶囊、今日日期数字方框按钮、单按钮视图下拉菜单（`日 / 3日 / 周 / 月`）与设置入口；右下角统一提供 M3 `FloatingActionButton`。
-- **紧凑月视图与时间轴**：月视图顶部卡片用紧凑行高（`heightIn(min = 50dp/40dp)`，兼顾系统大字体缩放）+ 单字星期表头（`一…日`），释放 ≥50% 屏幕高度给下方单日卡片清单（全天置顶）；周/三天时间轴表头改为单字星期 + 日期圆标纵向两行，日程块采用 `calEventTonalStyle`（柔和 tonal 底色 + 左侧 3dp 色条）。
+- **全局 M3 视觉系统**：冷灰蓝多级 Surface 色阶（浅色 `#F6F8FC` 画布 + `#FFFFFF` 分组圆角卡片，深色 `#0F131A` + `#151A24`）、`CalSectionCard`（18dp 圆角 + 0.5dp 描边）、等宽数字排版（`fontFeatureSettings = "tnum"`）、Edge-to-Edge 状态栏/导航栏适配，以及可选 Android 14+ 动态取色（`AppSettings.dynamicColor`）。顶栏与行级动作统一使用图标按钮，表单主提交与对话确认保持文字按钮。
+- **单行顶栏与按需「回到今天」悬浮按钮**：`CalendarTopBar` 收敛为单行 `TopAppBar`：周/三日标题展示 `YYYY年M月` + ISO 全年周数 `第W周`，单日展示完整日期 + 星期与农历；右侧仅保留极简同步图标/胶囊、单按钮视图下拉菜单（`日 / 3日 / 周 / 月`）与设置入口图标。右下角提供 `+` 主 `FloatingActionButton`，仅当今日不在当前视图或月视图未选中今日时，在其正上方显示「回到今天」`SmallFloatingActionButton`。
+- **紧凑月视图与时间轴**：月视图顶部卡片内使用整格圆角矩形填充高亮选中日期（`RoundedCornerShape(10.dp)`，选中今日主色实心、其余选中日主色容器填充+描边），公历与农历紧密组合、周行之间留出清晰间距，释放下方空间给单日卡片清单（全天置顶）。单日视图省略重复日期表头；三天视图采用单行横向表头（星期 + 日期圆标 + 可选农历）；周视图保持两行紧凑表头；全天区统一渲染单行紧凑胶囊；时间轴顶部保留 `10dp` 留白防止首行刻度裁切。
 - **农历副标题**：`ChineseLunarFormatter` 使用 Android 内置 `android.icu.util.ChineseCalendar`（`API 24+` 原生可用，无需第三方农历库或年份查表），规则：
   - 正月一日等各月「初一」显示农历月名（如 `腊月`、`闰二月`）；其余日期显示农历日名（`初二`…`三十`）；
   - 单日/三天/月视图受设置项「显示农历」控制，周视图保持两行紧凑。
@@ -274,36 +274,46 @@ CREATE UNIQUE INDEX uniq_events_cal_href ON events(calendar_id, remote_href) WHE
     - 输满 4 位实时解析成 `LocalTime(hh, mm)` 并即时预览结束时间（含「次日 HH:mm」提示）；按退格逐位回退；按「清空」重置；若只输了 1–3 位按确认/保存，自动拒绝不完整输入并提示补全（「请输入 4 位时间，如 0930」）。
 - **日历选择器规则**：
   - 过滤条件：`calendars.filter { it.isVisible && !it.isLocalReadonly && !it.remoteReadonly }`；
-  - 若 `editableCalendars.size <= 3`：渲染平铺彩色圆点胶囊组（**禁止下拉**）；
-  - 若 `editableCalendars.size > 3`：渲染带色点的 `ExposedDropdownMenuBox` 下拉选择器。
+  - 快捷创建中当 `editableCalendars.size <= 3` 时使用平铺彩色圆点胶囊组，`> 3` 时自动切换下拉；
+  - **完整模式**统一采用单卡片三条单行下拉选择行（日历 / 重复 / 提醒，仅当选中重复或自定义提醒时渐进展开子参数）+ 无边框地点与备注 `BasicTextField`（图标首行对齐），顶栏右上角采用删除图标 + 保存对勾图标按钮。
 - **持续时间与全天联动**：
   - 定时事件：`30分钟`、`45分钟`、`1小时`、`1.5小时`、`2小时`（5 档固定枚举 `QuickDurationOption`）；
   - 全天事件：`1天`、`2天`、`3天`（3 档固定枚举）；
-  - 点击「完整模式」通过 `DraftHandoff` 将标题（含空标题情况）、日历 ID、起始日期、起始时间、全天状态与计算出的结束日期/时间无损传入 `FullEditorScreen`（自定义提醒输入框仅选中「自定义」时动态展开）。
+  - 点击快捷创建顶栏「完整模式」图标通过 `DraftHandoff` 将标题（含空标题情况）、日历 ID、起始日期、起始时间、全天状态与计算出的结束日期/时间无损传入 `FullEditorScreen`。
 
 ### 7.3 只读查看 → 完整编辑流转
-- 所有事件点击先入 `EventDetailSheet`（或 `WidgetEventDetailActivity`）；
-- 只读查看页顶/底栏根据所属日历的 `canEdit`（`!isLocalReadonly && !remoteReadonly`）决定是否展示「编辑」「删除」按钮；
-- 点击「编辑」进入 `FullEventEditor`，编辑提交后返回查看页/刷新视图、挂件与闹钟。
+- 所有事件点击先入 `EventDetailSheet`（或 `WidgetEventDetailActivity`），已同步干净事件隐藏冗余状态胶囊，地点图标与多行正文顶部对齐；
+- 查看页顶行右侧根据 `fromWidget` 与所属日历可编辑性（`!isLocalReadonly && !remoteReadonly`）展示「进入主应用」「编辑」「删除」图标按钮；
+- 点击「编辑」图标进入 `FullEditorScreen`，编辑提交后返回查看页/刷新视图、挂件与闹钟。
+
+### 7.4 设置页隐私与单行日历管理
+- `SettingsHomeViewModel` 对外仅暴露 `hasAccount`、`lastSyncAtMs`、`syncHadProblems` 汇总的脱敏状态文案（`未配置` / `已配置` / `已同步` / `已配置 · 同步异常`），不展示服务器 URL。
+- `AccountSettingsViewModel` 读取已保存账户时不将明文密码加载到 UI 状态（`password = ""`），界面提示「如需修改请填写，留空则不修改」，仅当用户输入新密码时才启用显示切换与更新；测试/保存时若密码留空则在 IO 线程读取加密存储的原密码，并与 `AccountForm.savedPasswordFingerprint` 校验隔离。
+- `CalendarManagementScreen` 将全部日历收敛进单组紧凑单行列表：前置 42dp 颜色圆点+编辑角标点击打开调色板（内置「恢复远端颜色」按钮），尾部提供显隐（眼睛）与只读（锁）图标按钮，顶部右上角以刷新图标触发重新发现。
 
 ---
 
-## 8. Jetpack Glance 桌面挂件（2×2 & 2×3）
+## 8. Jetpack Glance 桌面挂件（2×2、2×3 & 4×2）
 
 ### 8.1 AppWidgetProvider 配置
-- `CalWidget2x2Receiver`（`res/xml/calwidget_2x2_info.xml`）：
+- `Widget2x2Receiver`（`res/xml/calwidget_2x2_info.xml`）：
   - `targetCellWidth="2"`, `targetCellHeight="2"`, `minWidth="110dp"`, `minHeight="110dp"`, `minResizeWidth="110dp"`, `minResizeHeight="110dp"`, `resizeMode="horizontal|vertical"`, `updatePeriodMillis="0"`, `widgetCategory="home_screen"`
-- `CalWidget2x3Receiver`（`res/xml/calwidget_2x3_info.xml`）：
+- `Widget2x3Receiver`（`res/xml/calwidget_2x3_info.xml`）：
   - `targetCellWidth="2"`, `targetCellHeight="3"`, `minWidth="110dp"`, `minHeight="180dp"`, `minResizeWidth="110dp"`, `minResizeHeight="150dp"`, `resizeMode="horizontal|vertical"`, `updatePeriodMillis="0"`, `widgetCategory="home_screen"`
+- `Widget4x2Receiver`（`res/xml/calwidget_4x2_info.xml`）：
+  - `targetCellWidth="4"`, `targetCellHeight="2"`, `minWidth="250dp"`, `minHeight="110dp"`, `minResizeWidth="180dp"`, `minResizeHeight="110dp"`, `resizeMode="horizontal|vertical"`, `updatePeriodMillis="0"`, `widgetCategory="home_screen"`
 
 ### 8.2 数据投影（`WidgetAgendaProjector`）与版式
 - 输入：当前 `Instant` + 所有 `isVisible == true` 日历的事件（绝对共用主应用显隐设置）。
 - 窗口：`[today 00:00, today + 7 days 00:00)`（最多未来 7 天）。
 - 过滤：排除 `end <= now` 的已结束事件（定时与全天均按各自精确边界判定）。
 - 排序：按发生日期升序 → 全天置顶 → 定时按开始时间升序。
+- **纯净底色与标题前置行排布**：
+  - 挂件卡片固定采用 `DayNight(day = #FFFFFF, night = #151A24)` 净白 / 深灰蓝底色（`widget_loading.xml` 占位同步），关闭系统壁纸取色染色；
+  - `WidgetRow` 拆出 `dayOffsetDays: Int` 与 `timeText: String`：事件行统一为「色点 + **单行标题（`defaultWeight()`）** + 右侧可选圆角偏移角标 `+N` + 时间/状态文案（`HH:mm` / `全天` / `进行中`）」。
 - **容量与 `+K` 规则**：
-  - 通过 Glance `SizeMode.Responsive` 绑定尺寸档位（例如 2×2 展示 `maxItems = 3` 或 `4`，2×3 展示 `maxItems = 6` 或 `7`）；
-  - 截断 `visibleItems = allItems.take(maxItems)`，`overflowCount = (allItems.size - visibleItems.size).coerceAtLeast(0)`；当 `overflowCount > 0` 时在右下角/页脚显示 `+$overflowCount`。
+  - 通过 Glance `SizeMode.Responsive` 绑定尺寸档位（2×2 / 4×2 展示 `maxItems = 3` 或 `4`，2×3 展示 `maxItems = 6` 或 `7`）；
+  - 截断 `visibleItems = allItems.take(maxItems)`，`overflowCount = (allItems.size - visibleItems.size).coerceAtLeast(0)`；当 `overflowCount > 0` 时在末行显示 `+$overflowCount`。
 - **交互映射（`actionStartActivity`）**：
   - `+` 按钮 → `WidgetQuickCreateActivity`
   - 单条事件行 → `WidgetEventDetailActivity`（传入 `eventId` 与 `occurrenceStartEpochMs`，默认进只读查看模式）

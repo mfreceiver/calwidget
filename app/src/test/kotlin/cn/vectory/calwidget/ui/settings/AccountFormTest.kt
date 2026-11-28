@@ -50,4 +50,27 @@ class AccountFormTest {
         assertFalse(fingerprint.contains("hunter2"))
         assertTrue(fingerprint.matches(Regex("[0-9a-f]{64}")))
     }
+
+    @Test
+    fun `已保存账户支持密码留空不修改但拒绝纯空白`() {
+        assertTrue(AccountForm("https://dav", "mar", "").isCompleteAllowingSavedPassword(hasSavedAccount = true))
+        assertFalse(AccountForm("https://dav", "mar", "").isCompleteAllowingSavedPassword(hasSavedAccount = false))
+        assertFalse(AccountForm("https://dav", "mar", "   ").isCompleteAllowingSavedPassword(hasSavedAccount = true))
+        assertTrue(AccountForm("https://dav", "mar", "newpass").isCompleteAllowingSavedPassword(hasSavedAccount = true))
+    }
+
+    @Test
+    fun `已保存账户留空指纹与明文隔离且能正确校验改动`() {
+        val savedFp = AccountForm.savedPasswordFingerprint("https://dav", "mar")
+        val blankFp = AccountForm.fingerprint("https://dav", "mar", "")
+        assertNotEquals(savedFp, blankFp)
+        assertEquals(savedFp, AccountForm(" https://dav ", "mar ", "").effectiveFingerprint(hasSavedAccount = true))
+        assertTrue(AccountForm(" https://dav ", "mar", "").isVerifiedAllowingSavedPassword(savedFp, hasSavedAccount = true))
+        assertFalse(AccountForm("https://dav", "mar", "typed").isVerifiedAllowingSavedPassword(savedFp, hasSavedAccount = true))
+        assertFalse(AccountForm("https://other", "mar", "").isVerifiedAllowingSavedPassword(savedFp, hasSavedAccount = true))
+
+        val newPassFp = AccountForm("https://dav", "mar", "newpass").effectiveFingerprint(hasSavedAccount = true)
+        assertTrue(AccountForm("https://dav", "mar", "newpass").isVerifiedAllowingSavedPassword(newPassFp, hasSavedAccount = true))
+        assertFalse(AccountForm("https://dav", "mar", "").isVerifiedAllowingSavedPassword(newPassFp, hasSavedAccount = true))
+    }
 }

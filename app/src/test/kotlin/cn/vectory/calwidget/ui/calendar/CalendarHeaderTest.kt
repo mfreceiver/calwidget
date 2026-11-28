@@ -1,6 +1,8 @@
 package cn.vectory.calwidget.ui.calendar
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.LocalDate
 import java.time.ZoneId
@@ -53,5 +55,25 @@ class CalendarHeaderTest {
             "2026年11月28日" to "周六",
             topBarTitle(CalendarViewMode.DAY, listOf(date), showLunar = false, zone = ZoneId.of("Asia/Taipei")),
         )
+    }
+
+    @Test
+    fun returnToTodayAppearsOnlyWhenTodayIsHiddenOrUnselected() {
+        val today = LocalDate.of(2026, 11, 28)
+        assertFalse(shouldShowReturnToToday(CalendarViewMode.MONTH, today.withDayOfMonth(1), today, listOf(today), today))
+        assertTrue(shouldShowReturnToToday(CalendarViewMode.MONTH, today.withDayOfMonth(1), today.minusDays(1), listOf(today), today))
+        assertTrue(shouldShowReturnToToday(CalendarViewMode.MONTH, today.plusMonths(1).withDayOfMonth(1), today, listOf(today), today))
+
+        val dayDates = listOf(today)
+        assertFalse(shouldShowReturnToToday(CalendarViewMode.DAY, today, today, dayDates, today))
+        assertTrue(shouldShowReturnToToday(CalendarViewMode.DAY, today.plusDays(1), today, listOf(today.plusDays(1)), today))
+
+        val threeDays = listOf(today.minusDays(1), today, today.plusDays(1))
+        assertFalse(shouldShowReturnToToday(CalendarViewMode.THREE_DAY, today.minusDays(1), today, threeDays, today))
+        assertTrue(shouldShowReturnToToday(CalendarViewMode.THREE_DAY, today.plusDays(1), today, List(3) { today.plusDays(1L + it) }, today))
+
+        val week = List(7) { LocalDate.of(2026, 11, 23).plusDays(it.toLong()) }
+        assertFalse(shouldShowReturnToToday(CalendarViewMode.WEEK, week.first(), today, week, today))
+        assertTrue(shouldShowReturnToToday(CalendarViewMode.WEEK, week.first().plusWeeks(1), today, week.map { it.plusWeeks(1) }, today))
     }
 }

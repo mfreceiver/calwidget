@@ -3,6 +3,7 @@ package cn.vectory.calwidget.ui.common
 import cn.vectory.calwidget.core.ical.Occurrence
 import org.junit.Assert.assertEquals
 import org.junit.Test
+import java.time.Duration
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.ZoneId
@@ -89,5 +90,16 @@ class EventTextTest {
         assertEquals(CalendarColors.DEFAULT_ARGB, CalendarColors.parseArgb(null))
         assertEquals(0xFF2F6BFF, CalendarColors.parseArgb("#2f6bff"))
         assertEquals(androidx.compose.ui.graphics.Color(CalendarColors.DEFAULT_ARGB), CalendarColors.parse("zzzzzz"))
+    }
+
+    @Test
+    fun `相对提醒文案简洁无冗余后缀`() {
+        assertEquals("准时提醒", EventText.relativeTriggerText(Duration.ZERO, relatedStart = true))
+        assertEquals("提前 15 分钟", EventText.relativeTriggerText(Duration.ofMinutes(-15), relatedStart = true))
+        assertEquals("提前 2 小时", EventText.relativeTriggerText(Duration.ofHours(-2), relatedStart = true))
+        assertEquals("提前 1 天", EventText.relativeTriggerText(Duration.ofDays(-1), relatedStart = true))
+        assertEquals("开始后 10 分钟", EventText.relativeTriggerText(Duration.ofMinutes(10), relatedStart = true))
+        assertEquals("结束前 5 分钟", EventText.relativeTriggerText(Duration.ofMinutes(-5), relatedStart = false))
+        assertEquals("结束后 30 分钟", EventText.relativeTriggerText(Duration.ofMinutes(30), relatedStart = false))
     }
 }

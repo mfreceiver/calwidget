@@ -111,7 +111,7 @@ object EventText {
         val trigger = alarm.trigger ?: return null
         return when (trigger) {
             is AlarmTrigger.Relative -> relativeTriggerText(trigger.duration, trigger.relatedStart)
-            is AlarmTrigger.Absolute -> "于 ${dateTime(trigger.instant, zone)} 提醒"
+            is AlarmTrigger.Absolute -> "于 ${dateTime(trigger.instant, zone)}"
         }
     }
 
@@ -119,16 +119,15 @@ object EventText {
         val minutes = duration.seconds / 60
         val abs = kotlin.math.abs(minutes)
         val amount = when {
-            abs == 0L -> "准时"
+            abs == 0L -> return "准时提醒"
             abs % 1440 == 0L && abs >= 1440 -> "${abs / 1440} 天"
             abs % 60 == 0L && abs >= 60 -> "${abs / 60} 小时"
             else -> "$abs 分钟"
         }
-        if (abs == 0L) return "准时提醒"
         return if (!relatedStart) {
-            if (minutes < 0) "结束前 $amount 提醒" else "结束后 $amount 提醒"
+            if (minutes < 0) "结束前 $amount" else "结束后 $amount"
         } else {
-            if (minutes < 0) "提前 $amount 提醒" else "开始后 $amount 提醒"
+            if (minutes < 0) "提前 $amount" else "开始后 $amount"
         }
     }
 

@@ -29,6 +29,12 @@ class Widget2x3Receiver : GlanceAppWidgetReceiver() {
     override val glanceAppWidget = AgendaWidget.LARGE
 }
 
+/** 4×2 宽卡挂件接收器。 */
+@AndroidEntryPoint
+class Widget4x2Receiver : GlanceAppWidgetReceiver() {
+    override val glanceAppWidget = AgendaWidget.WIDE
+}
+
 /** 立即重绘全部挂件实例（打开应用、本地增删改、日历可见性/颜色变化、同步结束）。 */
 object WidgetUpdater {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -38,6 +44,7 @@ object WidgetUpdater {
         scope.launch {
             runCatching { AgendaWidget.SMALL.updateAll(ctx) }
             runCatching { AgendaWidget.LARGE.updateAll(ctx) }
+            runCatching { AgendaWidget.WIDE.updateAll(ctx) }
         }
     }
 }

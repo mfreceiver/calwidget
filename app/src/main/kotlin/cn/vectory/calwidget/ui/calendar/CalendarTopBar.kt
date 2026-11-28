@@ -1,17 +1,14 @@
 package cn.vectory.calwidget.ui.calendar
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -46,18 +43,17 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import cn.vectory.calwidget.ui.common.EventText
 import cn.vectory.calwidget.ui.theme.CalWidgetColors
 import java.time.LocalDate
+import java.time.YearMonth
 import java.time.ZoneId
 
 /** 有同步冲突时打开详情，其余情况立即同步。 */
 internal class TopBarCallbacks(
     val onMode: (CalendarViewMode) -> Unit,
-    val onToday: () -> Unit,
     val onSyncTap: () -> Unit,
     val onSettings: () -> Unit,
 )
@@ -69,14 +65,12 @@ internal fun CalendarTopBar(
     subtitle: String,
     mode: CalendarViewMode,
     sync: SyncStatusUi,
-    today: LocalDate,
-    highlightToday: Boolean,
     callbacks: TopBarCallbacks,
     modifier: Modifier = Modifier,
 ) {
     BoxWithConstraints(modifier) {
         // 单日标题含日期，窄屏或放大字体下优先为标题留位置，同步状态仍以图标及无障碍描述呈现。
-        val syncLabelMinWidth = if (mode == CalendarViewMode.DAY) 430.dp else 380.dp
+        val syncLabelMinWidth = if (mode == CalendarViewMode.DAY) 390.dp else 350.dp
         val showSyncLabel = maxWidth >= syncLabelMinWidth
         TopAppBar(
             title = {
@@ -95,7 +89,6 @@ internal fun CalendarTopBar(
             },
             actions = {
                 SyncIndicator(sync, showLabel = showSyncLabel, onClick = callbacks.onSyncTap)
-                TodayButton(today, highlightToday, callbacks.onToday)
                 ViewModeMenu(mode, callbacks.onMode)
                 IconButton(onClick = callbacks.onSettings, modifier = Modifier.size(44.dp)) {
                     Icon(Icons.Outlined.Settings, contentDescription = "设置")
@@ -107,6 +100,17 @@ internal fun CalendarTopBar(
             ),
         )
     }
+}
+
+internal fun shouldShowReturnToToday(
+    mode: CalendarViewMode,
+    anchorDate: LocalDate,
+    selectedDate: LocalDate,
+    dates: List<LocalDate>,
+    today: LocalDate,
+): Boolean = when (mode) {
+    CalendarViewMode.MONTH -> selectedDate != today || YearMonth.from(anchorDate) != YearMonth.from(today)
+    CalendarViewMode.WEEK, CalendarViewMode.THREE_DAY, CalendarViewMode.DAY -> today !in dates
 }
 
 internal fun topBarTitle(
@@ -127,31 +131,6 @@ internal fun topBarTitle(
         val date = dates.first()
         val weekday = EventText.weekday(date)
         EventText.fullDate(date) to if (showLunar) "$weekday · ${Lunar.label(date, zone)}" else weekday
-    }
-}
-
-@Composable
-private fun TodayButton(today: LocalDate, highlighted: Boolean, onClick: () -> Unit) {
-    val color = if (highlighted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-    val frame = RoundedCornerShape(5.dp)
-    IconButton(
-        onClick = onClick,
-        modifier = Modifier.size(44.dp).semantics { contentDescription = "回到今天，${EventText.monthDay(today)}" },
-    ) {
-        Box(
-            Modifier.size(22.dp).clip(frame).border(1.dp, color, frame).clearAndSetSemantics { },
-            contentAlignment = Alignment.Center,
-        ) {
-            Box(Modifier.align(Alignment.TopCenter).padding(top = 4.dp).width(12.dp).height(1.dp).background(color))
-            Text(
-                today.dayOfMonth.toString(),
-                modifier = Modifier.padding(top = 3.dp),
-                style = MaterialTheme.typography.labelSmall,
-                fontWeight = FontWeight.SemiBold,
-                color = color,
-                maxLines = 1,
-            )
-        }
     }
 }
 

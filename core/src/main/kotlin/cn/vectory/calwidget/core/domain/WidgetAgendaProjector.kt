@@ -1,24 +1,29 @@
 package cn.vectory.calwidget.core.domain
 
-import java.util.Locale
 import cn.vectory.calwidget.core.ical.Occurrence
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
+import java.time.temporal.ChronoUnit
+import java.util.Locale
 
 /** 挂件/日程列表的一条输入：事件行 + 展开后的实例。 */
 data class AgendaInput(val eventId: String, val summary: String, val color: String, val occurrence: Occurrence)
 
-/** 挂件一行（已格式化）。 */
+/** 挂件一行（已格式化：标题在前、紧凑时间/日期偏移角标在后）。 */
 data class WidgetRow(
     val eventId: String,
     val title: String,
     val color: String,
-    /** 如 `14:30`、`全天`、`明 09:30`、`周六 10:00`。 */
+    /** 紧凑拼接串（如 `14:30`、`全天`、`+1 09:30`、`+2 全天`、`进行中`）。 */
     val timeLabel: String,
     val occurrenceStart: Instant,
     /** 正在进行中（已开始未结束，多日/全天跨今天）——UI 强调。 */
     val ongoing: Boolean,
+    /** 距今天的天数偏移（今天或已跨天进行中为 `0`，明天为 `1`，后天为 `2`…）。 */
+    val dayOffsetDays: Int = 0,
+    /** 纯时间或状态文案（不含日期前缀：`19:00`、`全天`、`进行中`）。 */
+    val timeText: String = timeLabel,
 )
 
 /** 挂件投影结果。 */
@@ -69,23 +74,28 @@ object WidgetAgendaProjector {
 
     private fun row(input: AgendaInput, occ: Occurrence, now: Instant, today: LocalDate, zone: ZoneId): WidgetRow {
         val startDay = dayOf(occ, zone)
-        val dayLabel = when {
-            startDay == today -> ""
-            startDay == today.plusDays(1) -> "明 "
-            else -> "${QuickCreateDefaults.weekdayLabel(startDay.dayOfWeek)} "
-        }
-        val timeLabel = when {
-            occ.allDay -> {
-                // 跨多日且今天已开始的实例显示起始日
-                if (occ.allDayStart!!.isBefore(today)) "${occ.allDayStart!!.dayOfMonth}日 全天" else "${dayLabel}全天"
-            }
+        val rawOffset = ChronoUnit.DAYS.between(today, startDay).toInt()
+        val dayOffsetDays = rawOffset.coerceAtLeast(0)
+        val timeText = when {
+            occ.allDay -> "全天"
+            rawOffset < 0 -> "进行中"
             else -> {
                 val t = occ.start.atZone(zone)
-                String.format(Locale.ROOT, "${dayLabel}%02d:%02d", t.hour, t.minute)
+                String.format(Locale.ROOT, "%02d:%02d", t.hour, t.minute)
             }
         }
+        val timeLabel = if (dayOffsetDays > 0) "+$dayOffsetDays $timeText" else timeText
         val ongoing = if (occ.allDay) occ.allDayStart!!.isBefore(today) && occ.allDayEndExcl!!.isAfter(today) else occ.start.isBefore(now) && occ.end.isAfter(now)
         val title = input.summary.ifBlank { "(无标题)" }
-        return WidgetRow(input.eventId, title, input.color, timeLabel, occ.masterStart ?: occ.start, ongoing)
+        return WidgetRow(
+            eventId = input.eventId,
+            title = title,
+            color = input.color,
+            timeLabel = timeLabel,
+            occurrenceStart = occ.masterStart ?: occ.start,
+            ongoing = ongoing,
+            dayOffsetDays = dayOffsetDays,
+            timeText = timeText,
+        )
     }
 }

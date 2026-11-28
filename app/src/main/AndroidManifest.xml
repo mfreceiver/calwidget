@@ -56,7 +56,7 @@
             android:taskAffinity=""
             android:theme="@style/Theme.CalWidget.FloatingCard" />
 
-        <!-- 2×2 / 2×3 桌面挂件 -->
+        <!-- 2×2 / 2×3 / 4×2 桌面挂件 -->
         <receiver
             android:name=".widget.Widget2x2Receiver"
             android:exported="false"
@@ -78,6 +78,17 @@
             <meta-data
                 android:name="android.appwidget.provider"
                 android:resource="@xml/calwidget_2x3_info" />
+        </receiver>
+        <receiver
+            android:name=".widget.Widget4x2Receiver"
+            android:exported="false"
+            android:label="@string/widget_label_4x2">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/calwidget_4x2_info" />
         </receiver>
 
         <!-- 挂件定时重绘（下一条日程结束 / 下一个 0 点） -->

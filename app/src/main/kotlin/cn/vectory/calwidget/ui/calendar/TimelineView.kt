@@ -170,7 +170,7 @@ internal fun TimelineView(
     val density = LocalDensity.current
     LaunchedEffect(dates, density) {
         val nowMin = if (today in dates) minutesOfDay(now.value, zone) else 8 * 60
-        val targetMin = (nowMin - 60).coerceAtLeast(0)
+        val targetMin = (nowMin - 75).coerceAtLeast(0)
         scroll.scrollTo(with(density) { (HOUR_HEIGHT * (targetMin.toFloat() / 60f)).toPx() }.roundToInt())
     }
     val perDay = remember(dates, items, zone) {
@@ -181,6 +181,7 @@ internal fun TimelineView(
     Column(modifier) {
         TimelineHeader(dates, perDay, today, showLunar, zone, colorOf, callbacks.onOpenDetail)
         Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(scroll)) {
+            Spacer(Modifier.height(10.dp))
             Row(Modifier.fillMaxWidth().height(HOUR_HEIGHT * 24)) {
                 TimeGutter()
                 dates.forEach { d ->
@@ -198,7 +199,7 @@ internal fun TimelineView(
                     )
                 }
             }
-            Spacer(Modifier.height(80.dp))
+            Spacer(Modifier.height(140.dp))
         }
     }
 }
@@ -242,48 +243,74 @@ private fun TimelineHeader(
         perDay.mapValues { (_, items) -> items.filter { it.occurrence.allDay } }
     }
     val maxAllDay = allDayByDate.values.maxOfOrNull { it.size } ?: 0
-    val compact = dates.size > 3
+    if (dates.size == 1 && maxAllDay == 0) {
+        CalInsetDivider()
+        return
+    }
     Column(Modifier.fillMaxWidth().background(CalWidgetColors.cardContainer)) {
-        Row(Modifier.fillMaxWidth()) {
-            Spacer(Modifier.width(GUTTER_WIDTH))
-            dates.forEach { date ->
-                DayHeader(
-                    date = date,
-                    isToday = date == today,
-                    lunar = if (showLunar && !compact) Lunar.label(date, zone) else null,
-                    modifier = Modifier.weight(1f),
-                )
-            }
-        }
-        repeat(maxAllDay.coerceAtMost(3)) { index ->
-            Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
+        when (dates.size) {
+            1 -> Unit // 顶栏已完整展示当日日期、星期与农历，不再重复占高
+            3 -> Row(Modifier.fillMaxWidth()) {
                 Spacer(Modifier.width(GUTTER_WIDTH))
                 dates.forEach { date ->
-                    val scheduled = allDayByDate.getValue(date).getOrNull(index)
-                    Box(Modifier.weight(1f).fillMaxHeight().padding(horizontal = 2.dp, vertical = 1.dp)) {
-                        if (scheduled != null) {
-                            TimelineEventCard(
-                                color = CalendarColors.parse(colorOf(scheduled.event.calendarId)),
-                                title = scheduled.event.summary,
-                                subtitle = if (compact) null else EventText.shortRange(scheduled.occurrence, date, zone),
-                                compact = compact,
-                                titleLines = if (compact) 2 else 1,
-                                modifier = Modifier.fillMaxSize().heightIn(min = 24.dp),
-                                onClick = { onOpenDetail(scheduled.event.id, scheduled.occurrence.start.toEpochMilli()) },
-                            )
-                        }
-                    }
+                    ThreeDayHeader(
+                        date = date,
+                        isToday = date == today,
+                        lunar = if (showLunar) Lunar.label(date, zone) else null,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+            else -> Row(Modifier.fillMaxWidth()) {
+                Spacer(Modifier.width(GUTTER_WIDTH))
+                dates.forEach { date ->
+                    DayHeader(
+                        date = date,
+                        isToday = date == today,
+                        modifier = Modifier.weight(1f),
+                    )
                 }
             }
         }
-        if (maxAllDay > 3) {
-            Row(Modifier.fillMaxWidth()) {
-                Spacer(Modifier.width(GUTTER_WIDTH))
-                dates.forEach { date ->
-                    Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                        val extra = allDayByDate.getValue(date).size - 3
-                        if (extra > 0) {
-                            Text("+$extra", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (maxAllDay > 0) {
+            Column(Modifier.padding(vertical = 3.dp)) {
+                repeat(maxAllDay.coerceAtMost(3)) { index ->
+                    Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
+                        if (index == 0) {
+                            Box(Modifier.width(GUTTER_WIDTH).fillMaxHeight(), contentAlignment = Alignment.Center) {
+                                Text("全天", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        } else {
+                            Spacer(Modifier.width(GUTTER_WIDTH))
+                        }
+                        dates.forEach { date ->
+                            val scheduled = allDayByDate.getValue(date).getOrNull(index)
+                            Box(Modifier.weight(1f).fillMaxHeight().padding(horizontal = 2.dp, vertical = 1.dp)) {
+                                if (scheduled != null) {
+                                    TimelineEventCard(
+                                        color = CalendarColors.parse(colorOf(scheduled.event.calendarId)),
+                                        title = scheduled.event.summary,
+                                        subtitle = null,
+                                        compact = true,
+                                        titleLines = 1,
+                                        modifier = Modifier.fillMaxSize().heightIn(min = 22.dp),
+                                        onClick = { onOpenDetail(scheduled.event.id, scheduled.occurrence.start.toEpochMilli()) },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                if (maxAllDay > 3) {
+                    Row(Modifier.fillMaxWidth()) {
+                        Spacer(Modifier.width(GUTTER_WIDTH))
+                        dates.forEach { date ->
+                            Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                                val extra = allDayByDate.getValue(date).size - 3
+                                if (extra > 0) {
+                                    Text("+$extra", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
                         }
                     }
                 }
@@ -294,10 +321,54 @@ private fun TimelineHeader(
 }
 
 @Composable
-private fun DayHeader(date: LocalDate, isToday: Boolean, lunar: String?, modifier: Modifier = Modifier) {
+private fun ThreeDayHeader(date: LocalDate, isToday: Boolean, lunar: String?, modifier: Modifier = Modifier) {
+    val colors = MaterialTheme.colorScheme
+    Row(
+        modifier.padding(vertical = 6.dp, horizontal = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            EventText.weekdayShort(date),
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = if (isToday) FontWeight.Bold else FontWeight.Medium,
+            color = when {
+                isToday -> colors.primary
+                date.dayOfWeek.value >= 6 -> CalWidgetColors.weekendTint
+                else -> colors.onSurfaceVariant
+            },
+            maxLines = 1,
+        )
+        Box(
+            Modifier.size(24.dp).background(if (isToday) colors.primary else Color.Transparent, CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                date.dayOfMonth.toString(),
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = if (isToday) FontWeight.SemiBold else FontWeight.Medium,
+                color = if (isToday) colors.onPrimary else colors.onSurface,
+                maxLines = 1,
+            )
+        }
+        if (lunar != null) {
+            Text(
+                lunar,
+                style = MaterialTheme.typography.labelSmall,
+                fontSize = 10.sp,
+                color = colors.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun DayHeader(date: LocalDate, isToday: Boolean, modifier: Modifier = Modifier) {
     val colors = MaterialTheme.colorScheme
     Column(
-        modifier.padding(top = 4.dp, bottom = 4.dp),
+        modifier.padding(vertical = 3.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(1.dp),
     ) {
@@ -313,25 +384,15 @@ private fun DayHeader(date: LocalDate, isToday: Boolean, lunar: String?, modifie
             maxLines = 1,
         )
         Box(
-            Modifier.size(28.dp).background(if (isToday) colors.primary else Color.Transparent, CircleShape),
+            Modifier.size(24.dp).background(if (isToday) colors.primary else Color.Transparent, CircleShape),
             contentAlignment = Alignment.Center,
         ) {
             Text(
                 date.dayOfMonth.toString(),
-                style = MaterialTheme.typography.titleSmall,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = if (isToday) FontWeight.SemiBold else FontWeight.Medium,
                 color = if (isToday) colors.onPrimary else colors.onSurface,
                 maxLines = 1,
-            )
-        }
-        if (lunar != null) {
-            Text(
-                lunar,
-                style = MaterialTheme.typography.labelSmall,
-                fontSize = 10.sp,
-                lineHeight = 11.sp,
-                color = colors.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
             )
         }
     }

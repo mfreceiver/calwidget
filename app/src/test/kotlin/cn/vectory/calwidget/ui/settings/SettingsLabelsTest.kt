@@ -69,4 +69,12 @@ class SettingsLabelsTest {
             SyncUiState(conflicts = listOf(ConflictBrief("e1", "会议"), ConflictBrief("e2", "聚餐"))).firstConflictId,
         )
     }
+
+    @Test
+    fun `设置首页账户摘要不暴露服务器地址`() {
+        assertEquals("未配置", SettingsHomeUiState(hasAccount = false).accountSummary)
+        assertEquals("已配置", SettingsHomeUiState(hasAccount = true, lastSyncAtMs = null, syncHadProblems = false).accountSummary)
+        assertEquals("已同步", SettingsHomeUiState(hasAccount = true, lastSyncAtMs = 1_700_000_000_000L, syncHadProblems = false).accountSummary)
+        assertEquals("已配置 · 同步异常", SettingsHomeUiState(hasAccount = true, lastSyncAtMs = 1_700_000_000_000L, syncHadProblems = true).accountSummary)
+    }
 }

@@ -35,6 +35,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.OpenInFull
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DatePicker
@@ -44,7 +45,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuAnchorType
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -171,15 +171,14 @@ fun QuickCreateScreen(
                 title = { Text("新建日程") },
                 navigationIcon = { IconButton(onClick = onCancelled) { Icon(Icons.Outlined.Close, contentDescription = "关闭") } },
                 actions = {
-                    FilledTonalButton(
+                    IconButton(
                         enabled = !state.loading && !state.saving,
                         onClick = {
                             val draft = vm.switchToFullMode()
                             keyboard?.hide()
                             onOpenFullEditor(draft, state.selectedCalendarId)
                         },
-                        modifier = Modifier.padding(end = 12.dp),
-                    ) { Text("完整模式") }
+                    ) { Icon(Icons.Outlined.OpenInFull, contentDescription = "完整模式") }
                 },
                 windowInsets = if (inFloatingCard) noInsets else TopAppBarDefaults.windowInsets,
                 colors = TopAppBarDefaults.topAppBarColors(
