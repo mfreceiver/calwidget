@@ -2,6 +2,11 @@ package cn.vectory.calwidget.ui.detail
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -11,6 +16,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -18,6 +24,7 @@ import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.DisposableEffect
 import cn.vectory.calwidget.di.DetailEntryPoint
+import cn.vectory.calwidget.ui.theme.CalWidgetColors
 import dagger.hilt.android.EntryPointAccessors
 
 /**
@@ -37,8 +44,6 @@ fun EventDetailScreen(
     val viewModel: RoutedEventDetailViewModel = hiltViewModel()
     Box(modifier.fillMaxSize()) {
         EventDetailSheet(
-            eventId = eventId,
-            occurrenceStart = occurrenceStart,
             viewModel = viewModel,
             onEdit = onOpenEditor,
             onDismiss = onClosed,
@@ -61,9 +66,9 @@ fun EventDetailSheet(
 ) {
     val context = LocalContext.current.applicationContext
     val entry = remember { EntryPointAccessors.fromApplication(context, DetailEntryPoint::class.java) }
-    val store = remember(eventId) { ViewModelStore() }
-    DisposableEffect(eventId) { onDispose { store.clear() } }
-    val viewModel = remember(eventId) {
+    val store = remember(eventId, occurrenceStart) { ViewModelStore() }
+    DisposableEffect(store) { onDispose { store.clear() } }
+    val viewModel = remember(eventId, occurrenceStart) {
         ViewModelProvider(
             store,
             object : ViewModelProvider.Factory {
@@ -74,14 +79,12 @@ fun EventDetailSheet(
             },
         )[EventDetailViewModel::class.java]
     }
-    EventDetailSheet(eventId, occurrenceStart, viewModel, onEdit, onDismiss, fromWidget, onOpenApp)
+    EventDetailSheet(viewModel, onEdit, onDismiss, fromWidget, onOpenApp)
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun EventDetailSheet(
-    eventId: String,
-    occurrenceStart: Long?,
     viewModel: EventDetailViewModel,
     onEdit: (String) -> Unit,
     onDismiss: () -> Unit,
@@ -91,14 +94,22 @@ private fun EventDetailSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val state by viewModel.state.collectAsStateWithLifecycle()
     val changed by viewModel.changed.collectAsStateWithLifecycle()
-    LaunchedEffect(changed) { if (changed) onDismiss() }
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
-        EventDetailContent(
-            state = state,
-            actions = EventDetailActions(onEdit = onEdit, onClose = onDismiss, onOpenApp = onOpenApp),
-            zone = java.time.ZoneId.systemDefault(),
-            viewModel = viewModel,
-            fromWidget = fromWidget,
-        )
+    val actions = EventDetailActions(onEdit = onEdit, onClose = onDismiss, onOpenApp = onOpenApp)
+    LaunchedEffect(changed) { if (changed) actions.onDeleted() }
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = CalWidgetColors.cardContainer,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+    ) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+            EventDetailContent(
+                state = state,
+                actions = actions,
+                zone = java.time.ZoneId.systemDefault(),
+                viewModel = viewModel,
+                fromWidget = fromWidget,
+            )
+        }
     }
 }

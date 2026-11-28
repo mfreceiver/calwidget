@@ -1,5 +1,6 @@
 package cn.vectory.calwidget.ui.settings
 
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.KeyboardOptions
@@ -67,81 +68,85 @@ fun AccountSettingsScreen(
     }
 
     SettingsScaffold(title = "账户", onBack = onBack, modifier = modifier, snackbarHostState = snackbarHostState) {
-        SettingsHint(
-            if (state.hasSavedAccount) "账户已保存。修改后请重新测试连接再保存。" else "填写 CalDAV 服务器信息，先测试连接再保存。",
-        )
-        OutlinedTextField(
-            value = state.serverUrl,
-            onValueChange = viewModel::updateServerUrl,
-            label = { Text("服务器地址") },
-            placeholder = { Text("https://dav.example.com/") },
-            singleLine = true,
-            enabled = state.loaded,
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next),
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 4.dp),
-        )
-        OutlinedTextField(
-            value = state.username,
-            onValueChange = viewModel::updateUsername,
-            label = { Text("用户名") },
-            singleLine = true,
-            enabled = state.loaded,
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text, imeAction = ImeAction.Next),
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 4.dp),
-        )
-        OutlinedTextField(
-            value = state.password,
-            onValueChange = viewModel::updatePassword,
-            label = { Text("密码") },
-            singleLine = true,
-            enabled = state.loaded,
-            visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
-            trailingIcon = {
-                IconButton(onClick = { passwordVisible = !passwordVisible }) {
-                    Icon(
-                        imageVector = if (passwordVisible) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
-                        contentDescription = if (passwordVisible) "隐藏密码" else "显示密码",
-                    )
-                }
-            },
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 4.dp),
-        )
+        SettingsCardGroup(contentPadding = PaddingValues(vertical = 12.dp)) {
+            SettingsHint(
+                if (state.hasSavedAccount) "账户已保存。修改后请重新测试连接再保存。" else "填写 CalDAV 服务器信息，先测试连接再保存。",
+            )
+            OutlinedTextField(
+                value = state.serverUrl,
+                onValueChange = viewModel::updateServerUrl,
+                label = { Text("服务器地址") },
+                placeholder = { Text("https://dav.example.com/") },
+                singleLine = true,
+                enabled = state.loaded,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+            )
+            OutlinedTextField(
+                value = state.username,
+                onValueChange = viewModel::updateUsername,
+                label = { Text("用户名") },
+                singleLine = true,
+                enabled = state.loaded,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text, imeAction = ImeAction.Next),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+            )
+            OutlinedTextField(
+                value = state.password,
+                onValueChange = viewModel::updatePassword,
+                label = { Text("密码") },
+                singleLine = true,
+                enabled = state.loaded,
+                visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+                trailingIcon = {
+                    IconButton(onClick = { passwordVisible = !passwordVisible }) {
+                        Icon(
+                            imageVector = if (passwordVisible) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                            contentDescription = if (passwordVisible) "隐藏密码" else "显示密码",
+                        )
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+            )
 
-        SettingsButtonRow {
-            OutlinedButton(
-                onClick = viewModel::testConnection,
-                enabled = state.loaded && state.form.isComplete && !state.isTesting && !state.isSaving,
-            ) { Text("测试连接并发现日历") }
-            Button(onClick = viewModel::save, enabled = state.canSave) { Text("保存") }
-        }
-        if (state.isTesting) {
-            SettingsProgress(visible = true)
-            SettingsHint("正在连接服务器并发现日历…")
-        }
-        if (!state.canSave && state.form.isComplete && state.outcome !is DiscoveryOutcome.Failure && !state.isTesting) {
-            SettingsHint("请先测试连接")
+            SettingsButtonRow {
+                OutlinedButton(
+                    onClick = viewModel::testConnection,
+                    enabled = state.loaded && state.form.isComplete && !state.isTesting && !state.isSaving,
+                ) { Text("测试连接并发现日历") }
+                Button(onClick = viewModel::save, enabled = state.canSave) { Text("保存") }
+            }
+            if (state.isTesting) {
+                SettingsProgress(visible = true)
+                SettingsHint("正在连接服务器并发现日历…")
+            }
+            if (!state.canSave && state.form.isComplete && state.outcome !is DiscoveryOutcome.Failure && !state.isTesting) {
+                SettingsHint("请先测试连接")
+            }
         }
         DiscoveryResultPanel(state = state)
 
         if (state.hasSavedAccount) {
-            SettingsSectionHeader("已保存的账户")
-            state.savedSummary?.let { SettingsHint(text = it) }
-            SettingsButtonRow {
-                OutlinedButton(onClick = viewModel::rediscover, enabled = !state.isTesting && !state.isSaving) { Text("重新发现日历") }
-                TextButton(
-                    onClick = { confirmClear = true },
-                    enabled = !state.isTesting && !state.isSaving,
-                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                ) { Text("清除账户") }
+            SettingsCardGroup(contentPadding = PaddingValues(bottom = 12.dp)) {
+                SettingsSectionHeader("已保存的账户")
+                state.savedSummary?.let { SettingsHint(text = it) }
+                SettingsButtonRow {
+                    OutlinedButton(onClick = viewModel::rediscover, enabled = !state.isTesting && !state.isSaving) { Text("重新发现日历") }
+                    TextButton(
+                        onClick = { confirmClear = true },
+                        enabled = !state.isTesting && !state.isSaving,
+                        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                    ) { Text("清除账户") }
+                }
+                SettingsHint("重新发现只会补充服务器上新增的日历，不改动已有日历的显示、只读与颜色设置。")
             }
-            SettingsHint("重新发现只会补充服务器上新增的日历，不改动已有日历的显示、只读与颜色设置。")
         }
     }
 
@@ -169,27 +174,27 @@ fun AccountSettingsScreen(
 private fun DiscoveryResultPanel(state: AccountUiState) {
     when (val outcome = state.outcome) {
         null -> Unit
-        is DiscoveryOutcome.Failure -> Text(
-            text = DiscoveryMessages.describe(outcome.failure, outcome.detail),
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.error,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-        )
-        is DiscoveryOutcome.Success -> {
+        is DiscoveryOutcome.Failure -> SettingsCardGroup(
+            containerColor = MaterialTheme.colorScheme.errorContainer,
+            contentPadding = PaddingValues(16.dp),
+        ) {
+            Text(
+                text = DiscoveryMessages.describe(outcome.failure, outcome.detail),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+            )
+        }
+        is DiscoveryOutcome.Success -> SettingsCardGroup(contentPadding = PaddingValues(bottom = 4.dp)) {
             val calendars = outcome.result.calendars
             val title = if (state.addedCount != null) "已发现 ${calendars.size} 个日历，新增 ${state.addedCount} 个" else "连接成功，发现 ${calendars.size} 个日历"
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-            )
+            SettingsSectionHeader(title)
             val detail = listOfNotNull(
                 outcome.result.principalUrl?.let { "用户地址：$it" },
                 outcome.result.homeSetUrl?.let { "日历集合：$it" },
             ).joinToString("\n")
             if (detail.isNotEmpty()) SettingsHint(detail)
-            calendars.forEach { calendar ->
+            calendars.forEachIndexed { index, calendar ->
+                if (index > 0) SettingsDivider()
                 SettingsListItem(
                     headline = CalendarImport.displayNameOf(calendar),
                     supporting = calendar.href,

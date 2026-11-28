@@ -1,13 +1,15 @@
 package cn.vectory.calwidget.ui.settings
 
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import cn.vectory.calwidget.core.domain.AllDayDurationOption
@@ -48,10 +50,17 @@ fun DefaultsSettingsScreen(
         if (current != null && base.none { it.value == current }) base + Choice<ReminderSpec?>(current, ReminderChoices.allDayLabel(current)) else base
     }
 
-    SettingsScaffold(title = "默认值", onBack = onBack, modifier = modifier, snackbarHostState = snackbarHostState) {
+    SettingsScaffold(title = "新建默认值", onBack = onBack, modifier = modifier, snackbarHostState = snackbarHostState) {
         if (!state.loaded) {
             SettingsProgress(visible = true)
             return@SettingsScaffold
+        }
+        val unavailableDefault = state.settings.defaultCalendarId != null && state.defaultCalendar == null
+        val calendarHint = when {
+            state.calendars.isEmpty() -> null
+            state.settings.defaultCalendarId == null -> "尚未选择默认日历，新建事件时将使用第一个可编辑日历。"
+            unavailableDefault -> "默认日历已不可编辑（被隐藏或设为只读），请重新选择。"
+            else -> null
         }
         ChoiceField(
             label = "默认日历",
@@ -59,16 +68,15 @@ fun DefaultsSettingsScreen(
             selected = state.settings.defaultCalendarId,
             onSelect = viewModel::setDefaultCalendar,
             emptyText = "当前没有可编辑的日历",
+            supportingText = calendarHint,
+            supportingColor = if (unavailableDefault) MaterialTheme.colorScheme.error else Color.Unspecified,
         )
-        when {
-            state.calendars.isEmpty() -> Unit
-            state.settings.defaultCalendarId == null -> SettingsHint("尚未选择默认日历，新建事件时将使用第一个可编辑日历。")
-            state.defaultCalendar == null -> SettingsHint("默认日历已不可编辑（被隐藏或设为只读），请重新选择。", color = MaterialTheme.colorScheme.error)
-        }
         ChoiceField("默认持续时长", durationChoices, state.settings.defaultDuration, viewModel::setDefaultDuration)
         ChoiceField("全天事件默认持续", allDayDurationChoices, state.settings.defaultAllDayDuration, viewModel::setDefaultAllDayDuration)
         ChoiceField("定时事件默认提醒", timedChoices, state.settings.timedReminderMinutes, viewModel::setTimedReminder)
         ChoiceField("全天事件默认提醒", allDayChoices, state.settings.allDayReminder, viewModel::setAllDayReminder)
-        SettingsHint("默认值用于新建事件时的初始值；已有事件不受影响。")
+        SettingsCardGroup(contentPadding = PaddingValues(vertical = 8.dp)) {
+            SettingsHint("这些设置会预填到下次新建的日程中。")
+        }
     }
 }

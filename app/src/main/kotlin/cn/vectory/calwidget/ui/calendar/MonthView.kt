@@ -2,45 +2,58 @@ package cn.vectory.calwidget.ui.calendar
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.EventAvailable
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import cn.vectory.calwidget.core.domain.MonthGrid
 import cn.vectory.calwidget.core.ical.EventSchedule
 import cn.vectory.calwidget.core.ical.Occurrence
+import cn.vectory.calwidget.core.model.SyncStatus
 import cn.vectory.calwidget.ui.common.CalendarColors
 import cn.vectory.calwidget.ui.common.EventText
+import cn.vectory.calwidget.ui.theme.CalSectionCard
+import cn.vectory.calwidget.ui.theme.CalWidgetColors
 import kotlinx.coroutines.flow.drop
-import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.YearMonth
 import java.time.ZoneId
@@ -48,7 +61,6 @@ import java.time.ZoneId
 internal class MonthCallbacks(
     val onSelect: (LocalDate) -> Unit,
     val onOpenDetail: (eventId: String, occurrenceStart: Long?) -> Unit,
-    val onCreateOn: (date: LocalDate) -> Unit,
 )
 
 /** 月视图：横向翻月，每页一个月（7 列网格 + 选中日列表）。 */
@@ -62,108 +74,153 @@ internal fun MonthPager(
     callbacks: MonthCallbacks,
     modifier: Modifier = Modifier,
 ) {
-    val initialPage = remember { PagerEpoch.pageForMonth(state.anchorDate.withDayOfMonth(1)) }
+    val initialPage = remember { PagerEpoch.pageForMonth(state.anchorDate) }
     val pagerState = rememberPagerState(initialPage = initialPage, pageCount = { PagerEpoch.MONTH_PAGES })
-    LaunchedEffect(pagerState) {
-        snapshotFlow { pagerState.settledPage }.drop(1).collect { onSettled(PagerEpoch.monthFor(it)) }
+    val selectedDate by rememberUpdatedState(state.selectedDate)
+    val requestedDate by rememberUpdatedState(jump)
+    val weekStart = state.weekStartDay()
+    LaunchedEffect(pagerState, weekStart) {
+        snapshotFlow { pagerState.settledPage }.drop(1).collect {
+            val month = PagerEpoch.monthFor(it)
+            val weeks = MonthGrid.cells(YearMonth.from(month), weekStart)
+            if ((requestedDate ?: selectedDate) !in weeks.first().first()..weeks.last().last()) {
+                callbacks.onSelect(month)
+            }
+            onSettled(month)
+        }
     }
     LaunchedEffect(jump) {
-        if (jump != null && YearMonth.from(jump) != YearMonth.from(PagerEpoch.monthFor(pagerState.currentPage))) {
-            pagerState.scrollToPage(PagerEpoch.pageForMonth(jump))
+        if (jump != null) {
+            val page = PagerEpoch.pageForMonth(jump)
+            if (page != pagerState.settledPage) pagerState.scrollToPage(page)
+            onJumpConsumed()
         }
-        if (jump != null) onJumpConsumed()
     }
     HorizontalPager(state = pagerState, beyondViewportPageCount = 1, key = { it }, modifier = modifier) { page ->
-        val month = PagerEpoch.monthFor(page)
-        // 月视图实际显示 5–6 周，首尾含相邻月份日期：按整张网格范围取日程，使前后月的日程也显示圆点。
-        val weeks = MonthGrid.cells(YearMonth.from(month), state.weekStartDay())
-        val gridStart = weeks.first().first()
-        val gridEnd = weeks.last().last().plusDays(1)
-        val visible = state.items.filter { it.inRange(gridStart, gridEnd, zone) }
+        val month = YearMonth.from(PagerEpoch.monthFor(page))
+        val weeks = remember(month, weekStart) { MonthGrid.cells(month, weekStart) }
         MonthView(
             month = month,
-            gridStart = gridStart,
-            gridEnd = gridEnd,
-            weekStart = state.weekStartDay(),
+            weeks = weeks,
             showLunar = state.showLunar,
             selectedDate = state.selectedDate,
-            items = visible,
+            items = state.items,
             zone = zone,
             colorOf = { id -> state.calendarById(id)?.effectiveColor ?: CalendarColors.DEFAULT_HEX_TEXT },
+            calendarNameOf = { id -> state.calendarById(id)?.displayName.orEmpty() },
             callbacks = callbacks,
             modifier = Modifier.fillMaxSize(),
         )
     }
 }
 
-/** 日程与 [start, end) 这段日期范围有交集。 */
-private fun EventSchedule.Scheduled.inRange(start: LocalDate, end: LocalDate, zone: ZoneId): Boolean = occurrence.inRange(start, end, zone)
-
-private fun Occurrence.inRange(start: LocalDate, end: LocalDate, zone: ZoneId): Boolean {
-    val o = this
-    return if (o.allDay) o.allDayStart!!.isBefore(end) && o.allDayEndExcl!!.isAfter(start)
-    else o.start < end.atStartOfDay(zone).toInstant() && o.end > start.atStartOfDay(zone).toInstant()
-}
-
 @Composable
 internal fun MonthView(
-    month: LocalDate,
-    weekStart: DayOfWeek,
-    modifier: Modifier = Modifier,
-    gridStart: LocalDate = month.withDayOfMonth(1),
-    gridEnd: LocalDate = month.withDayOfMonth(1).plusMonths(1),
+    month: YearMonth,
+    weeks: List<List<LocalDate>>,
     showLunar: Boolean,
     selectedDate: LocalDate,
     items: List<EventSchedule.Scheduled>,
     zone: ZoneId,
     colorOf: (calendarId: String) -> String,
+    calendarNameOf: (calendarId: String) -> String,
     callbacks: MonthCallbacks,
+    modifier: Modifier = Modifier,
 ) {
     val today = LocalDate.now(zone)
-    val zoneForLunar = zone
-    val byDate = remember(items, month, gridStart, gridEnd, zone) {
-        items.flatMap { s -> s.datesIn(gridStart, gridEnd, zone).map { d -> d to s } }.groupBy({ it.first }, { it.second })
+    val gridStart = weeks.first().first()
+    val gridEnd = weeks.last().last().plusDays(1)
+    val byDate = remember(items, gridStart, gridEnd, zone) {
+        items.flatMap { scheduled ->
+            scheduled.datesIn(gridStart, gridEnd, zone).map { date -> date to scheduled }
+        }.groupBy({ it.first }, { it.second })
     }
-    val dayItems = byDate[selectedDate].orEmpty().sortedWith(compareBy({ it.occurrence.allDay }, { it.occurrence.allDay }, { it.occurrence.start }))
+    val dayItems = remember(byDate, selectedDate) {
+        byDate[selectedDate].orEmpty().sortedWith(
+            compareByDescending<EventSchedule.Scheduled> { it.occurrence.allDay }
+                .thenBy { it.occurrence.start }
+                .thenBy { it.event.summary }
+                .thenBy { it.event.id },
+        )
+    }
+    val rowHeight = if (showLunar) 50.dp else 40.dp
     Column(modifier) {
-        WeekdayHeader(weekStart)
-        val weeks = MonthGrid.cells(YearMonth.from(month), weekStart)
-        weeks.forEach { week ->
-            Row(Modifier.fillMaxWidth().weight(1f)) {
-                week.forEach { date ->
-                    MonthCell(
-                        date = date,
-                        inMonth = YearMonth.from(date) == YearMonth.from(month),
-                        isToday = date == today,
-                        isSelected = date == selectedDate,
-                        lunar = if (showLunar) Lunar.label(date, zoneForLunar) else null,
-                        items = byDate[date].orEmpty(),
-                        colorOf = colorOf,
-                        onClick = { callbacks.onSelect(date) },
-                        modifier = Modifier.weight(1f).fillMaxSize(),
+        CalSectionCard(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+        ) {
+            WeekdayHeader(weeks.first())
+            weeks.forEach { week ->
+                Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min).heightIn(min = rowHeight)) {
+                    week.forEach { date ->
+                        MonthCell(
+                            date = date,
+                            inMonth = YearMonth.from(date) == month,
+                            isToday = date == today,
+                            isSelected = date == selectedDate,
+                            lunar = if (showLunar) Lunar.label(date, zone) else null,
+                            items = byDate[date].orEmpty(),
+                            colorOf = colorOf,
+                            onClick = { callbacks.onSelect(date) },
+                            modifier = Modifier.weight(1f).fillMaxHeight(),
+                        )
+                    }
+                }
+            }
+        }
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            val label = "${EventText.monthDay(selectedDate)} ${EventText.weekday(selectedDate)}"
+            Text(
+                if (selectedDate == today) "今天 · $label" else label,
+                style = MaterialTheme.typography.titleSmall,
+                modifier = Modifier.weight(1f),
+            )
+            if (dayItems.isNotEmpty()) {
+                Surface(shape = CircleShape, color = MaterialTheme.colorScheme.secondaryContainer) {
+                    Text(
+                        "${dayItems.size} 项",
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                        style = MaterialTheme.typography.labelSmall,
                     )
                 }
             }
         }
-        HorizontalDivider()
-        // 选中日列表：全天在前，其余按开始时间
-        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                if (selectedDate == today) "今天 · ${EventText.monthDay(selectedDate)} ${EventText.weekday(selectedDate)}" else "${EventText.monthDay(selectedDate)} ${EventText.weekday(selectedDate)}",
-                style = MaterialTheme.typography.titleSmall,
-                modifier = Modifier.weight(1f),
-            )
-            Text("新建", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary, modifier = Modifier.clickable { callbacks.onCreateOn(selectedDate) }.padding(4.dp))
-        }
+
         if (dayItems.isEmpty()) {
             Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-                Text("没有日程", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        Icons.Outlined.EventAvailable,
+                        contentDescription = null,
+                        modifier = Modifier.size(32.dp),
+                        tint = MaterialTheme.colorScheme.primary,
+                    )
+                    Text("当日暂无日程", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
             }
         } else {
-            LazyColumn(Modifier.fillMaxWidth().weight(1f), contentPadding = PaddingValues(bottom = 16.dp)) {
-                items(dayItems, key = { it.event.id + "|" + it.occurrence.start }) { s ->
-                    MonthListRow(s, selectedDate, zone, CalendarColors.parse(colorOf(s.event.calendarId))) {
-                        callbacks.onOpenDetail(s.event.id, s.occurrence.start.toEpochMilli())
+            LazyColumn(
+                Modifier.fillMaxWidth().weight(1f),
+                contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 88.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(dayItems, key = { it.event.id + "|" + it.occurrence.start }) { scheduled ->
+                    val calendarId = scheduled.event.calendarId
+                    MonthListRow(
+                        scheduled = scheduled,
+                        day = selectedDate,
+                        zone = zone,
+                        color = CalendarColors.parse(colorOf(calendarId)),
+                        calendarName = calendarNameOf(calendarId),
+                    ) {
+                        callbacks.onOpenDetail(scheduled.event.id, scheduled.occurrence.start.toEpochMilli())
                     }
                 }
             }
@@ -173,30 +230,26 @@ internal fun MonthView(
 
 private fun EventSchedule.Scheduled.datesIn(start: LocalDate, end: LocalDate, zone: ZoneId): List<LocalDate> {
     val o = occurrence
+    if (!o.coversDateRange(start, end, zone)) return emptyList()
     val from = maxOf(start, if (o.allDay) o.allDayStart!! else o.start.atZone(zone).toLocalDate())
-    val to = minOf(end.minusDays(1), if (o.allDay) o.allDayEndExcl!!.minusDays(1) else o.end.minusSeconds(1).atZone(zone).toLocalDate())
-    return if (to.isBefore(from)) emptyList() else generateSequence(from) { it.plusDays(1) }.takeWhile { !it.isAfter(to) }.toList()
+    val to = minOf(end.minusDays(1), if (o.allDay) o.allDayEndExcl!!.minusDays(1) else o.end.minusNanos(1).atZone(zone).toLocalDate())
+    return generateSequence(from) { it.plusDays(1) }.takeWhile { !it.isAfter(to) }.toList()
 }
 
-@Composable
-private fun HorizontalDivider() {
-    Box(Modifier.fillMaxWidth().height(1.dp).background(MaterialTheme.colorScheme.outlineVariant))
-}
+private fun Occurrence.coversDateRange(start: LocalDate, end: LocalDate, zone: ZoneId): Boolean =
+    if (allDay) allDayStart!!.isBefore(end) && allDayEndExcl!!.isAfter(start)
+    else this.start < end.atStartOfDay(zone).toInstant() && this.end > start.atStartOfDay(zone).toInstant()
 
 @Composable
-private fun WeekdayHeader(weekStart: DayOfWeek) {
-    val labels = EventText.WEEKDAYS
-    val startIdx = weekStart.value - 1
-    Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
-        repeat(7) { i ->
-            val idx = (startIdx + i) % 7
-            val label = if (idx == 6) "周日" else labels[idx]
+private fun WeekdayHeader(dates: List<LocalDate>) {
+    Row(Modifier.fillMaxWidth()) {
+        dates.forEach { date ->
             Text(
-                label,
+                EventText.weekdayShort(date),
                 style = MaterialTheme.typography.labelMedium,
-                color = if (idx == 5 || idx == 6) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.weight(1f).padding(vertical = 6.dp),
-                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                color = if (date.dayOfWeek.value >= 6) CalWidgetColors.weekendTint else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f).padding(vertical = 4.dp),
+                textAlign = TextAlign.Center,
             )
         }
     }
@@ -214,26 +267,37 @@ private fun MonthCell(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val colors = remember(items) { items.map { colorOf(it.event.calendarId) }.distinct() }
-    Column(modifier.clickable(onClick = onClick).padding(top = 2.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+    val colors = items.map { colorOf(it.event.calendarId) }.distinct()
+    val scheme = MaterialTheme.colorScheme
+    Column(
+        modifier.clip(RoundedCornerShape(8.dp)).selectable(selected = isSelected, role = Role.Button, onClick = onClick),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
         Box(
             Modifier
-                .size(30.dp)
-                .clip(CircleShape)
-                .background(when {
-                    isSelected -> MaterialTheme.colorScheme.primary.copy(alpha = if (isToday) 1f else 0.16f)
-                    else -> Color.Transparent
-                })
-                .then(if (isToday && !isSelected) Modifier.border(1.5.dp, MaterialTheme.colorScheme.primary, CircleShape) else Modifier),
+                .size(28.dp)
+                .background(
+                    color = when {
+                        isSelected && isToday -> scheme.primary
+                        isSelected -> scheme.primaryContainer
+                        else -> Color.Transparent
+                    },
+                    shape = CircleShape,
+                )
+                .then(if (isToday && !isSelected) Modifier.border(1.5.dp, scheme.primary, CircleShape) else Modifier),
             contentAlignment = Alignment.Center,
         ) {
             Text(
                 date.dayOfMonth.toString(),
                 style = MaterialTheme.typography.bodyMedium,
+                fontWeight = if (isSelected || isToday) FontWeight.SemiBold else FontWeight.Normal,
                 color = when {
-                    isSelected && isToday -> MaterialTheme.colorScheme.onPrimary
-                    inMonth -> MaterialTheme.colorScheme.onSurface
-                    else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
+                    isSelected && isToday -> scheme.onPrimary
+                    isSelected -> scheme.onPrimaryContainer
+                    isToday -> scheme.primary
+                    inMonth -> scheme.onSurface
+                    else -> scheme.onSurfaceVariant.copy(alpha = 0.6f)
                 },
             )
         }
@@ -241,46 +305,103 @@ private fun MonthCell(
             Text(
                 lunar,
                 style = MaterialTheme.typography.labelSmall,
-                color = if (lunar.length <= 2 && lunar !in setOf("初一") && Lunar.isMonthName(lunar)) MaterialTheme.colorScheme.primary.copy(alpha = 0.8f) else MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 10.sp,
+                lineHeight = 11.sp,
+                color = if (Lunar.isMonthName(lunar)) scheme.primary else scheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        Spacer(Modifier.height(2.dp))
         DotRow(colors, items.size)
     }
 }
 
-/** 最多 3 个彩色圆点（按日历去重），更多时显示 `+N`。 */
+/** 最多 3 个颜色各异的圆点，其余日程显示数量。 */
 @Composable
 private fun DotRow(colorsHex: List<String>, total: Int) {
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+    Row(
+        Modifier.heightIn(min = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
         val dots = colorsHex.take(3)
-        dots.forEach { hex -> Box(Modifier.size(5.dp).clip(CircleShape).background(CalendarColors.parse(hex))) }
+        dots.forEach { hex ->
+            Box(Modifier.size(4.dp).background(CalendarColors.parse(hex), CircleShape))
+        }
         val extra = total - dots.size
-        if (extra > 0) Text("+$extra", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+        if (extra > 0) {
+            Text(
+                "+$extra",
+                style = MaterialTheme.typography.labelSmall,
+                fontSize = 8.sp,
+                lineHeight = 8.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 
 @Composable
-private fun MonthListRow(s: EventSchedule.Scheduled, day: LocalDate, zone: ZoneId, color: Color, onClick: () -> Unit) {
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
+private fun MonthListRow(
+    scheduled: EventSchedule.Scheduled,
+    day: LocalDate,
+    zone: ZoneId,
+    color: Color,
+    calendarName: String,
+    onClick: () -> Unit,
+) {
+    CalSectionCard(
+        shape = RoundedCornerShape(14.dp),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+        onClick = onClick,
     ) {
-        Box(Modifier.width(4.dp).height(36.dp).clip(RoundedCornerShape(2.dp)).background(color))
-        Spacer(Modifier.width(12.dp))
-        Column(Modifier.weight(1f)) {
-            Text(s.event.summary.ifBlank { "(无标题)" }, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            val label = buildString {
-                append(EventText.shortStart(s.occurrence, day, zone))
-                val cal = s.event.calendarId
-                if (s.event.syncStatus != cn.vectory.calwidget.core.model.SyncStatus.CLEAN) append(" · ").append(EventText.syncStatusText(s.event))
+        Row(
+            Modifier.fillMaxWidth().height(IntrinsicSize.Min),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Box(Modifier.width(4.dp).fillMaxHeight().background(color, RoundedCornerShape(2.dp)))
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    scheduled.event.summary.ifBlank { "(无标题)" },
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                val time = EventText.shortRange(scheduled.occurrence, day, zone)
+                Text(
+                    if (calendarName.isBlank()) time else "$time · $calendarName",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (scheduled.event.syncStatus != SyncStatus.CLEAN) {
+                    EventSyncBadge(scheduled.event.syncStatus)
+                }
             }
-            Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
+    }
+}
+
+@Composable
+private fun EventSyncBadge(status: SyncStatus) {
+    val colors = MaterialTheme.colorScheme
+    val hasProblem = status == SyncStatus.ERROR || status == SyncStatus.CONFLICT
+    val label = when (status) {
+        SyncStatus.NEW_LOCAL, SyncStatus.MODIFIED_LOCAL -> "待上传"
+        SyncStatus.DELETED_LOCAL -> "待删除"
+        SyncStatus.CONFLICT -> "冲突"
+        SyncStatus.ERROR -> "同步错误"
+        SyncStatus.CLEAN -> return
+    }
+    Surface(
+        shape = CircleShape,
+        color = if (hasProblem) colors.errorContainer else colors.tertiaryContainer,
+        contentColor = if (hasProblem) colors.onErrorContainer else colors.onTertiaryContainer,
+    ) {
+        Text(label, style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp))
     }
 }

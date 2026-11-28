@@ -9,6 +9,29 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-28
+
+整体 Material 3 视觉与交互优化：冷灰蓝多层 Surface 色阶与可选动态取色、紧凑月/周/单日四视图、Calvetica 风格底部直出数字拨盘、完整编辑器分组卡片化，以及 `USE_EXACT_ALARM` 静默尽力而为提醒策略。
+
+### Added
+- **统一 Material 3 设计系统**：在 `Theme.kt` 补齐冷灰蓝五级 Surface 容器色阶、`CalWidgetTypography`（等宽数字 `tnum`）与 `CalWidgetShapes`，新增 `DesignComponents.kt`（`CalSectionCard`、`CalInsetDivider`、`CalWidgetColors`、`calEventTonalStyle`）并在 `MainActivity` 启用 Edge-to-Edge 沉浸式状态栏与手势栏适配；同步调整 `window_background` 浅/深色启动底色避免冷启动闪烁。
+- **动态取色开关**：`AppSettings` 与 `SettingsCodec` 新增 `dynamicColor`（默认关闭，保留品牌冷灰蓝主题），在「视图与外观」设置中支持开启 Android 14+ 壁纸动态取色（Material You），主应用与挂件悬浮卡片同步生效。
+- **新增单元测试**：新增 `CalendarHeaderTest`（6 项，覆盖四视图标题及跨月/跨年 ISO 周数）、`QuickCreateStateTest`（5 项，覆盖入口智能焦点、拨盘实时联动与空标题草稿交接）、`FullEditorLogicTest`（覆盖全天 `VALARM` 提醒回显与重复次数校验），并扩充 `SettingsCodecTest`、`EventTextTest` 与 `SettingsLabelsTest`；全量通过 `:core:test`、`:app:testDebugUnitTest` 与 `lintDebug`（0 警告）。
+
+### Changed
+- **单行顶栏、单按钮视图切换与右下角 FAB**：`CalendarTopBar` 收敛为单行 Material 3 `TopAppBar`，移除分段切换行、`<` `>` 翻页箭头与顶栏 `+` 按钮；右侧提供极简同步状态触发器、带今日数字的「今天」按钮、单按钮下拉视图切换菜单（`日 / 3日 / 周 / 月`）与设置入口；新建入口统一迁至右下角 M3 `FloatingActionButton`。
+- **周/三日视图与时间轴美化**：周视图与三天视图去掉起止日期范围，改显示 `YYYY年M月` + 全年 ISO 周数 `第W周`；时间轴表头改为单字星期（`一…日`）+ 日期圆标纵向两行紧凑排布，消除 7 列周视图折行；增加今日列微弱高亮与纵横网格线，日程块与全天条升级为柔和 Tonal 底色 + 左侧 3dp 色条，并补充底部 FAB 滚动留白。
+- **月视图空间重分配**：月历网格装入 `CalSectionCard` 并改用单字星期表头与紧凑固定行高（含农历 `50dp` / 无农历 `40dp`），释放 50% 以上屏幕高度给下方单日日程卡片列表；去掉列表头冗余「新建」改显示日程数量角标，翻月后若原选中日不在新网格则自动选中新月首日。
+- **Calvetica 风格快捷新建**：移除嵌套 `ModalBottomSheet` 拨盘弹窗与二级「确定」按钮，在底部手触热区直接常驻内嵌 `EmbeddedTimeKeypad`（4×3 圆角键帽）并固定底端「保存日程」按钮；从 FAB 或挂件 `+` 打开直接露出拨盘，从时间轴空白格进入自动聚焦标题唤起输入法，按「下一项」/点击时间区/收起输入法无缝切回拨盘；有效数字敲击即时刷新上方大号起始时间与结束预览。
+- **完整编辑器与详情页卡片化**：`FullEditorScreen` 升级为 `TopAppBar` 固定「保存」与 4 张分组 `CalSectionCard`，自定义提醒「提前分钟数」输入框改为仅在选中「自定义」时动态展开；`EventDetailContent` / `EventDetailSheet` 统一信息卡片与 `errorContainer` 冲突/错误面板，挂件悬浮卡片同步接入主题与动态取色及点遮罩关闭。
+- **提醒权限升级与设置页重构**：`AndroidManifest.xml` 改用日历专属安装权限 `USE_EXACT_ALARM`（移除需手工授权的 `SCHEDULE_EXACT_ALARM` 及防御性 `tools:node="remove"`），`ReminderScheduler` 与 `ReminderReceiver` 共用 `scheduleExactOrBestEffort` 静默降级至 `setAndAllowWhileIdle` 尽力而为；`HyperOsPermissionCard` 去掉精确闹钟检查与红色告警叹号，仅在未开通知时温和提示，其余省电与自启动引导默认折叠；全套 6 个设置页面统一改用 `CalSectionCard` 分组卡片与内缩分隔线。
+
+### Fixed
+- 修复月视图选中日日程排序倒置（`allDay` 布尔升序将全天事件排在定时事件后面）的问题，改为全天事件置顶。
+- 修复 `FullEditorViewModel` 新建日程保存后因 `eventId` 为空导致无法触发 `onSaved` 返回回调、全天事件编辑时 `当天 09:00` / `前一天 21:00` 提醒丢失、编辑切换全天开关丢默认提醒，以及自定义提醒分钟数回显固定为 90 分钟与重复次数无法清空重输的缺陷。
+- 修复 `WidgetQuickCreateActivity` 挂件浮层呼出输入法多出导航栏间隙、`singleInstance` 未覆写 `onNewIntent`、`WidgetEventDetailActivity` 双重背景压暗、跳转「完整模式」覆盖 `DraftHandoff` 丢失日期/时间、以及空态点击未对齐拨盘直出入口的问题。
+- 修复 `TimelineView` 01:00 多余重绘横线、`HyperOsPermissionCard` 误用电池白名单状态伪装 HyperOS 自启动状态、以及 `CalendarColors.parse` 非法 6 位色值 `!!` 空指针隐患。
+
 ## [0.1.0] - 2026-11-28
 
 首版：面向 HyperOS 4 的个人 CalDAV 日历与桌面挂件应用，完成 REQUIREMENTS / DESIGN 中 M0–M7 全部里程碑。

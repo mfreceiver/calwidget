@@ -1,0 +1,97 @@
+package cn.vectory.calwidget.ui.quickcreate
+
+import cn.vectory.calwidget.core.domain.AllDayDurationOption
+import cn.vectory.calwidget.core.domain.QuickDurationOption
+import cn.vectory.calwidget.core.domain.QuickTimeInputParser
+import cn.vectory.calwidget.ui.editor.DraftHandoff
+import java.time.LocalDate
+import java.time.LocalTime
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class QuickCreateStateTest {
+    private val date = LocalDate.of(2026, 11, 29)
+    private val prefilled = LocalTime.of(14, 30)
+
+    @Test
+    fun presetTimeFocusesTitle() {
+        val state = QuickCreateUiState.initial("14:30", date, prefilled)
+        assertTrue(state.initialFocusTitle)
+        assertFalse(state.keypadActive)
+    }
+
+    @Test
+    fun fabAndWidgetPlusStartWithKeypad() {
+        for (argument in listOf(null, "", "  ")) {
+            val state = QuickCreateUiState.initial(argument, date, prefilled)
+            assertFalse(state.initialFocusTitle)
+            assertTrue(state.keypadActive)
+        }
+    }
+
+    @Test
+    fun keypadUpdatesTimeOnlyWhenInputIsCompleteOrCleared() {
+        val state = QuickCreateUiState.initial(null, date, prefilled).copy(error = "先前的错误")
+        val hour = state.withKeypadInput(state.timeParser.onDigit(9))
+        val partial = hour.withKeypadInput(hour.timeParser.onDigit(3))
+        assertEquals("09:3", partial.timeParser.displayText)
+        assertEquals(prefilled, partial.time)
+        assertEquals(LocalTime.of(15, 30), partial.endDateTime.toLocalTime())
+        assertNull(partial.error)
+        assertTrue(partial.timeParser.confirm() is QuickTimeInputParser.Confirm.Incomplete)
+
+        val complete = partial.withKeypadInput(partial.timeParser.onDigit(0))
+        assertEquals(LocalTime.of(9, 30), complete.time)
+        assertEquals(LocalTime.of(10, 30), complete.endDateTime.toLocalTime())
+
+        val backspace = complete.withKeypadInput(complete.timeParser.onBackspace())
+        assertEquals(LocalTime.of(9, 30), backspace.time)
+        assertEquals("09:3", backspace.timeParser.displayText)
+        val cleared = backspace.withKeypadInput(backspace.timeParser.onClear())
+        assertEquals(prefilled, cleared.time)
+        assertEquals("14:30", cleared.timeParser.displayText)
+    }
+
+    @Test
+    fun blankTitleHandoffRetainsAllDaySelectionAndInclusiveEndDate() {
+        val state = QuickCreateUiState.initial(null, date, prefilled).copy(
+            allDay = true,
+            allDayDuration = AllDayDurationOption.DAY_3,
+            selectedCalendarId = "personal",
+        )
+
+        val pending = transfer(state)
+        assertNull(pending.draft)
+        assertEquals("", pending.title)
+        assertEquals("personal", pending.calendarId)
+        assertEquals(date, pending.date)
+        assertEquals(prefilled, pending.time)
+        assertTrue(pending.allDay)
+        assertEquals(date.plusDays(2), pending.endDate)
+        assertEquals(LocalTime.of(15, 30), pending.endTime)
+    }
+
+    @Test
+    fun blankTitleHandoffRetainsTimeEntryAndNextDayEnd() {
+        val state = QuickCreateUiState.initial(null, date, prefilled).copy(duration = QuickDurationOption.HOUR_1_5)
+        val parser = listOf(2, 3, 3, 0).fold(state.timeParser) { input, digit -> input.onDigit(digit) }
+        val pending = transfer(state.withKeypadInput(parser))
+
+        assertNull(pending.draft)
+        assertFalse(pending.allDay)
+        assertEquals(date, pending.date)
+        assertEquals(LocalTime.of(23, 30), pending.time)
+        assertEquals(date.plusDays(1), pending.endDate)
+        assertEquals(LocalTime.of(1, 0), pending.endTime)
+    }
+
+    private fun transfer(state: QuickCreateUiState): DraftHandoff.Pending {
+        DraftHandoff.put(state.handoff(null))
+        val pending = requireNotNull(DraftHandoff.take())
+        assertNull(DraftHandoff.take())
+        return pending
+    }
+}

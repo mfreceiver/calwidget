@@ -78,7 +78,7 @@ object WidgetAgendaLoader {
             noAccount = noAccount,
             openMainIntent = Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),
             quickCreateIntent = quickCreateIntent(ctx, today, null),
-            createTodayIntent = quickCreateIntent(ctx, today, now.atZone(zone).toLocalTime().withSecond(0).withNano(0)),
+            createTodayIntent = quickCreateIntent(ctx, today, null),
             context = ctx,
         )
     }

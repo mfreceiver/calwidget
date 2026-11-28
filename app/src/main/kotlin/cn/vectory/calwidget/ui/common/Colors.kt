@@ -10,7 +10,7 @@ object CalendarColors {
     fun parse(hex: String?): Color {
         val text = hex?.trim()?.removePrefix("#") ?: return Color(DEFAULT_ARGB)
         val argb = when (text.length) {
-            6 -> 0xFF000000L or text.toLongOrNull(16)!!
+            6 -> 0xFF000000L or (text.toLongOrNull(16) ?: return Color(DEFAULT_ARGB))
             8 -> text.toLongOrNull(16) ?: return Color(DEFAULT_ARGB)
             else -> return Color(DEFAULT_ARGB)
         }

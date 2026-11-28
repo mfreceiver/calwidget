@@ -2,16 +2,19 @@ package cn.vectory.calwidget.ui.calendar
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -22,30 +25,34 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import cn.vectory.calwidget.core.domain.OverlapLayout
 import cn.vectory.calwidget.core.ical.EventSchedule
 import cn.vectory.calwidget.core.ical.Occurrence
 import cn.vectory.calwidget.ui.common.CalendarColors
 import cn.vectory.calwidget.ui.common.EventText
+import cn.vectory.calwidget.ui.theme.CalInsetDivider
+import cn.vectory.calwidget.ui.theme.CalWidgetColors
+import cn.vectory.calwidget.ui.theme.calEventTonalStyle
 import kotlinx.coroutines.flow.drop
 import java.time.DayOfWeek
 import java.time.Instant
@@ -53,16 +60,15 @@ import java.time.LocalDate
 import java.time.LocalTime
 import java.time.ZoneId
 import java.time.temporal.ChronoUnit
+import java.time.temporal.TemporalAdjusters
 import kotlin.math.roundToInt
 
-/** 翻页基准日期：页码 = 与基准日期的天数差（时间线视图）/ 月数差（月视图）。 */
+/** 翻页基准日期：时间线按视图天数翻页，月视图每次翻一个月。 */
 internal object PagerEpoch {
     val DATE: LocalDate = LocalDate.of(2024, 1, 1)
     const val TIMELINE_PAGES = 366 * 40
     const val MONTH_PAGES = 12 * 40
 
-    fun pageFor(date: LocalDate): Int = ChronoUnit.DAYS.between(DATE, date).toInt().coerceIn(0, TIMELINE_PAGES - 1)
-    fun dateFor(page: Int): LocalDate = DATE.plusDays(page.toLong())
     fun pageForMonth(firstDay: LocalDate): Int = ChronoUnit.MONTHS.between(DATE.withDayOfMonth(1), firstDay.withDayOfMonth(1)).toInt().coerceIn(0, MONTH_PAGES - 1)
     fun monthFor(page: Int): LocalDate = DATE.withDayOfMonth(1).plusMonths(page.toLong())
 }
@@ -85,28 +91,53 @@ internal fun TimelinePager(
     onSettled: (LocalDate) -> Unit,
     callbacks: TimelineCallbacks,
     modifier: Modifier = Modifier,
+    showLunar: Boolean = state.showLunar,
 ) {
-    val start = remember { state.anchorDate }
-    val initialPage = remember { PagerEpoch.pageFor(start) }
-    val pagerState = rememberPagerState(initialPage = initialPage, pageCount = { PagerEpoch.TIMELINE_PAGES })
+    val pageDays = state.mode.days.coerceAtLeast(1)
+    val weekStart = state.weekStartDay()
+    val epoch = remember(state.mode, weekStart) {
+        when (state.mode) {
+            CalendarViewMode.WEEK -> PagerEpoch.DATE.with(TemporalAdjusters.previousOrSame(weekStart))
+            CalendarViewMode.THREE_DAY -> {
+                val offset = ChronoUnit.DAYS.between(PagerEpoch.DATE, state.anchorDate)
+                PagerEpoch.DATE.plusDays(Math.floorMod(offset, pageDays.toLong()))
+            }
+            else -> PagerEpoch.DATE
+        }
+    }
+    val pageCount = (PagerEpoch.TIMELINE_PAGES + pageDays - 1) / pageDays
+    fun pageFor(date: LocalDate): Int =
+        Math.floorDiv(ChronoUnit.DAYS.between(epoch, date), pageDays.toLong())
+            .coerceIn(0L, pageCount.toLong() - 1)
+            .toInt()
+    fun dateFor(page: Int): LocalDate = epoch.plusDays(page.toLong() * pageDays)
+
+    val pagerState = rememberPagerState(initialPage = pageFor(state.anchorDate), pageCount = { pageCount })
     LaunchedEffect(pagerState) {
-        snapshotFlow { pagerState.settledPage }.drop(1).collect { onSettled(PagerEpoch.dateFor(it)) }
+        snapshotFlow { pagerState.settledPage }.drop(1).collect { onSettled(dateFor(it)) }
     }
     LaunchedEffect(jump) {
-        if (jump != null && jump != PagerEpoch.dateFor(pagerState.currentPage)) {
-            pagerState.scrollToPage(PagerEpoch.pageFor(jump))
+        if (jump != null) {
+            val page = pageFor(jump)
+            if (page != pagerState.settledPage) pagerState.scrollToPage(page)
+            onJumpConsumed()
         }
-        if (jump != null) onJumpConsumed()
     }
     HorizontalPager(state = pagerState, beyondViewportPageCount = 1, key = { it }, modifier = modifier) { page ->
-        val pageDate = PagerEpoch.dateFor(page)
-        val dates = datesFor(pageDate, state.mode, state.weekStartDay())
-        TimelineView(dates = dates, items = state.items, zone = zone, callbacks = callbacks, colorOf = { id -> state.calendarById(id)?.effectiveColor ?: CalendarColors.DEFAULT_HEX_TEXT }, modifier = Modifier.fillMaxSize())
+        TimelineView(
+            dates = datesFor(dateFor(page), state.mode, weekStart),
+            items = state.items,
+            zone = zone,
+            callbacks = callbacks,
+            colorOf = { id -> state.calendarById(id)?.effectiveColor ?: CalendarColors.DEFAULT_HEX_TEXT },
+            modifier = Modifier.fillMaxSize(),
+            showLunar = showLunar,
+        )
     }
 }
 
 internal fun datesFor(pageDate: LocalDate, mode: CalendarViewMode, weekStart: DayOfWeek): List<LocalDate> {
-    val start = if (mode == CalendarViewMode.WEEK) pageDate.with(java.time.temporal.TemporalAdjusters.previousOrSame(weekStart)) else pageDate
+    val start = if (mode == CalendarViewMode.WEEK) pageDate.with(TemporalAdjusters.previousOrSame(weekStart)) else pageDate
     return List(mode.days.coerceAtLeast(1)) { start.plusDays(it.toLong()) }
 }
 
@@ -125,8 +156,8 @@ internal fun TimelineView(
     callbacks: TimelineCallbacks,
     colorOf: (calendarId: String) -> String,
     modifier: Modifier = Modifier,
+    showLunar: Boolean = true,
 ) {
-    val today = LocalDate.now(zone)
     val now = remember { mutableStateOf(Instant.now()) }
     LaunchedEffect(dates) {
         while (true) {
@@ -134,6 +165,7 @@ internal fun TimelineView(
             kotlinx.coroutines.delay(60_000)
         }
     }
+    val today = now.value.atZone(zone).toLocalDate()
     val scroll = rememberScrollState()
     val density = LocalDensity.current
     LaunchedEffect(dates, density) {
@@ -141,40 +173,24 @@ internal fun TimelineView(
         val targetMin = (nowMin - 60).coerceAtLeast(0)
         scroll.scrollTo(with(density) { (HOUR_HEIGHT * (targetMin.toFloat() / 60f)).toPx() }.roundToInt())
     }
-    val perDay = dates.associateWith { d -> items.filter { it.occurrence.coversDate(d, zone) } }
-    val allDayRows = perDay.values.maxOfOrNull { list -> list.count { it.occurrence.allDay } }?.coerceAtMost(3) ?: 0
+    val perDay = remember(dates, items, zone) {
+        dates.associateWith { day -> items.filter { it.occurrence.coversDate(day, zone) } }
+    }
     val hourHeightPx = with(density) { HOUR_HEIGHT.toPx() }
 
     Column(modifier) {
-        // 固定头部：日期 + 全天区
-        Row(Modifier.fillMaxWidth()) {
-            Spacer(Modifier.width(GUTTER_WIDTH))
-            dates.forEach { d ->
-                Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
-                    DayHeader(d, d == today)
-                    val allDay = perDay[d]!!.filter { it.occurrence.allDay }
-                    allDay.take(3).forEach { s ->
-                        val color = CalendarColors.parse(colorOf(s.event.calendarId))
-                        AllDayChip(color, s.event.summary, Modifier.padding(horizontal = 2.dp, vertical = 1.dp).fillMaxWidth()) {
-                            callbacks.onOpenDetail(s.event.id, s.occurrence.start.toEpochMilli())
-                        }
-                    }
-                    if (allDay.size > 3) Text("+${allDay.size - 3}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    repeat(allDayRows - allDay.take(3).size.coerceAtMost(3)) { Spacer(Modifier.height(22.dp)) }
-                }
-            }
-        }
-        // 可滚动时间线
-        Box(Modifier.fillMaxWidth().weight(1f).verticalScroll(scroll)) {
+        TimelineHeader(dates, perDay, today, showLunar, zone, colorOf, callbacks.onOpenDetail)
+        Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(scroll)) {
             Row(Modifier.fillMaxWidth().height(HOUR_HEIGHT * 24)) {
                 TimeGutter()
                 dates.forEach { d ->
                     DayColumn(
                         date = d,
-                        segments = segmentsFor(perDay[d]!!, d, zone),
+                        segments = segmentsFor(perDay.getValue(d), d, zone),
                         isToday = d == today,
                         nowMinute = if (d == today) minutesOfDay(now.value, zone) else null,
                         hourHeightPx = hourHeightPx,
+                        zone = zone,
                         colorOf = colorOf,
                         onEmptyTap = { min -> callbacks.onCreateAt(d, LocalTime.of(min / 60, min % 60)) },
                         onOpenDetail = callbacks.onOpenDetail,
@@ -182,19 +198,20 @@ internal fun TimelineView(
                     )
                 }
             }
+            Spacer(Modifier.height(80.dp))
         }
     }
 }
 
 private fun segmentsFor(list: List<EventSchedule.Scheduled>, day: LocalDate, zone: ZoneId): List<Segment> {
-    val dayStart = day.atStartOfDay(zone)
-    val dayEnd = day.plusDays(1).atStartOfDay(zone)
+    val dayStart = day.atStartOfDay(zone).toInstant()
+    val dayEnd = day.plusDays(1).atStartOfDay(zone).toInstant()
     return list.filter { !it.occurrence.allDay }.mapNotNull { s ->
-        val start = maxOf(s.occurrence.start, dayStart.toInstant())
-        val end = minOf(s.occurrence.end, dayEnd.toInstant())
+        val start = maxOf(s.occurrence.start, dayStart)
+        val end = minOf(s.occurrence.end, dayEnd)
         if (end <= start) return@mapNotNull null
-        val startMin = java.time.Duration.between(dayStart.toInstant(), start).toMinutes().toInt()
-        val endMin = java.time.Duration.between(dayStart.toInstant(), end).toMinutes().toInt().coerceAtLeast(startMin + 15)
+        val startMin = minutesOfDay(start, zone)
+        val endMin = if (end == dayEnd) MINUTES_PER_DAY else minutesOfDay(end, zone).coerceAtLeast(startMin + 15)
         Segment(s, startMin, endMin.coerceAtMost(MINUTES_PER_DAY))
     }
 }
@@ -212,45 +229,163 @@ internal fun Occurrence.coversDate(date: LocalDate, zone: ZoneId): Boolean {
 }
 
 @Composable
-private fun DayHeader(date: LocalDate, isToday: Boolean) {
-    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp, bottom = 2.dp)) {
+private fun TimelineHeader(
+    dates: List<LocalDate>,
+    perDay: Map<LocalDate, List<EventSchedule.Scheduled>>,
+    today: LocalDate,
+    showLunar: Boolean,
+    zone: ZoneId,
+    colorOf: (calendarId: String) -> String,
+    onOpenDetail: (String, Long?) -> Unit,
+) {
+    val allDayByDate = remember(perDay) {
+        perDay.mapValues { (_, items) -> items.filter { it.occurrence.allDay } }
+    }
+    val maxAllDay = allDayByDate.values.maxOfOrNull { it.size } ?: 0
+    val compact = dates.size > 3
+    Column(Modifier.fillMaxWidth().background(CalWidgetColors.cardContainer)) {
+        Row(Modifier.fillMaxWidth()) {
+            Spacer(Modifier.width(GUTTER_WIDTH))
+            dates.forEach { date ->
+                DayHeader(
+                    date = date,
+                    isToday = date == today,
+                    lunar = if (showLunar && !compact) Lunar.label(date, zone) else null,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+        repeat(maxAllDay.coerceAtMost(3)) { index ->
+            Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
+                Spacer(Modifier.width(GUTTER_WIDTH))
+                dates.forEach { date ->
+                    val scheduled = allDayByDate.getValue(date).getOrNull(index)
+                    Box(Modifier.weight(1f).fillMaxHeight().padding(horizontal = 2.dp, vertical = 1.dp)) {
+                        if (scheduled != null) {
+                            TimelineEventCard(
+                                color = CalendarColors.parse(colorOf(scheduled.event.calendarId)),
+                                title = scheduled.event.summary,
+                                subtitle = if (compact) null else EventText.shortRange(scheduled.occurrence, date, zone),
+                                compact = compact,
+                                titleLines = if (compact) 2 else 1,
+                                modifier = Modifier.fillMaxSize().heightIn(min = 24.dp),
+                                onClick = { onOpenDetail(scheduled.event.id, scheduled.occurrence.start.toEpochMilli()) },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        if (maxAllDay > 3) {
+            Row(Modifier.fillMaxWidth()) {
+                Spacer(Modifier.width(GUTTER_WIDTH))
+                dates.forEach { date ->
+                    Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                        val extra = allDayByDate.getValue(date).size - 3
+                        if (extra > 0) {
+                            Text("+$extra", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+            }
+        }
+        CalInsetDivider()
+    }
+}
+
+@Composable
+private fun DayHeader(date: LocalDate, isToday: Boolean, lunar: String?, modifier: Modifier = Modifier) {
+    val colors = MaterialTheme.colorScheme
+    Column(
+        modifier.padding(top = 4.dp, bottom = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(1.dp),
+    ) {
+        Text(
+            EventText.weekdayShort(date),
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = if (isToday) FontWeight.Bold else FontWeight.Medium,
+            color = when {
+                isToday -> colors.primary
+                date.dayOfWeek.value >= 6 -> CalWidgetColors.weekendTint
+                else -> colors.onSurfaceVariant
+            },
+            maxLines = 1,
+        )
         Box(
-            Modifier.size(28.dp).clip(CircleShape).background(if (isToday) MaterialTheme.colorScheme.primary else androidx.compose.ui.graphics.Color.Transparent),
+            Modifier.size(28.dp).background(if (isToday) colors.primary else Color.Transparent, CircleShape),
             contentAlignment = Alignment.Center,
         ) {
             Text(
                 date.dayOfMonth.toString(),
                 style = MaterialTheme.typography.titleSmall,
-                color = if (isToday) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                color = if (isToday) colors.onPrimary else colors.onSurface,
+                maxLines = 1,
             )
         }
-        Spacer(Modifier.width(4.dp))
-        Text(EventText.weekday(date), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (lunar != null) {
+            Text(
+                lunar,
+                style = MaterialTheme.typography.labelSmall,
+                fontSize = 10.sp,
+                lineHeight = 11.sp,
+                color = colors.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 
 @Composable
-private fun AllDayChip(color: androidx.compose.ui.graphics.Color, title: String, modifier: Modifier, onClick: () -> Unit) {
-    Box(
+private fun TimelineEventCard(
+    color: Color,
+    title: String,
+    subtitle: String?,
+    compact: Boolean,
+    titleLines: Int,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val style = calEventTonalStyle(color)
+    Column(
         modifier
-            .height(20.dp)
-            .clip(RoundedCornerShape(4.dp))
-            .background(color.copy(alpha = 0.22f))
+            .clip(RoundedCornerShape(8.dp))
+            .background(style.container)
+            .drawBehind { drawRect(style.accentBar, size = Size(3.dp.toPx(), size.height)) }
             .clickable(onClick = onClick)
-            .padding(horizontal = 6.dp),
-        contentAlignment = Alignment.CenterStart,
+            .padding(start = 6.dp, end = 3.dp, top = 2.dp, bottom = 2.dp),
+        verticalArrangement = Arrangement.Center,
     ) {
-        Text(title.ifBlank { "(无标题)" }, style = MaterialTheme.typography.labelSmall, color = color, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(
+            title.ifBlank { "(无标题)" },
+            style = if (compact) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium,
+            color = style.titleColor,
+            maxLines = titleLines,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (subtitle != null) {
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.labelSmall,
+                color = style.subtitleColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 
 @Composable
 private fun TimeGutter() {
-    Column(Modifier.width(GUTTER_WIDTH).height(HOUR_HEIGHT * 24)) {
-        repeat(24) { h ->
-            Box(Modifier.fillMaxWidth().height(HOUR_HEIGHT), contentAlignment = Alignment.TopCenter) {
-                if (h > 0) Text("%02d".format(h), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.offset(y = (-8).dp))
-            }
+    Box(Modifier.width(GUTTER_WIDTH).height(HOUR_HEIGHT * 24)) {
+        for (hour in 1..23) {
+            Text(
+                hour.toString().padStart(2, '0'),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.align(Alignment.TopCenter).offset(y = HOUR_HEIGHT * hour - 8.dp),
+            )
         }
     }
 }
@@ -262,94 +397,71 @@ private fun DayColumn(
     isToday: Boolean,
     nowMinute: Int?,
     hourHeightPx: Float,
+    zone: ZoneId,
     colorOf: (calendarId: String) -> String,
     onEmptyTap: (Int) -> Unit,
     onOpenDetail: (String, Long?) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val density = LocalDensity.current
-    val layout = remember(segments) {
+    val gridLine = CalWidgetColors.gridLine
+    val background = if (isToday) CalWidgetColors.todayColumnTint else Color.Transparent
+    val layout = remember(segments, date, zone) {
+        val dayStart = date.atStartOfDay(zone).toInstant()
         val intervals = segments.map { s ->
-            val dayStart = date.atStartOfDay(java.time.ZoneId.systemDefault()).toInstant()
             dayStart.plusSeconds(s.startMin * 60L) to dayStart.plusSeconds(s.endMin * 60L)
         }
-        cn.vectory.calwidget.core.domain.OverlapLayout.assign(intervals)
+        OverlapLayout.assign(intervals)
     }
-    BoxWithConstraints(modifier) {
+    BoxWithConstraints(
+        modifier.background(background).drawBehind {
+            val dividerWidth = 0.5.dp.toPx()
+            drawLine(gridLine.copy(alpha = 0.5f), Offset(dividerWidth / 2, 0f), Offset(dividerWidth / 2, size.height), dividerWidth)
+            for (hour in 1..24) {
+                val y = minOf(hour * hourHeightPx, size.height - dividerWidth / 2)
+                drawLine(gridLine, Offset(0f, y), Offset(size.width, y), dividerWidth)
+            }
+        },
+    ) {
         val dayWidth = maxWidth
-        val maxColumns = layout.maxOfOrNull { it.columns } ?: 1
-        val colWidth = dayWidth / maxColumns
         // 空白点击：放在最底层，事件块在上层自行消费点击
         Box(
             Modifier
                 .fillMaxSize()
-                .pointerInput(date) {
+                .pointerInput(date, hourHeightPx, onEmptyTap) {
                     detectTapGestures { offset: Offset ->
                         val min = (offset.y / hourHeightPx * 60f).toInt().coerceIn(0, MINUTES_PER_DAY - 1)
                         onEmptyTap(min / 30 * 30)
                     }
                 },
         )
-        // 小时线
-        repeat(25) { h ->
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .height(1.dp)
-                    .offset(y = with(density) { (hourHeightPx * h).toDp() })
-                    .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
-            )
-        }
-        Box(
-            Modifier
-                .fillMaxWidth()
-                .height(1.dp)
-                .background(MaterialTheme.colorScheme.outlineVariant)
-                .offset(y = with(density) { hourHeightPx.toDp() }),
-        )
-        // 事件块
-        segments.forEachIndexed { index, s ->
+        segments.forEachIndexed { index, segment ->
             val slot = layout[index]
-            // 分钟 → 像素：hourHeightPx 对应 60 分钟（曾误用 /1440 导致事件块贴顶）
-            val topDp = with(density) { (hourHeightPx * s.startMin / 60f).toDp() }
-            val heightDp = with(density) { (hourHeightPx * (s.endMin - s.startMin) / 60f).toDp() }.coerceAtLeast(22.dp)
-            val color = CalendarColors.parse(colorOf(s.item.event.calendarId))
-            // colWidth 已按簇的最大列数均分；这里不再除以 columns（曾误除导致列宽变成 1/9）
-            val offX = with(density) { (colWidth.toPx() * slot.column).toDp() }
-            val widthDp = with(density) { (colWidth.toPx() * slot.span.coerceAtLeast(1)).toDp() } - 2.dp
-            Box(
-                Modifier
-                    .offset(x = offX + 1.dp, y = topDp)
-                    .width(widthDp)
-                    .height(heightDp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(color)
-                    .clickable { onOpenDetail(s.item.event.id, s.item.occurrence.start.toEpochMilli()) }
-                    .padding(horizontal = 4.dp, vertical = 2.dp),
-            ) {
-                // 窄列（周视图）不显示时间、标题小字号多行；宽列（单日/三天）显示时间 + 标题
-                val narrow = dayWidth < 80.dp
-                Column {
-                    if (heightDp > 36.dp && !narrow) {
-                        Text(EventText.time(s.item.occurrence.start.atZone(ZoneId.systemDefault()).toLocalTime()), style = MaterialTheme.typography.labelSmall, color = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.9f), maxLines = 1)
-                    }
-                    Text(
-                        s.item.event.summary.ifBlank { "(无标题)" },
-                        style = if (narrow) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium,
-                        color = androidx.compose.ui.graphics.Color.White,
-                        maxLines = when {
-                            narrow -> if (heightDp > 36.dp) 3 else 2
-                            heightDp > 36.dp -> 2
-                            else -> 1
-                        },
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
+            val colWidth = dayWidth / slot.columns
+            val top = HOUR_HEIGHT * (segment.startMin / 60f)
+            val segmentHeight = HOUR_HEIGHT * ((segment.endMin - segment.startMin) / 60f)
+            val height = segmentHeight.coerceAtLeast(22.dp).coerceAtMost(HOUR_HEIGHT * 24 - top)
+            val width = (colWidth * slot.span - 2.dp).coerceAtLeast(0.dp)
+            val compact = width < 64.dp
+            TimelineEventCard(
+                color = CalendarColors.parse(colorOf(segment.item.event.calendarId)),
+                title = segment.item.event.summary,
+                subtitle = if (!compact && height >= 36.dp) EventText.time(segment.item.occurrence.start, zone) else null,
+                compact = compact,
+                titleLines = when {
+                    height < 36.dp || (!compact && height < 54.dp) -> 1
+                    compact && height >= 52.dp -> 3
+                    else -> 2
+                },
+                modifier = Modifier
+                    .offset(x = colWidth * slot.column + 1.dp, y = top)
+                    .width(width)
+                    .height(height),
+                onClick = { onOpenDetail(segment.item.event.id, segment.item.occurrence.start.toEpochMilli()) },
+            )
         }
         // 当前时间线
         if (isToday && nowMinute != null) {
-            val yDp = with(density) { (hourHeightPx * nowMinute / 60f).toDp() }
+            val yDp = HOUR_HEIGHT * (nowMinute / 60f)
             Box(Modifier.fillMaxWidth().height(2.dp).offset(y = yDp).background(MaterialTheme.colorScheme.error))
             Box(Modifier.offset(x = (-3).dp, y = yDp - 3.dp).size(8.dp).clip(CircleShape).background(MaterialTheme.colorScheme.error))
         }

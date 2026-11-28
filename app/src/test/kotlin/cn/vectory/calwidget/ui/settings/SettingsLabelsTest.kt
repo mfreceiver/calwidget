@@ -1,6 +1,8 @@
 package cn.vectory.calwidget.ui.settings
 
 import cn.vectory.calwidget.core.model.ThemeMode
+import cn.vectory.calwidget.core.model.WeekStart
+import cn.vectory.calwidget.ui.common.PermissionStatus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -14,6 +16,21 @@ class SettingsLabelsTest {
         assertEquals("跟随系统", themeLabel(ThemeMode.SYSTEM))
         assertEquals("浅色", themeLabel(ThemeMode.LIGHT))
         assertEquals("深色", themeLabel(ThemeMode.DARK))
+    }
+
+    @Test
+    fun `周起始文案与动态取色默认状态`() {
+        assertEquals("周一", weekStartLabel(WeekStart.MONDAY))
+        assertEquals("周日", weekStartLabel(WeekStart.SUNDAY))
+        assertFalse(ViewUiState().settings.dynamicColor)
+    }
+
+    @Test
+    fun `电池放行文案独立于通知权限和系统类型`() {
+        val status = PermissionStatus(notifications = true, batteryWhitelist = false, miui = true)
+        assertEquals("默认尽力准时触发；若息屏延迟可放宽省电限制", status.batteryOptimizationSummary)
+        assertEquals("已放宽省电限制", status.copy(batteryWhitelist = true).batteryOptimizationSummary)
+        assertEquals(status.batteryOptimizationSummary, status.copy(notifications = false, miui = false).batteryOptimizationSummary)
     }
 
     private fun item(remoteUrl: String, displayName: String, visible: Boolean = true, localReadonly: Boolean = false, remoteReadonly: Boolean = false) =

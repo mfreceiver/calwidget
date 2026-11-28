@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:tools="http://schemas.android.com/tools">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <!-- CalDAV 双向同步（release_assert_apk.sh 要求必须声明） -->
     <uses-permission android:name="android.permission.INTERNET" />
@@ -9,10 +8,9 @@
 
     <!-- M6：本地提醒与挂件 -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
-    <uses-permission android:name="android.permission.USE_EXACT_ALARM" tools:node="remove" />
 
     <!--
       M0：仅声明启动 Activity 所需最小内容。
@@ -92,7 +90,7 @@
             android:name=".reminder.ReminderReceiver"
             android:exported="false" />
 
-        <!-- 开机 / 时间·时区变化 / 精确闹钟权限变化 / 应用更新 -->
+        <!-- 开机 / 时间·时区变化 / 应用更新 -->
         <receiver
             android:name=".reminder.BootAndTimeReceiver"
             android:exported="true">
@@ -102,7 +100,6 @@
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
                 <action android:name="android.intent.action.TIME_SET" />
                 <action android:name="android.intent.action.TIMEZONE_CHANGED" />
-                <action android:name="android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED" />
             </intent-filter>
         </receiver>
     </application>

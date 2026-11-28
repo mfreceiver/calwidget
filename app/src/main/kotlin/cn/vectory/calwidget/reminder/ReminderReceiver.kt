@@ -1,7 +1,6 @@
 package cn.vectory.calwidget.reminder
 
 import android.Manifest
-import android.app.AlarmManager
 import android.app.PendingIntent
 import android.util.Log
 import android.content.BroadcastReceiver
@@ -9,7 +8,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import androidx.core.net.toUri
-import android.os.Build
 import androidx.core.app.NotificationChannelCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -90,7 +88,6 @@ class ReminderReceiver : BroadcastReceiver() {
 
     /** 仅本地闹钟，不改变已触发记录。 */
     fun scheduleSnooze(ctx: Context, eventId: String, occ: Instant?) {
-        val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
         val at = System.currentTimeMillis() + Duration.ofMinutes(ReminderOptions.SNOOZE_MINUTES.toLong()).toMillis()
         val pi = PendingIntent.getBroadcast(
             ctx, REQ_SNOOZE_FIRE,
@@ -100,8 +97,7 @@ class ReminderReceiver : BroadcastReceiver() {
                 .apply { occ?.let { putExtra(EXTRA_OCCURRENCE_START, it.toEpochMilli()) } },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        if (ReminderScheduler.canScheduleExact(ctx)) am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
-        else am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
+        ReminderScheduler.scheduleExactOrBestEffort(ctx, at, pi)
     }
 
     private suspend fun notify(ctx: Context, eventId: String, occ: Instant?, key: String?, minutes: Int?) {

@@ -17,13 +17,28 @@ object DraftHandoff {
         val calendarId: String?,
         val date: LocalDate?,
         val time: LocalTime?,
+        val allDay: Boolean = false,
+        /** 编辑器中的结束日期；全天使用包含最后一天的日期。 */
+        val endDate: LocalDate? = null,
+        val endTime: LocalTime? = null,
     )
 
     @Volatile
     var pending: Pending? = null
 
-    fun put(draft: EventDraft?, title: String, calendarId: String?, date: LocalDate?, time: LocalTime?) {
-        pending = Pending(draft, title, calendarId, date, time)
+    fun put(
+        draft: EventDraft?,
+        title: String,
+        calendarId: String?,
+        date: LocalDate?,
+        time: LocalTime?,
+        allDay: Boolean = false,
+        endDate: LocalDate? = null,
+        endTime: LocalTime? = null,
+    ) = put(Pending(draft, title, calendarId, date, time, allDay, endDate, endTime))
+
+    fun put(value: Pending) {
+        pending = value
     }
 
     fun take(): Pending? = pending.also { pending = null }

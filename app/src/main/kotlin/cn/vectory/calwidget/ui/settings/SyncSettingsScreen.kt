@@ -1,15 +1,14 @@
 package cn.vectory.calwidget.ui.settings
 
-import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -51,29 +50,35 @@ fun SyncSettingsScreen(
     SettingsScaffold(title = "同步", onBack = onBack, modifier = modifier, snackbarHostState = snackbarHostState) {
         SyncStatusCard(state = state, onOpenConflicts = onOpenConflicts)
         state.latestReport?.let { report ->
-            SettingsHint(
-                text = "最近一次手动同步：${SyncReportSummary.format(report)}",
-                color = if (report.hasProblems) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        if (state.isSyncing) {
-            SettingsProgress(visible = true)
-            SettingsHint("正在同步…")
-        }
-        if (!state.hasAccount) {
-            SettingsHint("请先配置账户")
-            Button(onClick = onOpenAccount, modifier = Modifier.padding(horizontal = 16.dp)) { Text("前往账户设置") }
-        }
-        SettingsButtonRow {
-            Button(onClick = { viewModel.syncNow(forceFullPull = false) }, enabled = state.hasAccount && !state.isSyncing) {
-                Text("立即同步")
+            SettingsCardGroup(contentPadding = PaddingValues(vertical = 8.dp)) {
+                SettingsSectionHeader("最近一次手动同步")
+                SettingsHint(
+                    text = SyncReportSummary.format(report),
+                    color = if (report.hasProblems) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
-            OutlinedButton(
-                onClick = { confirmFullResync = true },
-                enabled = state.hasAccount && !state.isSyncing,
-            ) { Text("全量重同步") }
         }
-        SettingsHint("同步每小时在后台自动进行一次，也可以在这里手动触发。")
+        SettingsCardGroup(contentPadding = PaddingValues(bottom = 8.dp)) {
+            SettingsSectionHeader("同步操作")
+            if (state.isSyncing) {
+                SettingsProgress(visible = true)
+                SettingsHint("正在同步…")
+            }
+            if (!state.hasAccount) {
+                SettingsHint("请先配置账户")
+                SettingsButtonRow { Button(onClick = onOpenAccount) { Text("前往账户设置") } }
+            }
+            SettingsButtonRow {
+                Button(onClick = { viewModel.syncNow(forceFullPull = false) }, enabled = state.hasAccount && !state.isSyncing) {
+                    Text("立即同步")
+                }
+                OutlinedButton(
+                    onClick = { confirmFullResync = true },
+                    enabled = state.hasAccount && !state.isSyncing,
+                ) { Text("全量重同步") }
+            }
+            SettingsHint("同步每小时在后台自动进行一次，也可以在这里手动触发。")
+        }
     }
 
     if (confirmFullResync) {
@@ -106,44 +111,36 @@ fun SyncSettingsScreen(
 /** 状态卡片：上次同步时间 / 问题描述 / 待上传数 / 冲突数与入口。 */
 @Composable
 private fun SyncStatusCard(state: SyncUiState, onOpenConflicts: (eventId: String) -> Unit) {
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 8.dp),
-        shape = MaterialTheme.shapes.medium,
-        color = MaterialTheme.colorScheme.surfaceVariant,
+    SettingsCardGroup(contentPadding = PaddingValues(vertical = 8.dp)) {
+        SettingsSectionHeader(
+            state.lastSyncAtMs?.let { "上次同步：${SyncReportSummary.formatSyncTime(it, zone = java.time.ZoneId.systemDefault())}" }
+                ?: "尚未同步",
+        )
+        if (state.lastSyncHadProblems) {
+            SettingsHint("上次同步存在问题", color = MaterialTheme.colorScheme.error)
+        }
+        SettingsHint("待上传 ${state.pendingCount} 项")
+        if (state.conflicts.isEmpty()) SettingsHint("没有冲突")
+    }
+    val conflictId = state.firstConflictId ?: return
+    SettingsCardGroup(
+        containerColor = MaterialTheme.colorScheme.errorContainer,
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
     ) {
-        Column(modifier = Modifier.padding(16.dp)) {
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Text(
-                text = state.lastSyncAtMs?.let { "上次同步：${SyncReportSummary.formatSyncTime(it, zone = java.time.ZoneId.systemDefault())}" }
-                    ?: "尚未同步",
+                text = "${state.conflicts.size} 个冲突",
                 style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+                modifier = Modifier.weight(1f),
             )
-            if (state.lastSyncHadProblems) {
-                Text(
-                    text = "上次同步存在问题",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.error,
-                    modifier = Modifier.padding(top = 4.dp),
-                )
-            }
-            Text(
-                text = "待上传 ${state.pendingCount} 项",
-                style = MaterialTheme.typography.bodyMedium,
-                modifier = Modifier.padding(top = 4.dp),
-            )
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                if (state.conflicts.isEmpty()) {
-                    Text(text = "没有冲突", style = MaterialTheme.typography.bodyMedium)
-                } else {
-                    Text(
-                        text = "${state.conflicts.size} 个冲突",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                    TextButton(onClick = { state.firstConflictId?.let(onOpenConflicts) }) { Text("查看冲突") }
-                }
-            }
+            TextButton(
+                onClick = { onOpenConflicts(conflictId) },
+                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onErrorContainer),
+            ) { Text("查看冲突") }
         }
     }
 }

@@ -29,6 +29,7 @@ class SettingsCodecTest {
             showLunar = false,
             weekStart = WeekStart.SUNDAY,
             themeMode = ThemeMode.DARK,
+            dynamicColor = true,
         )
         val prefs = mutablePreferencesOf()
         SettingsCodec.encode(prefs, settings)

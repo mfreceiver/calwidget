@@ -3,5 +3,5 @@
     <!-- 品牌主色 #2F6BFF：Compose 侧见 ui/theme/Theme.kt 的 BrandPrimary，改色时两处同步 -->
     <color name="ic_launcher_background">#2F6BFF</color>
     <color name="splash_background">#2F6BFF</color>
-    <color name="window_background">#FFFFFF</color>
+    <color name="window_background">#F6F8FC</color>
 </resources>

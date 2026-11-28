@@ -62,6 +62,7 @@ object SettingsCodec {
     private val KEY_SHOW_LUNAR = booleanPreferencesKey("show_lunar")
     private val KEY_WEEK_START = stringPreferencesKey("week_start")
     private val KEY_THEME = stringPreferencesKey("theme")
+    private val KEY_DYNAMIC_COLOR = booleanPreferencesKey("dynamic_color")
     val KEY_LAST_SYNC_MS = longPreferencesKey("last_sync_ms")
     val KEY_LAST_SYNC_PROBLEMS = booleanPreferencesKey("last_sync_problems")
 
@@ -83,6 +84,7 @@ object SettingsCodec {
             showLunar = prefs[KEY_SHOW_LUNAR] ?: true,
             weekStart = WeekStart.fromStorageKey(prefs[KEY_WEEK_START]),
             themeMode = ThemeMode.fromStorageKey(prefs[KEY_THEME]),
+            dynamicColor = prefs[KEY_DYNAMIC_COLOR] ?: false,
         )
     }
 
@@ -95,6 +97,7 @@ object SettingsCodec {
         prefs[KEY_SHOW_LUNAR] = settings.showLunar
         prefs[KEY_WEEK_START] = settings.weekStart.storageKey
         prefs[KEY_THEME] = settings.themeMode.storageKey
+        prefs[KEY_DYNAMIC_COLOR] = settings.dynamicColor
     }
 
     /** 定时提醒：`none` / `on_time` / `minutes:N`。 */

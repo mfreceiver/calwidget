@@ -22,7 +22,7 @@ data class ViewUiState(
     val message: String? = null,
 )
 
-/** 视图页：显示农历 / 每周开始于 / 主题。全部即时持久化。 */
+/** 日历显示和外观设置即时持久化。 */
 @HiltViewModel
 class ViewSettingsViewModel @Inject constructor(
     private val settingsRepository: SettingsRepository,
@@ -39,6 +39,8 @@ class ViewSettingsViewModel @Inject constructor(
     fun setWeekStart(weekStart: WeekStart) = update { it.copy(weekStart = weekStart) }
 
     fun setThemeMode(themeMode: ThemeMode) = update { it.copy(themeMode = themeMode) }
+
+    fun setDynamicColor(enabled: Boolean) = update { it.copy(dynamicColor = enabled) }
 
     fun messageShown() {
         message.update { null }

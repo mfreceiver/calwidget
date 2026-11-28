@@ -10,20 +10,23 @@ import cn.vectory.calwidget.core.domain.QuickTimeInputParser
 import cn.vectory.calwidget.core.model.Calendar
 import cn.vectory.calwidget.core.model.EventDraft
 import cn.vectory.calwidget.core.model.EventTiming
-import cn.vectory.calwidget.core.model.ReminderSpec
 import cn.vectory.calwidget.core.model.ReminderOptions
+import cn.vectory.calwidget.core.model.ReminderSpec
 import cn.vectory.calwidget.core.storage.CalendarRepository
 import cn.vectory.calwidget.core.storage.EventRepository
 import cn.vectory.calwidget.data.settings.SettingsRepository
 import cn.vectory.calwidget.di.AppGraph
+import cn.vectory.calwidget.ui.editor.DraftHandoff
 import cn.vectory.calwidget.ui.navigation.Routes
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.ZoneId
@@ -39,7 +42,9 @@ data class QuickCreateUiState(
     val allDayDuration: AllDayDurationOption,
     val calendars: List<Calendar> = emptyList(),
     val selectedCalendarId: String? = null,
-    val keypad: QuickTimeInputParser? = null,
+    val timeParser: QuickTimeInputParser = QuickTimeInputParser(time),
+    val keypadActive: Boolean = true,
+    val initialFocusTitle: Boolean = false,
     val error: String? = null,
     val saving: Boolean = false,
     val defaultTimedReminderMinutes: Int? = ReminderOptions.DEFAULT_TIMED_MINUTES,
@@ -47,11 +52,39 @@ data class QuickCreateUiState(
 ) {
     val candidates: List<Calendar> get() = calendars
     val selectedCalendar: Calendar? get() = candidates.firstOrNull { it.id == selectedCalendarId }
-    val canSave: Boolean get() = !loading && !saving && title.isNotBlank() && selectedCalendar != null && keypad == null
-    val startDate: LocalDate get() = date
+    val canSave: Boolean get() = !loading && !saving && title.isNotBlank() && selectedCalendar != null
     val startDateTime get() = date.atTime(time).atZone(ZoneId.systemDefault())
     val endDateTime get() = startDateTime.plus(duration.duration)
-    val endLabel: String? get() = QuickCreateDefaults.crossingMidnightLabel(startDateTime, endDateTime)
+    fun withKeypadInput(next: QuickTimeInputParser): QuickCreateUiState = copy(
+        timeParser = next,
+        time = next.currentTime ?: if (next == QuickTimeInputParser(next.prefilled)) next.prefilled else time,
+        error = null,
+    )
+
+    fun handoff(draft: EventDraft?): DraftHandoff.Pending = DraftHandoff.Pending(
+        draft = draft,
+        title = title,
+        calendarId = selectedCalendarId,
+        date = date,
+        time = time,
+        allDay = allDay,
+        endDate = if (allDay) date.plusDays(allDayDuration.days - 1) else endDateTime.toLocalDate(),
+        endTime = endDateTime.toLocalTime(),
+    )
+
+    companion object {
+        internal fun initial(timeArg: String?, date: LocalDate, time: LocalTime): QuickCreateUiState {
+            val focusTitle = !timeArg.isNullOrBlank()
+            return QuickCreateUiState(
+                date = date,
+                time = time,
+                duration = QuickDurationOption.DEFAULT,
+                allDayDuration = AllDayDurationOption.DEFAULT,
+                keypadActive = !focusTitle,
+                initialFocusTitle = focusTitle,
+            )
+        }
+    }
 }
 
 /**
@@ -69,20 +102,22 @@ class QuickCreateViewModel @Inject constructor(
     private val timeArg: String? = savedStateHandle.get<String>(Routes.ARG_TIME)
     private val calendarArg: String? = savedStateHandle.get<String>(Routes.ARG_CALENDAR_ID)
 
-    private val _state = MutableStateFlow(QuickCreateUiState(date = LocalDate.now(zone), time = LocalTime.of(9, 0), duration = QuickDurationOption.DEFAULT, allDayDuration = AllDayDurationOption.DEFAULT))
+    private val _state = MutableStateFlow(
+        QuickCreateUiState.initial(timeArg, LocalDate.now(zone), QuickCreateDefaults.AFTER_HOURS_START),
+    )
     val state: StateFlow<QuickCreateUiState> = _state.asStateFlow()
     val saved = MutableStateFlow<String?>(null)
 
     init {
         viewModelScope.launch {
             val prefs = settings.settings.first()
-            val all = calendars.list()
+            val all = withContext(Dispatchers.IO) { calendars.list() }
             val editable = all.filter { it.isEditable }
             val now = LocalDate.now(zone)
             val date = dateArg?.let { runCatching { LocalDate.parse(it) }.getOrNull() } ?: now
-            val fromCell = dateArg != null && timeArg != null
-            val start = if (fromCell) {
-                QuickCreateDefaults.fromCell(date, runCatching { LocalTime.parse(timeArg!!) }.getOrDefault(LocalTime.of(9, 0)), zone)
+            val presetTime = timeArg?.let { runCatching { LocalTime.parse(it) }.getOrNull() }
+            val start = if (presetTime != null) {
+                QuickCreateDefaults.fromCell(date, presetTime, zone)
             } else {
                 // 「+」入口：下一个半点（23:30 之后 → 次日 09:00）；若指定了其它日期，则沿用今天的时刻
                 val computed = QuickCreateDefaults.nextStartTime(java.time.ZonedDateTime.now(zone))
@@ -95,6 +130,7 @@ class QuickCreateViewModel @Inject constructor(
                     loading = false,
                     date = start.toLocalDate(),
                     time = start.toLocalTime(),
+                    timeParser = QuickTimeInputParser(start.toLocalTime()),
                     duration = prefs.defaultDuration,
                     allDayDuration = prefs.defaultAllDayDuration,
                     calendars = editable,
@@ -107,21 +143,16 @@ class QuickCreateViewModel @Inject constructor(
     }
 
     fun onTitleChange(value: String) = _state.update { it.copy(title = value, error = null) }
-    fun onAllDayChange(value: Boolean) = _state.update { it.copy(allDay = value, keypad = null, error = null) }
+    fun onAllDayChange(value: Boolean) = _state.update { it.copy(allDay = value, error = null) }
     fun onDateChange(value: LocalDate) = _state.update { it.copy(date = value, error = null) }
     fun onDurationChange(value: QuickDurationOption) = _state.update { it.copy(duration = value) }
     fun onAllDayDurationChange(value: AllDayDurationOption) = _state.update { it.copy(allDayDuration = value) }
     fun onCalendarChange(id: String) = _state.update { it.copy(selectedCalendarId = id, error = null) }
 
-    fun openKeypad() = _state.update { it.copy(keypad = QuickTimeInputParser(it.time)) }
-    fun onKeypadChange(parser: QuickTimeInputParser) = _state.update { it.copy(keypad = parser) }
-    fun closeKeypad() = _state.update { it.copy(keypad = null) }
-    fun confirmKeypad(time: LocalTime) = _state.update { it.copy(keypad = null, time = time, error = null) }
+    fun setKeypadActive(active: Boolean) = _state.update { it.copy(keypadActive = active) }
+    fun onKeypadChange(next: QuickTimeInputParser) = _state.update { it.withKeypadInput(next) }
 
-    fun draft(): EventDraft? {
-        val s = _state.value
-        val summary = s.title.trim()
-        if (summary.isBlank()) return null
+    private fun buildDraft(s: QuickCreateUiState, summary: String): EventDraft {
         val timing = if (s.allDay) {
             EventTiming.AllDay(s.date, s.date.plusDays(s.allDayDuration.days))
         } else {
@@ -133,7 +164,20 @@ class QuickCreateViewModel @Inject constructor(
 
     fun save() {
         val s = _state.value
-        val draft = draft() ?: run { _state.update { it.copy(error = "请输入标题") }; return }
+        if (s.loading || s.saving || saved.value != null) return
+        if (!s.allDay) {
+            val confirmation = s.timeParser.confirm()
+            if (confirmation is QuickTimeInputParser.Confirm.Incomplete) {
+                _state.update { it.copy(error = confirmation.message, keypadActive = true) }
+                return
+            }
+        }
+        val summary = s.title.trim()
+        if (summary.isBlank()) {
+            _state.update { it.copy(error = "请输入标题") }
+            return
+        }
+        val draft = buildDraft(s, summary)
         val calendar = s.selectedCalendar ?: run { _state.update { it.copy(error = "当前没有可编辑的日历") }; return }
         _state.update { it.copy(saving = true, error = null) }
         viewModelScope.launch {
@@ -148,10 +192,11 @@ class QuickCreateViewModel @Inject constructor(
     }
 
     /** 切换到完整模式：暂存草稿，由导航目标（FullEditorViewModel）读取。 */
-    fun switchToFullMode(): EventDraft? {
+    fun switchToFullMode(): EventDraft {
         val s = _state.value
-        val draft = if (s.title.isBlank()) null else draft()
-        cn.vectory.calwidget.ui.editor.DraftHandoff.put(draft, s.title.trim(), s.selectedCalendarId, s.date, s.time)
+        val summary = s.title.trim()
+        val draft = buildDraft(s, summary.ifBlank { "(无标题)" })
+        DraftHandoff.put(s.handoff(draft.takeIf { summary.isNotBlank() }))
         return draft
     }
 

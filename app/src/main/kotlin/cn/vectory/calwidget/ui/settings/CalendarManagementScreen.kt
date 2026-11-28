@@ -5,13 +5,20 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHostState
@@ -24,14 +31,18 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import cn.vectory.calwidget.core.caldav.DiscoveryOutcome
+import cn.vectory.calwidget.ui.theme.CalWidgetColors
 
 /**
  * 日历管理页（docs/REQUIREMENTS.md §2 / §7）：逐日历的显示开关、本地只读、颜色（12+ 色板 + 恢复远端颜色），
@@ -65,20 +76,30 @@ fun CalendarManagementScreen(
             }
         },
     ) {
-        if (state.isRediscovering) {
-            SettingsProgress(visible = true)
-            SettingsHint("正在重新发现日历…")
+        val failureText = state.failureText
+        val discoverySummary = (state.outcome as? DiscoveryOutcome.Success)?.let { success ->
+            state.addedCount?.let { "已发现 ${success.result.calendars.size} 个日历，新增 $it 个" }
         }
-        state.failureText?.let { SettingsHint(text = it, color = MaterialTheme.colorScheme.error) }
-        (state.outcome as? DiscoveryOutcome.Success)?.let { success ->
-            if (state.addedCount != null) SettingsHint("已发现 ${success.result.calendars.size} 个日历，新增 ${state.addedCount} 个")
+        when {
+            state.isRediscovering -> SettingsCardGroup {
+                SettingsProgress(visible = true)
+                SettingsHint("正在重新发现日历…")
+            }
+            failureText != null -> SettingsCardGroup(containerColor = MaterialTheme.colorScheme.errorContainer) {
+                SettingsHint(text = failureText, color = MaterialTheme.colorScheme.onErrorContainer)
+            }
+            discoverySummary != null -> SettingsCardGroup { SettingsHint(discoverySummary) }
         }
         if (state.loaded && !state.hasAccount) {
-            SettingsHint("尚未配置账户，请先添加 CalDAV 账户并测试连接。")
-            Button(onClick = onOpenAccount, modifier = Modifier.padding(horizontal = 16.dp)) { Text("前往账户设置") }
+            SettingsCardGroup(contentPadding = PaddingValues(vertical = 8.dp)) {
+                SettingsHint("尚未配置账户，请先添加 CalDAV 账户并测试连接。")
+                SettingsButtonRow { Button(onClick = onOpenAccount) { Text("前往账户设置") } }
+            }
         }
         if (state.loaded && state.hasAccount && state.calendars.isEmpty()) {
-            SettingsHint("尚未发现日历，点击右上角「重新发现日历」。")
+            SettingsCardGroup(contentPadding = PaddingValues(vertical = 8.dp)) {
+                SettingsHint("尚未发现日历，点击右上角「重新发现日历」。")
+            }
         }
 
         state.calendars.forEach { calendar ->
@@ -89,7 +110,6 @@ fun CalendarManagementScreen(
                 onPickColor = { paletteFor = calendar.id },
                 onResetColor = { viewModel.resetColor(calendar.id) },
             )
-            SettingsDivider()
         }
     }
 
@@ -115,79 +135,95 @@ private fun CalendarItemBlock(
     onPickColor: () -> Unit,
     onResetColor: () -> Unit,
 ) {
-    Column(modifier = Modifier.fillMaxWidth()) {
+    val color = calendarColor(calendar.localColor ?: calendar.remoteColor)
+    SettingsCardGroup {
         SettingsListItem(
             headline = calendar.displayName,
             supporting = calendar.remoteName,
-            leading = { ColorDot(calendarColor(calendar.localColor ?: calendar.remoteColor), size = 20.dp) },
+            leading = { ColorDot(color, size = 20.dp) },
             trailing = if (calendar.remoteReadonly) {
                 { TagBadge("只读") }
             } else {
                 null
             },
         )
+        SettingsDivider()
         SwitchRow(
             title = "显示",
             checked = calendar.isVisible,
             onCheckedChange = onVisible,
-            modifier = Modifier.padding(start = 40.dp),
             subtitle = if (calendar.isVisible) null else "隐藏后该日历的事件不再显示",
         )
         SwitchRow(
             title = "本地只读",
             checked = calendar.isLocalReadonly,
             onCheckedChange = onLocalReadonly,
-            modifier = Modifier.padding(start = 40.dp),
             subtitle = if (calendar.remoteReadonly) "远端已标记为只读" else if (calendar.isLocalReadonly) "本地只能查看，不能新建或修改事件" else null,
         )
-        // SettingsListItem 自带 16dp 水平内边距，这里再补 24dp 与上方开关行文字（40dp）对齐。
-        SettingsListItem(
-            headline = "颜色",
-            modifier = Modifier.padding(start = 24.dp),
-            leading = { ColorDot(calendarColor(calendar.localColor ?: calendar.remoteColor)) },
-            onClick = onPickColor,
-            trailing = {
-                TextButton(onClick = onResetColor, enabled = calendar.localColor != null) { Text("恢复远端颜色") }
-            },
-        )
+        SettingsDivider()
+        SettingsButtonRow {
+            TextButton(onClick = onPickColor) {
+                ColorDot(color)
+                Spacer(Modifier.width(8.dp))
+                Text("选择颜色")
+            }
+            TextButton(onClick = onResetColor, enabled = calendar.localColor != null) { Text("恢复远端颜色") }
+        }
     }
 }
 
 private const val PALETTE_COLUMNS = 5
 
-/** 颜色选择对话框：5 列平铺高对比色板（含默认 #2F6BFF），当前色带描边。 */
+/** 高对比调色板，当前色带描边和对勾。 */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ColorPaletteDialog(current: String?, onPick: (String) -> Unit, onDismiss: () -> Unit) {
-    val currentArgb = ColorPalette.parseColor(current)
+    val currentArgb = ColorPalette.parseColor(current) ?: ColorPalette.parseColor(ColorPalette.DEFAULT_HEX)
     AlertDialog(
         onDismissRequest = onDismiss,
+        containerColor = CalWidgetColors.cardContainer,
         title = { Text("选择颜色") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                ColorPalette.HEXES.chunked(PALETTE_COLUMNS).forEach { rowHexes ->
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        rowHexes.forEach { hex ->
-                            val selected = ColorPalette.parseColor(hex) == currentArgb
-                            val label = "颜色 ${ColorPalette.formatHex(ColorPalette.parseColor(hex)!!)}"
-                            IconButton(
-                                onClick = { onPick(hex) },
+            Column {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.Center,
+                    maxItemsInEachRow = PALETTE_COLUMNS,
+                ) {
+                    ColorPalette.HEXES.forEach { hex ->
+                        val argb = requireNotNull(ColorPalette.parseColor(hex))
+                        val isSelected = argb == currentArgb
+                        IconButton(
+                            onClick = { onPick(hex) },
+                            modifier = Modifier
+                                .size(48.dp)
+                                .semantics {
+                                    contentDescription = "颜色 $hex"
+                                    selected = isSelected
+                                },
+                        ) {
+                            Box(
                                 modifier = Modifier
-                                    .size(48.dp)
-                                    .semantics { contentDescription = label },
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(argb.toInt()))
+                                    .then(
+                                        if (isSelected) {
+                                            Modifier.border(2.dp, MaterialTheme.colorScheme.onSurface, CircleShape)
+                                        } else {
+                                            Modifier
+                                        },
+                                    ),
+                                contentAlignment = Alignment.Center,
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(36.dp)
-                                        .clip(CircleShape)
-                                        .background(calendarColor(hex))
-                                        .then(
-                                            if (selected) {
-                                                Modifier.border(3.dp, MaterialTheme.colorScheme.onSurface, CircleShape)
-                                            } else {
-                                                Modifier
-                                            },
-                                        ),
-                                )
+                                if (isSelected) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Check,
+                                        contentDescription = null,
+                                        tint = Color(ColorPalette.foregroundOn(argb).toInt()),
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
                             }
                         }
                     }

@@ -13,6 +13,7 @@ import java.time.LocalDate
 import java.time.LocalTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.time.temporal.IsoFields
 import java.util.Locale
 
 /**
@@ -25,8 +26,13 @@ object EventText {
     private val FULL_DATE: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy年M月d日")
 
     val WEEKDAYS: List<String> = listOf("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+    val WEEKDAYS_SHORT: List<String> = listOf("一", "二", "三", "四", "五", "六", "日")
 
     fun weekday(date: LocalDate): String = WEEKDAYS[date.dayOfWeek.value - 1]
+    fun weekdayShort(date: LocalDate): String = WEEKDAYS_SHORT[date.dayOfWeek.value - 1]
+
+    /** 全年 ISO 周数（Q2=B：按 ISO-8601 第 W 周）。 */
+    fun isoWeekOfYear(date: LocalDate): Int = date.get(IsoFields.WEEK_OF_WEEK_BASED_YEAR)
 
     fun time(instant: Instant, zone: ZoneId): String = TIME.format(instant.atZone(zone))
     fun time(time: LocalTime): String = TIME.format(time)
@@ -69,6 +75,29 @@ object EventText {
         val start = occurrence.start.atZone(zone)
         val timeText = TIME.format(start)
         return if (start.toLocalDate() == day) timeText else "${monthDayInYear(start.toLocalDate(), day)} $timeText"
+    }
+
+    /** 列表用简短起止时间段：同日定时返回 `08:00 – 09:00`，跨日带日期前缀，全天返回 `全天` 或多日范围。 */
+    fun shortRange(occurrence: Occurrence, day: LocalDate, zone: ZoneId): String {
+        if (occurrence.allDay) {
+            val start = occurrence.allDayStart!!
+            val endIncl = occurrence.allDayEndExcl!!.minusDays(1)
+            return when {
+                start == endIncl -> "全天"
+                start == day -> "全天 · 至${monthDayInYear(endIncl, day)}"
+                else -> "全天 · ${monthDayInYear(start, day)}–${monthDayInYear(endIncl, day)}"
+            }
+        }
+        val start = occurrence.start.atZone(zone)
+        val end = occurrence.end.atZone(zone)
+        val sDate = start.toLocalDate()
+        val eDate = end.toLocalDate()
+        return when {
+            sDate == day && eDate == day -> "${TIME.format(start)} – ${TIME.format(end)}"
+            sDate == day -> "${TIME.format(start)} – ${monthDayInYear(eDate, day)} ${TIME.format(end)}"
+            eDate == day -> "${monthDayInYear(sDate, day)} ${TIME.format(start)} – ${TIME.format(end)}"
+            else -> "${monthDayInYear(sDate, day)} ${TIME.format(start)} – ${monthDayInYear(eDate, day)} ${TIME.format(end)}"
+        }
     }
 
     fun rruleSummary(rrule: String?, allDay: Boolean, zone: ZoneId): String {

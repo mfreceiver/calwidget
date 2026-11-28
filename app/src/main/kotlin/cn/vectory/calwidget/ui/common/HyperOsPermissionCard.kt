@@ -1,111 +1,174 @@
 package cn.vectory.calwidget.ui.common
 
 import android.Manifest
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.PowerManager
-import android.annotation.SuppressLint
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Error
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material3.Card
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.core.net.toUri
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
+import cn.vectory.calwidget.reminder.ReminderReceiver
+import cn.vectory.calwidget.ui.theme.CalInsetDivider
+import cn.vectory.calwidget.ui.theme.CalSectionCard
 
-/** 提醒与后台权限状态（纯查询，可单测）。 */
 data class PermissionStatus(
     val notifications: Boolean,
-    val exactAlarms: Boolean,
     val batteryWhitelist: Boolean,
     val miui: Boolean,
 ) {
-    val allCritical: Boolean get() = notifications && exactAlarms
+    internal val batteryOptimizationSummary: String
+        get() = if (batteryWhitelist) "已放宽省电限制" else "默认尽力准时触发；若息屏延迟可放宽省电限制"
 
     companion object {
         fun check(context: Context): PermissionStatus {
-            val pm = context.packageManager
-            val notifications = ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
-            val am = context.getSystemService(Context.ALARM_SERVICE) as android.app.AlarmManager
-            val exact = am.canScheduleExactAlarms()
-            val pwr = context.getSystemService(Context.POWER_SERVICE) as PowerManager
-            val whitelist = pwr.isIgnoringBatteryOptimizations(context.packageName)
-            val miui = runCatching { pm.hasSystemFeature("miui.optimization") || Build.MANUFACTURER.equals("xiaomi", true) }.getOrDefault(false)
-            return PermissionStatus(notifications, exact, whitelist, miui)
+            val notificationManager = NotificationManagerCompat.from(context)
+            val reminderChannel = notificationManager.getNotificationChannel(ReminderReceiver.CHANNEL_ID)
+            val notifications = notificationManager.areNotificationsEnabled() &&
+                reminderChannel?.importance != NotificationManager.IMPORTANCE_NONE
+            val whitelist = context.getSystemService(PowerManager::class.java)
+                ?.isIgnoringBatteryOptimizations(context.packageName) == true
+            val miui = context.packageManager.hasSystemFeature("miui.optimization") ||
+                Build.MANUFACTURER.equals("xiaomi", ignoreCase = true)
+            return PermissionStatus(notifications, whitelist, miui)
         }
     }
 }
 
 object PermissionIntents {
-    fun exactAlarmSettings(context: Context): Intent =
-        Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, "package:${context.packageName}".toUri())
+    fun notificationSettings(context: Context): Intent =
+        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
 
-    /** 仅用于「提醒与后台权限自检卡」引导用户手动放行（REQUIREMENTS §6），不自动申请、不用于 Play 分发。 */
+    /** 用户可在提醒延迟时主动放宽系统省电限制。 */
     @SuppressLint("BatteryLife")
     fun ignoreBatteryOptimizations(context: Context): Intent =
         Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, "package:${context.packageName}".toUri())
 
-    fun miuiAutostart(context: Context): Intent? {
-        val c = ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity")
-        val ok = runCatching { context.packageManager.getActivityInfo(c, 0); true }.getOrDefault(false)
-        return if (ok) Intent().setComponent(c).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) else null
-    }
+    fun miuiAutostart(): Intent = Intent().setComponent(
+        ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity"),
+    )
 
     fun appDetails(context: Context): Intent =
         Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:${context.packageName}".toUri())
 }
 
-/** 「提醒与后台权限自检卡」：POST_NOTIFICATIONS / 精确闹钟 / 电池白名单 / HyperOS 自启动。 */
 @Composable
 fun HyperOsPermissionCard(modifier: Modifier = Modifier) {
     val context = LocalContext.current
-    var tick by remember { mutableIntStateOf(0) }
-    val status = remember(tick) { PermissionStatus.check(context) }
-    val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { tick++ }
-    LifecycleResumeEffectCompat { tick++ }
-    Card(modifier = modifier.fillMaxWidth()) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("提醒与后台权限自检", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                TextButton(onClick = { tick++ }) { Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp)); Text(" 重新检测") }
+    val activity = remember(context) {
+        generateSequence(context) { (it as? ContextWrapper)?.baseContext }.filterIsInstance<Activity>().firstOrNull()
+    }
+    var status by remember(context) { mutableStateOf(PermissionStatus.check(context)) }
+    var notificationRequested by rememberSaveable { mutableStateOf(false) }
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    val notificationLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        notificationRequested = true
+        status = PermissionStatus.check(context)
+    }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        status = PermissionStatus.check(context)
+    }
+
+    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        if (!status.notifications) {
+            CalSectionCard(containerColor = MaterialTheme.colorScheme.secondaryContainer) {
+                PermissionRow(
+                    title = "日程提醒需要通知权限",
+                    description = "开启后可在通知栏接收日程提醒。",
+                    descriptionColor = LocalContentColor.current.copy(alpha = 0.85f),
+                    action = "开启通知",
+                    onAction = {
+                        val permission = Manifest.permission.POST_NOTIFICATIONS
+                        val granted = ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+                        val canRequest = !notificationRequested || activity?.shouldShowRequestPermissionRationale(permission) == true
+                        if (!granted && canRequest) {
+                            notificationLauncher.launch(permission)
+                        } else {
+                            openSettings(context, PermissionIntents.notificationSettings(context))
+                        }
+                    },
+                )
             }
-            StatusRow("通知权限", status.notifications, "接收日程提醒") {
-                notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+
+        CalSectionCard {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .semantics { stateDescription = if (expanded) "已展开" else "已收起" }
+                    .clickable(role = Role.Button) { expanded = !expanded }
+                    .padding(16.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("提醒延迟优化", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        status.batteryOptimizationSummary,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Icon(
+                    if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
-            StatusRow("精确闹钟", status.exactAlarms, "准时触发提醒（HyperOS 需允许「闹钟」权限）") {
-                open(context, PermissionIntents.exactAlarmSettings(context))
-            }
-            StatusRow("电池无限制", status.batteryWhitelist, "避免后台同步与提醒被杀") {
-                open(context, PermissionIntents.ignoreBatteryOptimizations(context))
-            }
-            if (status.miui) {
-                StatusRow("自启动", status.batteryWhitelist, "开机后恢复提醒链") {
-                    open(context, PermissionIntents.miuiAutostart(context) ?: PermissionIntents.appDetails(context))
+            if (expanded) {
+                CalInsetDivider(Modifier.padding(horizontal = 16.dp))
+                PermissionRow(
+                    title = "电池策略",
+                    description = if (status.batteryWhitelist) "已无限制 ✓" else "当前受系统省电管控",
+                    action = if (status.batteryWhitelist) null else "去调整",
+                    onAction = { openSettings(context, PermissionIntents.ignoreBatteryOptimizations(context)) },
+                )
+                if (status.miui) {
+                    CalInsetDivider(Modifier.padding(horizontal = 16.dp))
+                    PermissionRow(
+                        title = "HyperOS 自启动设置",
+                        description = "若进程被清理后收不到提醒，可手动开启自启动。",
+                        action = "前往设置",
+                        onAction = { openSettings(context, PermissionIntents.miuiAutostart()) },
+                    )
                 }
             }
         }
@@ -113,38 +176,31 @@ fun HyperOsPermissionCard(modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun StatusRow(label: String, ok: Boolean, hint: String, onRequest: () -> Unit) {
-    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-        Icon(
-            if (ok) Icons.Default.CheckCircle else Icons.Default.Error,
-            contentDescription = null,
-            tint = if (ok) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
-            modifier = Modifier.size(20.dp),
-        )
-        Column(Modifier.weight(1f).padding(start = 12.dp)) {
-            Text(label, style = MaterialTheme.typography.bodyLarge)
-            Text(hint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+private fun PermissionRow(
+    title: String,
+    description: String,
+    action: String?,
+    descriptionColor: androidx.compose.ui.graphics.Color = MaterialTheme.colorScheme.onSurfaceVariant,
+    onAction: () -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge)
+            Text(description, style = MaterialTheme.typography.bodyMedium, color = descriptionColor)
         }
-        if (!ok) TextButton(onClick = onRequest) { Text("去设置") }
+        if (action != null) TextButton(onClick = onAction) { Text(action) }
     }
 }
 
-private fun open(context: Context, intent: Intent) {
+private fun openSettings(context: Context, intent: Intent) {
     runCatching { context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
-}
-
-@Composable
-private fun LifecycleResumeEffectCompat(onResume: () -> Unit) {
-    val callback = remember {
-        object : androidx.lifecycle.LifecycleEventObserver {
-            override fun onStateChanged(source: androidx.lifecycle.LifecycleOwner, event: androidx.lifecycle.Lifecycle.Event) {
-                if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) onResume()
+        .onFailure {
+            runCatching {
+                context.startActivity(PermissionIntents.appDetails(context).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             }
         }
-    }
-    val owner = androidx.lifecycle.compose.LocalLifecycleOwner.current
-    androidx.compose.runtime.DisposableEffect(owner, callback) {
-        owner.lifecycle.addObserver(callback)
-        onDispose { owner.lifecycle.removeObserver(callback) }
-    }
 }

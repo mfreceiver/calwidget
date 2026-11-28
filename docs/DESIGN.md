@@ -253,31 +253,33 @@ CREATE UNIQUE INDEX uniq_events_cal_href ON events(calendar_id, remote_href) WHE
 
 ## 7. UI 与交互技术规格
 
-### 7.1 四视图与重叠排布
-- **时间轴重叠布局（单日 / 三天 / 周共用）**：经典列分配算法——将有时间交集的事件聚成连通簇，贪心分列并尽量向右扩展跨度宽度，同一列内无交集，保证视觉可读性。
+### 7.1 Material 3 设计体系与四视图排布
+- **全局 M3 视觉系统**：冷灰蓝多级 Surface 色阶（浅色 `#F6F8FC` 画布 + `#FFFFFF` 分组圆角卡片，深色 `#0F131A` + `#151A24`）、`CalSectionCard`（18dp 圆角 + 0.5dp 描边）、等宽数字排版（`fontFeatureSettings = "tnum"`）、Edge-to-Edge 状态栏/导航栏适配，以及可选 Android 14+ 动态取色（`AppSettings.dynamicColor`）。
+- **单行顶栏与单按钮视图切换**：`CalendarTopBar` 收敛为单行 `TopAppBar`（无 `<` `>` 箭头与分段按钮行）：周/三日标题展示 `YYYY年M月` + ISO 全年周数 `第W周`；右侧为极简同步图标/胶囊、今日日期数字方框按钮、单按钮视图下拉菜单（`日 / 3日 / 周 / 月`）与设置入口；右下角统一提供 M3 `FloatingActionButton`。
+- **紧凑月视图与时间轴**：月视图顶部卡片用紧凑行高（`heightIn(min = 50dp/40dp)`，兼顾系统大字体缩放）+ 单字星期表头（`一…日`），释放 ≥50% 屏幕高度给下方单日卡片清单（全天置顶）；周/三天时间轴表头改为单字星期 + 日期圆标纵向两行，日程块采用 `calEventTonalStyle`（柔和 tonal 底色 + 左侧 3dp 色条）。
 - **农历副标题**：`ChineseLunarFormatter` 使用 Android 内置 `android.icu.util.ChineseCalendar`（`API 24+` 原生可用，无需第三方农历库或年份查表），规则：
   - 正月一日等各月「初一」显示农历月名（如 `腊月`、`闰二月`）；其余日期显示农历日名（`初二`…`三十`）；
-  - 单日/三天/周/月标题旁均受设置项「显示农历」控制。
+  - 单日/三天/月视图受设置项「显示农历」控制，周视图保持两行紧凑。
 
-### 7.2 快捷创建弹窗状态机（已确认方案 A）
-- **载体**：主应用内为 `ModalBottomSheet` / `Dialog`；桌面挂件 `+` 拉起 `WidgetQuickCreateActivity`（`Theme.Translucent.NoTitleBar` + 居中/靠下圆角卡片，操作后直接 `finish()` 不留在任务栈）。
-- **焦点与键盘流**：
-  - `InputFocusMode.TITLE`（默认进入态）：标题 `OutlinedTextField` 请求焦点并显示系统 IME；下半区数字键盘收起；
-  - `InputFocusMode.TIME`（点击起始时间胶囊时切换）：清除标题焦点 + 调用 `LocalSoftwareKeyboardController.current?.hide()`，同时展开内置 0–9 数字键盘（高度固定紧凑 4×3 布局：`1 2 3 / 4 5 6 / 7 8 9 / 清空 0 ⌫` + 辅助操作 `收起/确定`）；
-  - 再次点击标题输入框即切回 `InputFocusMode.TITLE`。
+### 7.2 快捷创建（Calvetica 风格内嵌拨盘）与完整编辑
+- **载体**：主应用内为标准 M3 `Scaffold` + `TopAppBar`；桌面挂件 `+` 与空态均拉起 `WidgetQuickCreateActivity`（`Theme.Translucent.NoTitleBar` + 底部 28dp 圆角卡片，`onNewIntent` 刷新入口参数，继承应用主题与动态取色设置，操作后直接 `finish()`）。
+- **智能焦点与底部常驻手触拨盘（无二级遮罩弹窗）**：
+  - 从 FAB / 挂件 `+` 打开（无预设 `timeArg`）：`initialFocusTitle = false`，底部热区**直接显示 `EmbeddedTimeKeypad`**（4×3 圆角键帽 `1..9 / 清空 0 ⌫`），无「确定/收起」冗余行；
+  - 从时间轴空白格进入（带预设 `timeArg`）：`initialFocusTitle = true`，自动聚焦标题框唤起系统 IME；按下输入法 Next/Done、点击时间主视觉区或系统手势收起 IME 时，自动清理焦点并露出底部拨盘；
+  - 实时联动与保存：每次拨盘输入实时更新 `QuickTimeInputParser`，有效 4 位结果即时刷新上方大号起始时间与结束预览；底部通栏「保存日程」直接提交（若输一半 `< 4` 位则内联提示补全）。
 - **数字键盘输入解析器（`QuickTimeInputParser`，纯 `:core` 可单测）**：
   - 维护缓冲区 `digits: String`（最多 4 位）与是否正在编辑态：
     - 初始展示已有预填时间（如 `14:30`）；进入键盘后首次按下数字键即清掉旧时间并开始新录入；
-    - 第 1 位仅允许 `0..2`；若第 1 位为 `2` 则第 2 位仅允许 `0..3`；第 3 位仅允许 `0..5`；第 4 位允许 `0..9`（无效按键轻抖/忽略，确保永远合法）；
-    - 输满 4 位实时解析成 `LocalTime(hh, mm)` 并即时预览结束时间（含「次日 HH:mm」提示）；按退格逐位回退；按「清空」重置；若只输了 1–3 位按确认/保存，自动拒绝不完整输入并提示补全（例如按 `9 3 0` 前可提供智能补零或提示「请输入 4 位时间，如 0930」）。
+    - 第 1 位仅允许 `0..2`；若第 1 位为 `2` 则第 2 位仅允许 `0..3`；第 3 位仅允许 `0..5`；第 4 位允许 `0..9`（无效按键忽略，确保永远合法）；
+    - 输满 4 位实时解析成 `LocalTime(hh, mm)` 并即时预览结束时间（含「次日 HH:mm」提示）；按退格逐位回退；按「清空」重置；若只输了 1–3 位按确认/保存，自动拒绝不完整输入并提示补全（「请输入 4 位时间，如 0930」）。
 - **日历选择器规则**：
   - 过滤条件：`calendars.filter { it.isVisible && !it.isLocalReadonly && !it.remoteReadonly }`；
-  - 若 `editableCalendars.size <= 3`：渲染平铺单选行/横向胶囊按钮组（每项带颜色圆点与名称，点击即选，**禁止下拉**）；
-  - 若 `editableCalendars.size > 3`：渲染 `ExposedDropdownMenuBox` 下拉选择器。
+  - 若 `editableCalendars.size <= 3`：渲染平铺彩色圆点胶囊组（**禁止下拉**）；
+  - 若 `editableCalendars.size > 3`：渲染带色点的 `ExposedDropdownMenuBox` 下拉选择器。
 - **持续时间与全天联动**：
   - 定时事件：`30分钟`、`45分钟`、`1小时`、`1.5小时`、`2小时`（5 档固定枚举 `QuickDurationOption`）；
   - 全天事件：`1天`、`2天`、`3天`（3 档固定枚举）；
-  - 点击「完整模式」将当前草稿 DTO（标题、日历 ID、起始日期、起始时间、全天布尔值、计算出的结束日期与时间）无损传入 `FullEventEditor`。
+  - 点击「完整模式」通过 `DraftHandoff` 将标题（含空标题情况）、日历 ID、起始日期、起始时间、全天状态与计算出的结束日期/时间无损传入 `FullEditorScreen`（自定义提醒输入框仅选中「自定义」时动态展开）。
 
 ### 7.3 只读查看 → 完整编辑流转
 - 所有事件点击先入 `EventDetailSheet`（或 `WidgetEventDetailActivity`）；
@@ -321,10 +323,11 @@ CREATE UNIQUE INDEX uniq_events_cal_href ON events(calendar_id, remote_href) WHE
   - 过滤已在 `fired_reminders` 记录中或已超时过久（如超过开始时刻且非延迟闹钟）的项；
   - 输出按 `triggerAtEpochMs` 升序排列的 `List<PlannedReminder>`。
 - **Android 执行层（`app/reminder/`）**：
-  - `ReminderAlarmScheduler` 每次仅将**下一个最早触发时刻**（或同分钟并发的一组）通过 `AlarmManager.setExactAndAllowWhileIdle` 注册到系统；
+  - Manifest 声明日历专属安装权限 `USE_EXACT_ALARM`（移除需手工授权的 `SCHEDULE_EXACT_ALARM`）；
+  - `ReminderScheduler.scheduleExactOrBestEffort`（提醒链与稍后提醒共用）：优先通过 `canScheduleExactAlarms()` + `runCatching` 调用 `AlarmManager.setExactAndAllowWhileIdle`，受限时静默降级 `AlarmManager.setAndAllowWhileIdle` 尽力而为；
   - `ReminderReceiver` 收到触发广播 → 校验日历仍未隐藏且事件未删除/改期 → 发送高优先级通知（含「10 分钟后再提醒」PendingIntent）→ 写入 `fired_reminders` → 立刻链式调度再下一个提醒；
-  - `BootAndTimeReceiver` 监听 `BOOT_COMPLETED`、`TIME_SET`、`TIMEZONE_CHANGED`、`ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED`，触发后重算整条链并刷新桌面挂件；
-  - `HyperOsPermissionCard`：检查 `NotificationManagerCompat.areNotificationsEnabled()`、`AlarmManager.canScheduleExactAlarms()`、`PowerManager.isIgnoringBatteryOptimizations()`，并提供对应系统设置直达按钮及小米自启动说明。
+  - `BootAndTimeReceiver` 监听 `BOOT_COMPLETED`、`LOCKED_BOOT_COMPLETED`、`MY_PACKAGE_REPLACED`、`TIME_SET`、`TIMEZONE_CHANGED`，触发后重算整条链并刷新桌面挂件；
+  - `HyperOsPermissionCard`：仅在通知关闭或被屏蔽时显示温和提示卡，其余省电/HyperOS 自启动引导收拢进默认折叠的可选「提醒延迟优化」卡片（移除精确闹钟检查与误用白名单状态显示自启动的缺陷）。
 
 ---
 

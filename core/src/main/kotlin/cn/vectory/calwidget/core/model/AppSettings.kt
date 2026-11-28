@@ -25,6 +25,7 @@ enum class WeekStart(val storageKey: String) {
  * 应用设置快照（默认值与 REQUIREMENTS §7 一致）。
  * - [timedReminderMinutes]：`null` = 不提醒；`0` = 准时；其余为提前分钟数（5/10/15/30/60）。
  * - [allDayReminder]：`null` = 不提醒；否则为 `AllDayAt(0, 09:00)`（当天 09:00）或 `AllDayAt(-1, 21:00)`（前一天 21:00）。
+ * - [dynamicColor]：是否启用 Android 14+ 壁纸动态取色（Material You）；默认关闭，使用调优冷灰蓝品牌色板。
  */
 data class AppSettings(
     val defaultCalendarId: String? = null,
@@ -35,6 +36,7 @@ data class AppSettings(
     val showLunar: Boolean = true,
     val weekStart: WeekStart = WeekStart.MONDAY,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val dynamicColor: Boolean = false,
 ) {
     companion object {
         val DEFAULT = AppSettings()

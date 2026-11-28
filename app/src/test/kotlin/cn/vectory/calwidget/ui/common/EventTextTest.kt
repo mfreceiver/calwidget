@@ -1,5 +1,6 @@
 package cn.vectory.calwidget.ui.common
 
+import cn.vectory.calwidget.core.ical.Occurrence
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import java.time.LocalDate
@@ -17,10 +18,57 @@ class EventTextTest {
     }
 
     @Test
-    fun `星期标签为周一到周日`() {
+    fun `星期标签为周一到周日且支持单字与ISO周`() {
         assertEquals("周一", EventText.weekday(LocalDate.of(2026, 1, 5)))
         assertEquals("周日", EventText.weekday(LocalDate.of(2026, 1, 11)))
         assertEquals("周三", EventText.weekday(LocalDate.of(2026, 1, 7)))
+        assertEquals("一", EventText.weekdayShort(LocalDate.of(2026, 1, 5)))
+        assertEquals("六", EventText.weekdayShort(LocalDate.of(2026, 11, 28)))
+        assertEquals(48, EventText.isoWeekOfYear(LocalDate.of(2026, 11, 28)))
+    }
+
+    @Test
+    fun `列表短时间段支持同日 跨日与全天`() {
+        val day = LocalDate.of(2026, 11, 28)
+        val sameDay = Occurrence(
+            start = day.atTime(8, 0).atZone(zone).toInstant(),
+            end = day.atTime(9, 30).atZone(zone).toInstant(),
+            allDay = false,
+            allDayStart = null,
+            allDayEndExcl = null,
+            zone = zone,
+        )
+        assertEquals("08:00 – 09:30", EventText.shortRange(sameDay, day, zone))
+
+        val crossDay = Occurrence(
+            start = day.atTime(22, 0).atZone(zone).toInstant(),
+            end = day.plusDays(1).atTime(1, 0).atZone(zone).toInstant(),
+            allDay = false,
+            allDayStart = null,
+            allDayEndExcl = null,
+            zone = zone,
+        )
+        assertEquals("22:00 – 11月29日 01:00", EventText.shortRange(crossDay, day, zone))
+
+        val allDaySingle = Occurrence(
+            start = day.atStartOfDay(zone).toInstant(),
+            end = day.plusDays(1).atStartOfDay(zone).toInstant(),
+            allDay = true,
+            allDayStart = day,
+            allDayEndExcl = day.plusDays(1),
+            zone = zone,
+        )
+        assertEquals("全天", EventText.shortRange(allDaySingle, day, zone))
+
+        val allDayMulti = Occurrence(
+            start = day.atStartOfDay(zone).toInstant(),
+            end = day.plusDays(3).atStartOfDay(zone).toInstant(),
+            allDay = true,
+            allDayStart = day,
+            allDayEndExcl = day.plusDays(3),
+            zone = zone,
+        )
+        assertEquals("全天 · 至11月30日", EventText.shortRange(allDayMulti, day, zone))
     }
 
     @Test
@@ -33,11 +81,13 @@ class EventTextTest {
     }
 
     @Test
-    fun `颜色解析支持 6 位与 8 位十六进制`() {
+    fun `颜色解析支持 6 位与 8 位十六进制且非法不崩溃`() {
         assertEquals(0xFF2F6BFF, CalendarColors.parseArgb("#2F6BFF"))
         assertEquals(0xFF2F6BFF, CalendarColors.parseArgb("#FF2F6BFF"))
         assertEquals(CalendarColors.DEFAULT_ARGB, CalendarColors.parseArgb("blue"))
+        assertEquals(CalendarColors.DEFAULT_ARGB, CalendarColors.parseArgb("zzzzzz"))
         assertEquals(CalendarColors.DEFAULT_ARGB, CalendarColors.parseArgb(null))
         assertEquals(0xFF2F6BFF, CalendarColors.parseArgb("#2f6bff"))
+        assertEquals(androidx.compose.ui.graphics.Color(CalendarColors.DEFAULT_ARGB), CalendarColors.parse("zzzzzz"))
     }
 }

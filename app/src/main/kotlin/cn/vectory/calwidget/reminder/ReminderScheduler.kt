@@ -1,10 +1,10 @@
 package cn.vectory.calwidget.reminder
 
+import android.annotation.SuppressLint
 import android.app.AlarmManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
-import android.os.Build
 import cn.vectory.calwidget.core.domain.ReminderCandidate
 import cn.vectory.calwidget.core.domain.ReminderPlanner
 import cn.vectory.calwidget.core.domain.ReminderTrigger
@@ -13,7 +13,6 @@ import cn.vectory.calwidget.core.ical.AlarmTrigger
 import cn.vectory.calwidget.core.ical.IcsEditor
 import cn.vectory.calwidget.core.model.SyncStatus
 import cn.vectory.calwidget.core.storage.FiredReminderRepository
-import cn.vectory.calwidget.di.AppGraph
 import cn.vectory.calwidget.widget.WidgetAgendaLoader
 import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
@@ -37,7 +36,7 @@ interface ReminderEntryPoint {
 }
 
 /**
- * 链式本地提醒：每次（本地增删改、同步结束、开机、时间/时区变化、精确闹钟权限变化）重算整份计划，
+ * 链式本地提醒：每次（本地增删改、同步结束、开机、时间/时区变化）重算整份计划，
  * 只向 AlarmManager 注册「最近一次」触发；触发后由 [ReminderReceiver] 发通知并续上下一次。
  */
 object ReminderScheduler {
@@ -73,17 +72,26 @@ object ReminderScheduler {
             .putExtra(ReminderReceiver.EXTRA_OCCURRENCE_START, plan.first().occurrenceStart.toEpochMilli())
             .putExtra(ReminderReceiver.EXTRA_MINUTES, plan.first().triggerMinutes ?: Int.MIN_VALUE)
         val full = PendingIntent.getBroadcast(context, REQ_NEXT, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        val at = triggerAt
-        if (canScheduleExact(context)) {
-            am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, full)
-        } else {
-            am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, full)
+        scheduleExactOrBestEffort(context, triggerAt, full)
+    }
+
+    /** 清单已声明日历专属 USE_EXACT_ALARM；运行时先判 canScheduleExact 并捕获异常，受限时静默回落 setAndAllowWhileIdle。 */
+    @SuppressLint("MissingPermission")
+    fun scheduleExactOrBestEffort(context: Context, triggerAtMs: Long, pendingIntent: PendingIntent) {
+        val am = context.getSystemService(AlarmManager::class.java) ?: return
+        val scheduledExactly = canScheduleExact(context) && runCatching {
+            am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, pendingIntent)
+            true
+        }.getOrDefault(false)
+        if (!scheduledExactly) {
+            runCatching { am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, pendingIntent) }
         }
     }
 
     fun canScheduleExact(context: Context): Boolean {
-        val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-        return am.canScheduleExactAlarms()
+        return runCatching {
+            context.getSystemService(AlarmManager::class.java)?.canScheduleExactAlarms() == true
+        }.getOrDefault(false)
     }
 
     fun cancel(context: Context) {

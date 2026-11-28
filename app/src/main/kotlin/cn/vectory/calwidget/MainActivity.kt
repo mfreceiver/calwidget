@@ -3,8 +3,11 @@ package cn.vectory.calwidget
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color as AndroidColor
 import android.os.Bundle
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.app.AppCompatDelegate
@@ -55,6 +58,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         pendingRoute = deepLinkRoute(intent)
         if (savedInstanceState == null &&
@@ -69,12 +73,24 @@ class MainActivity : AppCompatActivity() {
                 ThemeMode.LIGHT -> false
                 ThemeMode.DARK -> true
             }
-            LaunchedEffect(settings.themeMode) {
+            LaunchedEffect(settings.themeMode, darkTheme) {
                 AppCompatDelegate.setDefaultNightMode(
                     when (settings.themeMode) {
                         ThemeMode.SYSTEM -> AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM
                         ThemeMode.LIGHT -> AppCompatDelegate.MODE_NIGHT_NO
                         ThemeMode.DARK -> AppCompatDelegate.MODE_NIGHT_YES
+                    },
+                )
+                enableEdgeToEdge(
+                    statusBarStyle = if (darkTheme) {
+                        SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+                    },
+                    navigationBarStyle = if (darkTheme) {
+                        SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
                     },
                 )
             }
@@ -88,7 +104,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            CalWidgetTheme(darkTheme = darkTheme) {
+            CalWidgetTheme(darkTheme = darkTheme, dynamicColor = settings.dynamicColor) {
                 Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                     CalWidgetNavHost(navController = navController)
                 }
