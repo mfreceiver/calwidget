@@ -292,6 +292,8 @@ class QuickCreateCompactLayoutTest {
             showNarrowSheet(270.dp, "2026-12-31", "15:30", ids.first()) {
                 val visible = compose.onNode(sheetBody).getUnclippedBoundsInRoot()
                 snapshot("landscape-270dp-font-scale-2-two-calendars")
+                // 日历列表在 IO 线程读取：等目标芯片出现后再量几何，避免在空列表布局上断言。
+                compose.waitUntil(15_000) { compose.onAllNodes(hasContentDescription(names[1])).fetchSemanticsNodes().isNotEmpty() }
                 val title = inSheet(hasContentDescription("日程标题")).assertIsDisplayed().insideHorizontally(visible)
                 for (icon in listOf("完整模式", "关闭")) {
                     val bounds = inSheet(hasContentDescription(icon)).assertIsDisplayed().insideHorizontally(visible)
@@ -302,12 +304,12 @@ class QuickCreateCompactLayoutTest {
                 val scrollingChips = SemanticsMatcher.keyIsDefined(SemanticsProperties.HorizontalScrollAxisRange) and
                     hasAnyDescendant(hasContentDescription(names[0]))
                 assertTrue("窄窗下芯片不应以零宽度挤在标题行里", compose.onAllNodes(scrollingChips).fetchSemanticsNodes().isEmpty())
-                val first = inSheet(hasContentDescription(names[0])).assertIsDisplayed().getUnclippedBoundsInRoot()
-                val second = inSheet(hasContentDescription(names[1])).assertIsDisplayed().getUnclippedBoundsInRoot()
+                val first = inSheet(hasContentDescription(names[0])).assertIsDisplayed().inside(visible)
+                val second = inSheet(hasContentDescription(names[1])).assertIsDisplayed().inside(visible)
                 assertTrue("芯片应在标题下方：$first vs $title", first.top >= title.bottom - 1.dp && second.top >= title.bottom - 1.dp)
                 assertTrue("芯片不应互相重叠：$first vs $second", first.right <= second.left + 1.dp || first.bottom <= second.top + 1.dp)
-                assertTrue("芯片应完整可见（左右不出抽屉）：$first / $second", first.left >= visible.left - 1.dp && second.right <= visible.right + 1.dp)
-                inSheet(hasContentDescription(names[1])).performClick()
+                // 触摸点击（而非语义点击）验证临界宽度下芯片真的可点。
+                inSheet(hasContentDescription(names[1])).performTouchInput { click() }
                 compose.waitForIdle()
                 inSheet(hasContentDescription(names[1])).assertIsSelected()
                 inSheet(hasContentDescription(names[0])).assertIsNotSelected()

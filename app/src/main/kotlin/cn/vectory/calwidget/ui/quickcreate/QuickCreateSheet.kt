@@ -224,8 +224,12 @@ private val CompactSpacing = 4.dp
 private val CompactVerticalPadding = 4.dp
 private val CompactFullKeyHeight = 44.dp
 private val CompactReducedKeyHeight = 40.dp
-/** 紧凑标题行里日历芯片区的最小宽度：至少完整露出一本并露出下一本的边缘，提示可横向滚动；再窄（窄窗 / 大字体）就把芯片放到标题下方整行。 */
+/** 紧凑标题行里日历芯片区的最小宽度：至少完整露出一本并露出下一本的边缘，提示可横向滚动；再窄（窄窗 / 大字体）就把芯片放到标题下方整行。
+ * 芯片区再窄也保证首个芯片（最小 48dp）或下拉锚点露出可点击区域；四本以上的下拉锚点最宽 112dp，临界宽度下可能只露出左半部分。
+ */
 private val CompactInlinePickerMinWidth = 72.dp
+/** 标题行右端「完整模式」「关闭」两个 `IconButton`（各 48dp 触控尺寸）的宽度；计算同行可用宽度时预留。 */
+private val CompactActionsWidth = 96.dp
 
 /**
  * 紧凑布局按键高度：可用高度放得下 44dp 按键时用 44dp，否则降到 40dp。
@@ -323,15 +327,13 @@ private fun CompactSheetBody(
                 Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = CompactVerticalPadding),
                 verticalArrangement = Arrangement.spacedBy(CompactSpacing),
             ) {
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(CompactSpacing),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    TitleCalendarRow(state, titleStyle, vm::onCalendarChange, Modifier.weight(1f), inlineOnly = true) { modifier ->
-                        TitleField(state, vm, titleStyle, titleFocus, canDismiss, onTitleFocused, onEditTime, modifier)
-                    }
-                    SheetActions(state.loading, canDismiss, onOpenFullMode, onCancelled)
+                // 操作图标放在标题行内部：日历芯片换到标题下方时，图标仍与标题同行居中。
+                TitleCalendarRow(
+                    state, titleStyle, vm::onCalendarChange, Modifier.fillMaxWidth(), inlineOnly = true,
+                    trailingWidth = CompactActionsWidth,
+                    actions = { SheetActions(state.loading, canDismiss, onOpenFullMode, onCancelled) },
+                ) { modifier ->
+                    TitleField(state, vm, titleStyle, titleFocus, canDismiss, onTitleFocused, onEditTime, modifier)
                 }
                 // 「当前没有可编辑的日历」在紧凑布局里不额外占用标题下方的一行，与其它错误一起显示在左侧槽位；
                 // 两条可以同时出现（无可写日历时跳转完整模式被拦截的原因也要可见）。
@@ -420,21 +422,23 @@ private fun TitleCalendarRow(
     titleStyle: TextStyle,
     onCalendarChange: (String) -> Unit,
     modifier: Modifier = Modifier,
-    /** 紧凑布局：日历芯片留在标题行（放不下时横向滚动）；只有同行可用宽度连一本芯片都放不下（窄窗 / 大字体）时才换到标题下方占一整行。 */
+    /** 紧凑布局：日历芯片留在标题行（放不下时横向滚动）；只有同行可用宽度连首个芯片的可点击区域都放不下（窄窗 / 大字体）时才换到标题下方占一整行。 */
     inlineOnly: Boolean = false,
+    /** 与标题同一行右端的操作图标；芯片换行时图标不跟随芯片下移。 */
+    actions: @Composable () -> Unit = {},
+    /** [actions] 的宽度（同行可用宽度与 48% 上限都按扣除它之后的宽度计算）。 */
+    trailingWidth: Dp = 0.dp,
     title: @Composable (Modifier) -> Unit,
 ) {
     val calendars = state.candidates
-    if (calendars.isEmpty()) {
-        title(modifier.fillMaxWidth())
-        return
-    }
     BoxWithConstraints(modifier.fillMaxWidth()) {
+        // 标题、芯片、操作图标两两间隔 8dp；扣除操作图标后才是标题与芯片可用的行宽。
+        val rowWidth = maxWidth - trailingWidth - if (trailingWidth > 0.dp) 8.dp else 0.dp
         val measurer = rememberTextMeasurer()
         val density = LocalDensity.current
         val chipStyle = MaterialTheme.typography.labelLarge
         val titleWidth = with(density) { measurer.measure("日程标题", titleStyle).size.width.toDp() } + 32.dp
-        val inlineLimit = minOf(maxWidth * 0.48f, maxWidth - maxOf(144.dp, titleWidth) - 8.dp)
+        val inlineLimit = minOf(rowWidth * 0.48f, rowWidth - maxOf(144.dp, titleWidth) - 8.dp)
         val groupWidth = if (calendars.size <= 3) {
             calendars.fold(4.dp * (calendars.size - 1)) { width, calendar ->
                 val labelWidth = with(density) { measurer.measure(calendar.displayName, chipStyle).size.width.toDp() }
@@ -448,7 +452,8 @@ private fun TitleCalendarRow(
         }
 
         // 保留同一个标题输入节点，避免窗口宽度变化时丢失输入焦点。
-        val inline = if (inlineOnly) inlineLimit >= CompactInlinePickerMinWidth else groupWidth <= inlineLimit
+        val inline = calendars.isNotEmpty() &&
+            (if (inlineOnly) inlineLimit >= CompactInlinePickerMinWidth else groupWidth <= inlineLimit)
         Column(horizontalAlignment = Alignment.End) {
             Row(
                 Modifier.fillMaxWidth(),
@@ -465,8 +470,9 @@ private fun TitleCalendarRow(
                     }
                     EditorCalendarPicker(calendars, state.selectedCalendar, onCalendarChange, picker, singleLine = inlineOnly)
                 }
+                actions()
             }
-            if (!inline) EditorCalendarPicker(calendars, state.selectedCalendar, onCalendarChange)
+            if (calendars.isNotEmpty() && !inline) EditorCalendarPicker(calendars, state.selectedCalendar, onCalendarChange)
         }
     }
 }
