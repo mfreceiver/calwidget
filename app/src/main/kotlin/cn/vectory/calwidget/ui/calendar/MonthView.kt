@@ -106,8 +106,9 @@ internal fun MonthPager(
     val weekStart = state.weekStartDay()
     LaunchedEffect(pagerState) {
         // 每次滚动结束（动画或手势）都上报落页，页码没变也上报：选中日由 ViewModel 按最终落页与「今」目标决定
-        // （落页正是目标日期所在月就选中它）。目标只随「今」之后的第一落页带回一次并随即清除：
+        // （落页正是「今」要翻到的那一页且网格内有目标就选中它）。目标只随之后第一次被观察到的落稳带回一次并随即清除：
         // 动画被手势接管后落在别的月按普通翻页处理，之后的无障碍翻页等普通滚动也不会再被当成「今」落页。
+        // snapshotFlow 只采样滚动状态，连续交接的短暂落稳可能被合并——因此跨页动画正常结束时由跳转协程直接上报落页，不依赖这里。
         snapshotFlow { pagerState.isScrollInProgress }.drop(1).filter { !it }.collect {
             val target = landing
             landing = null
@@ -134,11 +135,16 @@ internal fun MonthPager(
                 // 跨页：只负责滑动，选中今天由落页回调完成；被手势接管时按普通翻页处理。
                 landing = date
                 pagerState.animateScrollToPage(page, animationSpec = tween(260, easing = FastOutSlowInEasing))
+                // 正常滑到目标页：立刻按本次请求上报落页并消费目标（拖动接管已把目标清掉，这里带回的就是普通翻页）；
+                // 落稳监听随后的普通上报不会改变结果，也不重复加载。
+                val target = landing
+                landing = null
+                onSettled(date, target)
+                completed = true
             }
-            completed = true
         } finally {
-            // 滑动没能开始（切换视图 / 改周首日使本 Pager 被替换、协程在赋值与滑动之间被取消）就丢弃目标；
-            // 正常落稳时目标由落页回调带回并清除。
+            // 滑动没能开始或没能正常结束（切换视图 / 改周首日使本 Pager 被替换、协程在赋值与滑动之间被取消）就丢弃目标；
+            // 依附已有滚动的分支正常结束（completed 为 true）：目标留给那次滚动的落页。
             if (!completed) landing = null
             onJumpConsumed()
         }
