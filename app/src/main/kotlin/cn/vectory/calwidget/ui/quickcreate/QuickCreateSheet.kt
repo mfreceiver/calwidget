@@ -224,8 +224,8 @@ private val CompactSpacing = 4.dp
 private val CompactVerticalPadding = 4.dp
 private val CompactFullKeyHeight = 44.dp
 private val CompactReducedKeyHeight = 40.dp
-/** 紧凑标题行里日历芯片滚动视口的最小宽度阈值：算出的同行上限达到它就留在标题行（横向滚动；临界宽度下可先露出部分芯片或下拉锚点，
- * 四本以上的下拉锚点最宽 112dp，可能只露出左半部分）；再窄（窄窗 / 大字体，连首个芯片的可点击区域都放不下）就把芯片放到标题下方整行。 */
+/** 紧凑标题行里日历芯片滚动视口的最小宽度阈值：算出的同行上限达到 72dp 就留在标题行（横向滚动；临界宽度下可先露出部分芯片或下拉锚点，
+ * 四本以上的下拉锚点最宽 112dp，可能只露出左半部分），低于 72dp（窄窗 / 大字体，实际窗口宽度随标题测量结果变化）就把芯片放到标题下方整行。 */
 private val CompactInlinePickerMinWidth = 72.dp
 /** 标题行右端「完整模式」「关闭」两个 `IconButton`（各 48dp 触控尺寸）及其之间由标题行 `spacedBy` 产生的 8dp 间距；计算同行可用宽度时预留。 */
 private val CompactActionsWidth = 104.dp

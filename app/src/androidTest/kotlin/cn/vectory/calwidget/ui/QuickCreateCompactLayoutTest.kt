@@ -41,6 +41,7 @@ import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.printToString
@@ -257,6 +258,8 @@ class QuickCreateCompactLayoutTest {
         val names = listOf("工作日历的完整中文名称", "个人日历的完整中文名称", "家庭日历的完整中文名称", "第四本日历")
         withTestCalendars(context, names) { ids ->
             showNarrowSheet(360.dp, "2026-12-31", "15:30", ids.first()) {
+                // 日历列表在 IO 线程读取：等日历下拉出现后再量几何与截图。
+                compose.waitUntil(15_000) { compose.onAllNodes(hasContentDescription("选择日历，", substring = true)).fetchSemanticsNodes().isNotEmpty() }
                 val visible = compose.onNode(sheetBody).getUnclippedBoundsInRoot()
                 snapshot("landscape-360dp-font-scale-2-four-calendars")
                 assertTrue("字体放大后正文允许滚动", scrollExtent() > 0f)
@@ -329,6 +332,39 @@ class QuickCreateCompactLayoutTest {
                 inSheet(hasContentDescription(names[0])).assertIsNotSelected()
                 inSheet(hasTextExactly("保存日程")).performScrollTo().assertIsDisplayed()
                 snapshot("landscape-270dp-font-scale-2-two-calendars-scrolled")
+            }
+        }
+    }
+
+    @Test
+    fun landscapeTightInlineWindowKeepsTitleWidthAndActionGap() {
+        grantNotifications()
+        // 460dp 宽、两倍字号：同行视口刚够放下（上限约 92dp，≥ 72dp 阈值），长名称芯片横向滚动。
+        // 标题保住完整宽度，视口与第一个操作图标之间留足 8dp——验证同行宽度预算已扣除两个图标（104dp）及它们前后的间距。
+        val names = listOf("工作日历的完整中文名称", "个人日历的完整中文名称")
+        withTestCalendars(context, names) { ids ->
+            showNarrowSheet(460.dp, "2026-12-31", "15:30", ids.first()) {
+                compose.waitUntil(15_000) { compose.onAllNodes(hasContentDescription(names[1])).fetchSemanticsNodes().isNotEmpty() }
+                val visible = compose.onNode(sheetBody).getUnclippedBoundsInRoot()
+                snapshot("landscape-460dp-font-scale-2-two-calendars-inline")
+                val title = inSheet(hasContentDescription("日程标题")).assertIsDisplayed().insideHorizontally(visible)
+                // 两本日历用并列芯片（不是下拉锚点）：芯片留在标题行而不是换到下方。
+                val firstChip = inSheet(hasContentDescription(names[0])).assertIsDisplayed().getUnclippedBoundsInRoot()
+                assertTrue("此宽度下芯片应留在标题行：$firstChip vs $title", firstChip.top < title.bottom - 1.dp)
+                assertTrue("标题不应被芯片视口挤压到 144dp 以下：$title", title.right - title.left >= 144.dp - 1.dp)
+                val scrollingChips = SemanticsMatcher.keyIsDefined(SemanticsProperties.HorizontalScrollAxisRange) and
+                    hasAnyDescendant(hasContentDescription(names[0]))
+                val viewport = compose.onNode(scrollingChips).assertIsDisplayed().getUnclippedBoundsInRoot()
+                assertTrue("芯片视口应在标题右侧 8dp 之外：$viewport vs $title", viewport.left >= title.right + 8.dp - 1.dp)
+                assertTrue("芯片视口应不小于同行阈值 72dp：$viewport", viewport.right - viewport.left >= 72.dp - 1.dp)
+                for (icon in listOf("完整模式", "关闭")) {
+                    val bounds = inSheet(hasContentDescription(icon)).assertIsDisplayed().insideHorizontally(visible)
+                    assertTrue("$icon 应在芯片视口右侧 8dp 之外：$bounds vs $viewport", bounds.left >= viewport.right + 8.dp - 1.dp)
+                    val centerY = bounds.top + (bounds.bottom - bounds.top) / 2
+                    assertTrue("$icon 应与标题同一行：$bounds vs $title", abs(centerY.value - (title.top + title.bottom).value / 2f) <= 1f)
+                }
+                compose.onNode(scrollingChips).performScrollToNode(hasContentDescription(names[1]))
+                compose.onAllNodes(hasContentDescription(names[1]))[0].assertIsDisplayed()
             }
         }
     }
