@@ -101,7 +101,9 @@ data class CalendarUiState(
             val weeks = MonthGrid.cells(YearMonth.from(anchorDate), next.weekStartDay())
             listOf(weeks.first().first(), weeks.last().last())
         } else {
-            next.timelineDates()
+            // 与重建后的 Pager 同一套规则：按新周首日重排后实际显示的页（页码已夹到有效范围）。
+            val paging = TimelinePaging.of(mode, anchorDate, next.weekStartDay())
+            datesFor(paging.dateFor(paging.pageFor(anchorDate)), mode, next.weekStartDay())
         }
         return when {
             selectedDate !in page.first()..page.last() -> next.switchedTo(mode)

@@ -267,7 +267,7 @@ class CalendarPagingTest {
         firstWeek.assertAnchoredOnSelected()
 
         // 单日视图末页 2064-01-30 超出月视图末页（2063-12）的网格：切月夹到网格内最近的日期并高亮它；时间轴之间切换保留它。
-        val lastDay = PagerEpoch.DATE.plusDays((PagerEpoch.TIMELINE_PAGES - 1).toLong())
+        val lastDay = lastDay()
         assertEquals(LocalDate.of(2064, 1, 30), lastDay)
         val lastPage = CalendarUiState(mode = DAY, anchorDate = lastDay, selectedDate = lastDay)
         for (weekStart in WeekStart.entries) {
@@ -322,7 +322,26 @@ class CalendarPagingTest {
         val moved = month(selected = LocalDate.of(2026, 12, 6), displayed = YearMonth.of(2026, 11)).withWeekStart(sunday)
         assertEquals(LocalDate.of(2026, 12, 1), moved.anchorDate)
         moved.assertAnchoredOnSelected()
+
+        // 周日开周的首页（2023-12-31 起）改周一开周：旧页首 2023-12-25 早于纪元，Pager 实际只能显示 2024-01-01 起，选中日夹到 2024-01-01。
+        val firstSundayWeek = week(PagerEpoch.DATE.minusDays(1), PagerEpoch.DATE.minusDays(1), sunday).withWeekStart(monday)
+        assertEquals(PagerEpoch.DATE, firstSundayWeek.anchorDate)
+        assertEquals(PagerEpoch.DATE, firstSundayWeek.selectedDate)
+        assertEquals("2024年1月" to "第1周", topBarTitle(WEEK, firstSundayWeek.timelineDates()))
+        firstSundayWeek.assertAnchoredOnSelected()
+        // 任一周页（落定后页首对齐周首日）改周首日后，锚点页都是重建后 Pager 实际显示的页，且选中日仍在页内。
+        for (start in listOf(PagerEpoch.DATE, LocalDate.of(2026, 1, 1), today, lastDay())) {
+            for (from in WeekStart.entries) {
+                val before = week(datesFor(start, WEEK, week(start, start, from).weekStartDay()).first(), start, from)
+                before.assertAnchoredOnSelected()
+                val state = before.withWeekStart(WeekStart.entries.first { it != from })
+                state.assertAnchoredOnSelected()
+                assertEquals(start, state.selectedDate)
+            }
+        }
     }
+
+    private fun lastDay() = PagerEpoch.DATE.plusDays((PagerEpoch.TIMELINE_PAGES - 1).toLong())
 
     @Test
     fun showDateAnchorsEveryViewOnTheDate() {
