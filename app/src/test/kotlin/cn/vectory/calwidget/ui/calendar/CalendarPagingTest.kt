@@ -407,25 +407,41 @@ class CalendarPagingTest {
         assertFalse(monday.switchedTo(WEEK).isInitial(monday))
         assertTrue(monday.copy(items = emptyList(), loading = true).isInitial(monday))
         // 设置到达：首次到达且仍是冷启动原样 → 按真实周首日重建并开启新的一代 Pager；之后不再重建，只按周首日重排。
-        val rebuilt = monday.withSettings(WeekStart.SUNDAY, true, newYearsEve, monday, first = true)
+        val rebuilt = monday.withSettings(WeekStart.SUNDAY, true, newYearsEve, monday, untouched = true)
         assertEquals(sunday.anchorDate, rebuilt.anchorDate)
         assertEquals(newYearsEve, rebuilt.selectedDate)
         assertEquals(WeekStart.SUNDAY, rebuilt.weekStart)
         assertEquals(1, rebuilt.pagerGeneration)
         assertTrue(rebuilt.showLunar) // showLunar 照常写入
-        val backToMonday = rebuilt.withSettings(WeekStart.MONDAY, false, newYearsEve, monday, first = false)
+        val backToMonday = rebuilt.withSettings(WeekStart.MONDAY, false, newYearsEve, monday, untouched = false)
         assertEquals(WeekStart.MONDAY, backToMonday.weekStart)
         assertEquals(LocalDate.of(2024, 1, 1), backToMonday.selectedDate) // 周一的 1 月网格装不下 12-31：夹到网格内最近的 01-01，页面仍是 2024-01
         assertEquals(LocalDate.of(2024, 1, 1), backToMonday.anchorDate)
         assertEquals(2, backToMonday.pagerGeneration)
         assertFalse(backToMonday.showLunar)
-        // 用户已点选 01-01（与默认夹取结果相同）后周首日才首次到达：不再是冷启动原样，尊重用户的选择。
+        // 用户已点选 01-01（与默认夹取结果相同，状态上无法区分）后周首日才首次到达：ViewModel 已记下用户操作，不重建，尊重用户的选择。
         val userPicked = monday.copy(selectedDate = LocalDate.of(2024, 1, 1), pagerGeneration = 0)
-        // 与初始状态完全相同的状态无法区分；但首次设置到达早于任何用户操作，这里验证非首次到达时绝不重建。
-        val lateChange = userPicked.withSettings(WeekStart.SUNDAY, true, newYearsEve, monday, first = false)
+        val lateChange = userPicked.withSettings(WeekStart.SUNDAY, true, newYearsEve, monday, untouched = false)
         assertEquals(LocalDate.of(2024, 1, 1), lateChange.selectedDate)
+        assertEquals(1, lateChange.pagerGeneration)
         // 设置到达时周首日与当前相同：不重建、不加代次。
-        assertEquals(monday, monday.withSettings(WeekStart.MONDAY, true, newYearsEve, monday, first = true))
+        assertEquals(monday, monday.withSettings(WeekStart.MONDAY, true, newYearsEve, monday, untouched = true))
+    }
+
+    @Test
+    fun settlingOnTheMonthThatHoldsTodaySelectsTodayWhenTheSelectionIsNotInTheGrid() {
+        // 「今」动画被手势接管后落到今天所在月：原选中日不在网格内 → 选中今天，「今」不再显示；不依赖中间落页。
+        val landed = month(selected = LocalDate.of(2026, 10, 15)).settledOn(LocalDate.of(2026, 11, 1), today)
+        assertEquals(today, landed.selectedDate)
+        assertEquals(LocalDate.of(2026, 11, 1), landed.anchorDate)
+        assertReturnToToday(landed, shown = false)
+        // 仍在网格内的选中日保留；不含今天的页选页首日。
+        assertEquals(LocalDate.of(2026, 11, 24), month(selected = LocalDate.of(2026, 11, 24)).settledOn(LocalDate.of(2026, 11, 1), today).selectedDate)
+        val september = month(selected = LocalDate.of(2026, 10, 15)).settledOn(LocalDate.of(2026, 9, 1), today)
+        assertEquals(LocalDate.of(2026, 9, 1), september.selectedDate)
+        assertReturnToToday(september, shown = true)
+        // 落回原页且状态不变：与原状态相等，ViewModel 不重复加载。
+        assertEquals(month(), month().settledOn(LocalDate.of(2026, 11, 1), today))
     }
 
     @Test
@@ -452,10 +468,16 @@ class CalendarPagingTest {
         assertEquals(LocalDate.of(2064, 1, 31), threeDay.selectedDate)
         assertEquals(listOf(LocalDate.of(2064, 1, 30), LocalDate.of(2064, 1, 31), LocalDate.of(2064, 2, 1)), threeDay.timelineDates())
         threeDay.assertAnchoredOnSelected()
-        // 更远的日期仍夹到首屏能显示的页首。
+        // 更远的日期夹到首屏内最近的日期：末页最后一天。
         val beyond = week(LocalDate.of(2064, 1, 28), LocalDate.of(2064, 2, 2)).switchedTo(THREE_DAY)
-        assertEquals(LocalDate.of(2064, 1, 30), beyond.selectedDate)
+        assertEquals(LocalDate.of(2064, 1, 30), beyond.anchorDate)
+        assertEquals(LocalDate.of(2064, 2, 1), beyond.selectedDate)
         beyond.assertAnchoredOnSelected()
+        // 周一制末周选中 02-03 后改周日起周：新末页 01-27…02-02，选中夹到 02-02 而不是退回页首。
+        val sundayWeek = week(LocalDate.of(2064, 1, 28), LocalDate.of(2064, 2, 3)).withWeekStart(WeekStart.SUNDAY)
+        assertEquals(LocalDate.of(2064, 1, 27), sundayWeek.anchorDate)
+        assertEquals(LocalDate.of(2064, 2, 2), sundayWeek.selectedDate)
+        sundayWeek.assertAnchoredOnSelected()
     }
 
     @Test

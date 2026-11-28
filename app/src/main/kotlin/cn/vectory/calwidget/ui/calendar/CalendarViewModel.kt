@@ -59,17 +59,18 @@ internal fun CalendarUiState.isInitial(initial: CalendarUiState): Boolean =
     mode == initial.mode && pagerGeneration == initial.pagerGeneration && anchorDate == initial.anchorDate && selectedDate == initial.selectedDate
 
 /**
- * 设置到达后的状态：周首日首次到达时若状态仍是冷启动原样，按真实周首日重建初始状态并开启新的一代 Pager
+ * 设置到达后的状态：周首日首次到达时若用户尚未操作且状态仍是冷启动原样，按真实周首日重建初始状态并开启新的一代 Pager
  * （默认周首日的首末月网格可能装不下今天，夹取结果不能留）；其余情况按 [withWeekStart] 处理，不动用户的翻页与选中。
+ * [untouched] 由 ViewModel 维护：任何用户操作（点选、切换视图、翻页）之后为 false，不再重建。
  */
 internal fun CalendarUiState.withSettings(
     weekStart: WeekStart,
     showLunar: Boolean,
     today: LocalDate,
     initial: CalendarUiState,
-    first: Boolean,
+    untouched: Boolean,
 ): CalendarUiState {
-    val rebuilt = if (first && this.weekStart != weekStart && isInitial(initial)) initialCalendarState(today, weekStart) else null
+    val rebuilt = if (untouched && this.weekStart != weekStart && isInitial(initial)) initialCalendarState(today, weekStart) else null
     val anchored = if (rebuilt != null) {
         copy(mode = rebuilt.mode, anchorDate = rebuilt.anchorDate, selectedDate = rebuilt.selectedDate, weekStart = weekStart, pagerGeneration = pagerGeneration + 1)
     } else {
@@ -143,8 +144,14 @@ data class CalendarUiState(
             val weeks = MonthGrid.cells(YearMonth.from(anchor), weekStart)
             date.coerceIn(weeks.first().first(), weeks.last().last())
         } else {
-            // 三日视图的页纪元随锚点偏移，末页可能比固定纪元的范围多出一两天：夹取后仍落在首屏内的原日期保留选中。
-            date.takeIf { it in datesFor(anchor, mode, weekStart) } ?: anchor
+            // 夹到新视图首屏内最近的日期：三日视图的页纪元随锚点偏移，末页可能比固定纪元的范围多出一两天，
+            // 夹取后的原日期仍在首屏内就保留它，超出末页则取末页最后一天。
+            val dates = datesFor(anchor, mode, weekStart)
+            when {
+                date in dates -> date
+                date > dates.last() -> dates.last()
+                else -> dates.first()
+            }
         }
         return copy(mode = mode, anchorDate = anchor, selectedDate = target)
     }
@@ -179,13 +186,14 @@ data class CalendarUiState(
     }
 
     /**
-     * 翻页落定在首日为 [pageStart] 的页面。月视图保留仍在新网格内的选中日，否则选中新月首日；
+     * 翻页落定在首日为 [pageStart] 的页面。月视图保留仍在新网格内的选中日，否则页内含今天时选中今天，否则选中新月首日；
      * 时间轴视图没有可见的选中态：页内有今天时选中今天，否则选中页首日。
      */
     fun settledOn(pageStart: LocalDate, today: LocalDate): CalendarUiState {
         val selected = if (mode == CalendarViewMode.MONTH) {
             val weeks = MonthGrid.cells(YearMonth.from(pageStart), weekStartDay())
-            selectedDate.takeIf { it in weeks.first().first()..weeks.last().last() } ?: pageStart
+            val grid = weeks.first().first()..weeks.last().last()
+            selectedDate.takeIf { it in grid } ?: today.takeIf { it in grid } ?: pageStart
         } else {
             datesFor(pageStart, mode, weekStartDay()).firstOrNull { it == today } ?: pageStart
         }
@@ -226,10 +234,12 @@ class CalendarViewModel @Inject constructor(
     private val schedule = EventSchedule(icsEditor, cn.vectory.calwidget.core.ical.DefaultRecurrenceExpander())
 
     // 冷启动与切换到月视图用同一套边界规则：今天超出可翻页月份（末页网格之后）时锚点落在末页，标题与网格一致。
-    private val today = LocalDate.now(zone)
+    /** 今天按需取当前日期：ViewModel 跨午夜保留时，「今」与落页规则仍用真实的今天。 */
+    private val today: LocalDate get() = LocalDate.now(zone)
     private val initialState = initialCalendarState(today)
     private val _state = MutableStateFlow(initialState)
     private var settingsApplied = false
+    private var userTouched = false
     val state: StateFlow<CalendarUiState> = _state.asStateFlow()
 
     private val _syncStatus = MutableStateFlow(SyncStatusUi())
@@ -242,9 +252,9 @@ class CalendarViewModel @Inject constructor(
         viewModelScope.launch {
             combine(settings.settings, dataVersion) { s, v -> s to v }.collect { (s, _) ->
                 val loadsData = _state.value.mode == CalendarViewMode.MONTH && _state.value.items.isEmpty()
-                val first = !settingsApplied
+                val untouched = !settingsApplied && !userTouched
                 settingsApplied = true
-                _state.update { it.withSettings(s.weekStart, s.showLunar, today, initialState, first) }
+                _state.update { it.withSettings(s.weekStart, s.showLunar, today, initialState, untouched) }
                 loadCalendars()
                 reload()
                 if (loadsData) refreshSyncCounts()
@@ -275,6 +285,7 @@ class CalendarViewModel @Inject constructor(
     /** 切换视图：以当前选中日为锚点，[mode] 与 [CalendarUiState.anchorDate] 同一次更新写入，首帧即落在含选中日的页。 */
     fun setMode(mode: CalendarViewMode) {
         if (_state.value.mode == mode) return
+        userTouched = true
         _state.update { it.switchedTo(mode) }
         reload()
     }
@@ -285,18 +296,18 @@ class CalendarViewModel @Inject constructor(
     internal fun onPageSettled(page: PagerIdentity, date: LocalDate) {
         val before = _state.value
         _state.update { current -> if (current.acceptsCallbacksFrom(page)) current.settledOn(date, today) else current }
+        if (_state.value !== before) {
+            userTouched = true
+            reload()
+        }
         // Pager 每次滚动结束都上报，落回原页时状态不变，不重复加载同一窗口。
-        if (_state.value !== before) reload()
     }
 
     /** 月历格选中（含「今」动画被打断后的补救选中）；只接受仍挂载的那一代月 Pager 的回调，迟到的回调丢弃。 */
     internal fun selectMonthDate(page: PagerIdentity, date: LocalDate) {
+        val current = _state.value
+        if (current.acceptsCallbacksFrom(page) && current.mode == CalendarViewMode.MONTH) userTouched = true
         _state.update { it.selectMonthDate(page, date) }
-    }
-
-    /** 「今」：月视图点击即选中今天（页面随后滑到今天所在月；被手势接管时按最终落页纠正），时间轴视图由落页决定选中日。 */
-    fun selectToday() {
-        _state.update { if (it.mode == CalendarViewMode.MONTH) it.copy(selectedDate = today) else it }
     }
 
     /** 跳转到指定日期（例如从「今天」或外部 deep link）。 */

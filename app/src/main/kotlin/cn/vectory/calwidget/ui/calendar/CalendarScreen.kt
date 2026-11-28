@@ -151,10 +151,7 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
                     Box(Modifier.padding(shadowPadding)) {
                         SmallFloatingActionButton(
                             onClick = {
-                                if (showReturnToToday && jump == null) {
-                                    vm.selectToday()
-                                    jump = today
-                                }
+                                if (showReturnToToday && jump == null) jump = today
                             },
                             shape = CircleShape,
                             containerColor = MaterialTheme.colorScheme.secondaryContainer,

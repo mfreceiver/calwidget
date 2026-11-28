@@ -95,8 +95,8 @@ internal fun MonthPager(
     }
     val weekStart = state.weekStartDay()
     LaunchedEffect(pagerState) {
-        // 每次滚动结束（动画或手势）都上报落页，页码没变也上报：「今」点击即选中今天，页面滑到今天所在月，
-        // 被手势接管后按最终落页由 ViewModel 纠正选中日（落回原月时选中日必须回到该月网格内）。
+        // 每次滚动结束（动画或手势）都上报落页，页码没变也上报：选中日由 ViewModel 按最终落页决定
+        // （落页网格含今天且原选中日不在网格内时选中今天），「今」动画被手势接管后无需 Pager 补选。
         snapshotFlow { pagerState.isScrollInProgress }.drop(1).filter { !it }.collect {
             onSettled(PagerEpoch.monthFor(pagerState.settledPage))
         }
@@ -106,7 +106,11 @@ internal fun MonthPager(
         val page = PagerEpoch.pageForMonth(date)
         try {
             if (pagerState.currentPage != page || pagerState.currentPageOffsetFraction != 0f || pagerState.isScrollInProgress) {
+                // 跨页：只负责滑动，选中今天由落页回调完成；被手势接管时同样按最终落页决定。
                 pagerState.animateScrollToPage(page, animationSpec = tween(260, easing = FastOutSlowInEasing))
+            } else {
+                // 已在今天所在月：没有滚动，不会产生落页回调，直接选中。
+                callbacks.onSelect(date)
             }
         } finally {
             onJumpConsumed()
