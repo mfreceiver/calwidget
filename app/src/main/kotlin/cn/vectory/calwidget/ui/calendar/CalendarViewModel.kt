@@ -2,6 +2,7 @@ package cn.vectory.calwidget.ui.calendar
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import cn.vectory.calwidget.core.domain.MonthGrid
 import cn.vectory.calwidget.core.ical.EventSchedule
 import cn.vectory.calwidget.core.ical.Occurrence
 import cn.vectory.calwidget.core.ical.IcsEditor
@@ -28,6 +29,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.DayOfWeek
 import java.time.LocalDate
+import java.time.YearMonth
 import java.time.ZoneId
 import java.time.temporal.TemporalAdjusters
 import javax.inject.Inject
@@ -157,7 +159,15 @@ class CalendarViewModel @Inject constructor(
 
     /** 翻页落定：新的窗口首日。 */
     fun onPageSettled(date: LocalDate) {
-        _state.update { it.copy(anchorDate = date, selectedDate = if (it.mode == CalendarViewMode.MONTH) it.selectedDate else date) }
+        _state.update { state ->
+            val selectedDate = if (state.mode == CalendarViewMode.MONTH) {
+                val weeks = MonthGrid.cells(YearMonth.from(date), state.weekStartDay())
+                state.selectedDate.takeIf { it in weeks.first().first()..weeks.last().last() } ?: date
+            } else {
+                date
+            }
+            state.copy(anchorDate = date, selectedDate = selectedDate)
+        }
         reload()
     }
 

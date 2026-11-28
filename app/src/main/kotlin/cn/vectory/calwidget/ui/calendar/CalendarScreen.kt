@@ -79,7 +79,7 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
     val state by vm.state.collectAsStateWithLifecycle()
     val sync by vm.syncStatus.collectAsStateWithLifecycle()
     val zone = ZoneId.systemDefault()
-    var jump by remember { mutableStateOf<LocalDate?>(null) }
+    var jump by remember(state.mode, state.weekStart) { mutableStateOf<LocalDate?>(null) }
     var detail by remember { mutableStateOf<Pair<String, Long?>?>(null) }
 
     LifecycleResumeEffect(Unit) {
@@ -155,11 +155,7 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
                     Box(Modifier.padding(shadowPadding)) {
                         SmallFloatingActionButton(
                             onClick = {
-                                if (showReturnToToday) {
-                                    val target = LocalDate.now(zone)
-                                    if (state.mode == CalendarViewMode.MONTH) vm.selectDate(target)
-                                    jump = target
-                                }
+                                if (showReturnToToday && jump == null) jump = LocalDate.now(zone)
                             },
                             shape = CircleShape,
                             containerColor = MaterialTheme.colorScheme.secondaryContainer,

@@ -1,6 +1,8 @@
 package cn.vectory.calwidget.ui.calendar
 
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -48,6 +50,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -63,6 +66,7 @@ import cn.vectory.calwidget.ui.theme.CalWidgetColors
 import cn.vectory.calwidget.ui.theme.LocalCalDarkTheme
 import cn.vectory.calwidget.ui.theme.calEventTonalStyle
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.first
 import java.time.DayOfWeek
 import java.time.Instant
 import java.time.LocalDate
@@ -125,22 +129,34 @@ internal fun TimelinePager(
     LaunchedEffect(pagerState) {
         snapshotFlow { pagerState.settledPage }.drop(1).collect { onSettled(dateFor(it)) }
     }
+    var hourRequest by remember { mutableStateOf<TodayHourRequest?>(null) }
     LaunchedEffect(jump) {
-        if (jump != null) {
-            val page = pageFor(jump)
-            if (page != pagerState.settledPage) pagerState.scrollToPage(page)
+        val date = jump ?: return@LaunchedEffect
+        val page = pageFor(date)
+        try {
+            if (pagerState.currentPage != page || pagerState.currentPageOffsetFraction != 0f || pagerState.isScrollInProgress) {
+                pagerState.animateScrollToPage(page, animationSpec = tween(260, easing = FastOutSlowInEasing))
+            }
+            if (!pagerState.isScrollInProgress && pagerState.settledPage == page) {
+                hourRequest = TodayHourRequest(date)
+            }
+        } finally {
             onJumpConsumed()
         }
     }
     HorizontalPager(state = pagerState, beyondViewportPageCount = 1, key = { it }, modifier = modifier) { page ->
+        val dates = datesFor(dateFor(page), state.mode, weekStart)
+        val request = hourRequest?.takeIf { it.date in dates }
         TimelineView(
-            dates = datesFor(dateFor(page), state.mode, weekStart),
+            dates = dates,
             items = state.items,
             zone = zone,
             callbacks = callbacks,
             colorOf = { id -> state.calendarById(id)?.effectiveColor ?: CalendarColors.DEFAULT_HEX_TEXT },
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier.fillMaxSize().testTag("时间轴页-${dates.first()}"),
             showLunar = showLunar,
+            hourRequest = request,
+            onHourRequestConsumed = { if (hourRequest === request) hourRequest = null },
         )
     }
 }
@@ -158,15 +174,19 @@ private const val MINUTES_PER_DAY = 24 * 60
 /** 一天内的事件分段（跨午夜拆分后的可见段）。 */
 private data class Segment(val item: EventSchedule.Scheduled, val startMin: Int, val endMin: Int)
 
+private class TodayHourRequest(val date: LocalDate)
+
 @Composable
-internal fun TimelineView(
+private fun TimelineView(
     dates: List<LocalDate>,
     items: List<EventSchedule.Scheduled>,
     zone: ZoneId,
     callbacks: TimelineCallbacks,
     colorOf: (calendarId: String) -> String,
     modifier: Modifier = Modifier,
-    showLunar: Boolean = true,
+    showLunar: Boolean,
+    hourRequest: TodayHourRequest?,
+    onHourRequestConsumed: () -> Unit,
 ) {
     val now = remember { mutableStateOf(Instant.now()) }
     LaunchedEffect(dates) {
@@ -178,15 +198,14 @@ internal fun TimelineView(
     val today = now.value.atZone(zone).toLocalDate()
     val scroll = rememberScrollState()
     val density = LocalDensity.current
+    val hourHeightPx = with(density) { HOUR_HEIGHT.toPx() }
     LaunchedEffect(dates, density) {
         val nowMin = if (today in dates) minutesOfDay(now.value, zone) else 8 * 60
-        val targetMin = (nowMin - 75).coerceAtLeast(0)
-        scroll.scrollTo(with(density) { (HOUR_HEIGHT * (targetMin.toFloat() / 60f)).toPx() }.roundToInt())
+        scroll.scrollTo(initialHourOffset(nowMin, hourHeightPx))
     }
     val perDay = remember(dates, items, zone) {
         dates.associateWith { day -> items.filter { it.occurrence.coversDate(day, zone) } }
     }
-    val hourHeightPx = with(density) { HOUR_HEIGHT.toPx() }
 
     CalSectionCard(
         modifier = modifier.padding(start = 12.dp, end = 12.dp, top = 4.dp),
@@ -213,7 +232,26 @@ internal fun TimelineView(
                 10.dp
             }
 
-            Column(Modifier.fillMaxSize().verticalScroll(scroll)) {
+            LaunchedEffect(hourRequest) {
+                if (hourRequest == null) return@LaunchedEffect
+                try {
+                    val viewportHeight = snapshotFlow { scroll.viewportSize }.first { it > 0 }
+                    if (hourRequest.date == today && !scroll.isScrollInProgress) {
+                        val nowMin = minutesOfDay(now.value, zone)
+                        val lineY = with(density) { topClearanceDp.roundToPx() } +
+                            hourHeightPx * nowMin / 60f - scroll.value
+                        val lineHeight = with(density) { 2.dp.toPx() }
+                        val overlayHeight = if (maxAllDay > 0) allDayOverlayHeightPx else 0
+                        if (lineY + lineHeight <= overlayHeight || lineY >= viewportHeight) {
+                            scroll.animateScrollTo(initialHourOffset(nowMin, hourHeightPx), tween(160))
+                        }
+                    }
+                } finally {
+                    onHourRequestConsumed()
+                }
+            }
+
+            Column(Modifier.fillMaxSize().testTag("时间轴滚动-${dates.first()}").verticalScroll(scroll)) {
                 Spacer(Modifier.height(topClearanceDp))
                 Row(
                     Modifier
@@ -257,6 +295,9 @@ internal fun TimelineView(
         }
     }
 }
+
+private fun initialHourOffset(nowMinute: Int, hourHeightPx: Float): Int =
+    ((nowMinute - 75).coerceAtLeast(0) * hourHeightPx / 60f).roundToInt()
 
 private fun segmentsFor(list: List<EventSchedule.Scheduled>, day: LocalDate, zone: ZoneId): List<Segment> {
     val dayStart = day.atStartOfDay(zone).toInstant()
@@ -619,6 +660,7 @@ private fun DayColumn(
         Box(
             Modifier
                 .fillMaxSize()
+                .testTag("空白时间格-$date")
                 .pointerInput(date, hourHeightPx, onEmptyTap) {
                     detectTapGestures { offset: Offset ->
                         val min = (offset.y / hourHeightPx * 60f).toInt().coerceIn(0, MINUTES_PER_DAY - 1)
@@ -654,7 +696,10 @@ private fun DayColumn(
         // 当前时间线
         if (isToday && nowMinute != null) {
             val yDp = HOUR_HEIGHT * (nowMinute / 60f)
-            Box(Modifier.fillMaxWidth().height(2.dp).offset(y = yDp).background(MaterialTheme.colorScheme.error))
+            Box(
+                Modifier.offset(y = yDp).fillMaxWidth().height(2.dp)
+                    .testTag("当前时间线-$date").background(MaterialTheme.colorScheme.error),
+            )
             Box(Modifier.offset(x = (-3).dp, y = yDp - 3.dp).size(8.dp).clip(CircleShape).background(MaterialTheme.colorScheme.error))
         }
     }

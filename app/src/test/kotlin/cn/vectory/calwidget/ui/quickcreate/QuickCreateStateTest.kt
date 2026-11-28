@@ -18,24 +18,31 @@ class QuickCreateStateTest {
     private val prefilled = LocalTime.of(14, 30)
 
     @Test
-    fun presetTimeFocusesTitle() {
-        val state = QuickCreateUiState.initial("14:30", date, prefilled)
-        assertTrue(state.initialFocusTitle)
-        assertFalse(state.keypadActive)
+    fun presetTimeStartsWithKeypadAndPreservesTime() {
+        val start = quickCreateStart(date.atTime(8, 0).atZone(ZoneId.systemDefault()), date, prefilled)
+        val state = QuickCreateUiState.initial(start.toLocalDate(), start.toLocalTime())
+        assertTrue(state.keypadActive)
+        assertEquals("14:30", state.timeParser.displayText)
+        assertEquals(prefilled, state.confirmedInput()?.time)
+        assertEquals(state, state.withKeypadInput(state.timeParser.onBackspace()))
+
+        val entered = state.withKeypadInput(state.timeParser.onDigit(9))
+        assertEquals("09", entered.timeParser.displayText)
+        assertNull(entered.confirmedInput())
+        assertEquals(prefilled, entered.withKeypadInput(entered.timeParser.onClear()).confirmedInput()?.time)
     }
 
     @Test
     fun fabAndWidgetPlusStartWithKeypad() {
-        for (argument in listOf(null, "", "  ")) {
-            val state = QuickCreateUiState.initial(argument, date, prefilled)
-            assertFalse(state.initialFocusTitle)
-            assertTrue(state.keypadActive)
-        }
+        val defaultStart = quickCreateStart(date.atTime(8, 5).atZone(ZoneId.systemDefault()), date, null)
+        val state = QuickCreateUiState.initial(defaultStart.toLocalDate(), defaultStart.toLocalTime())
+        assertTrue(state.keypadActive)
+        assertEquals(LocalTime.of(8, 30), state.confirmedInput()?.time)
     }
 
     @Test
     fun keypadUpdatesTimeOnlyWhenInputIsCompleteOrCleared() {
-        val state = QuickCreateUiState.initial(null, date, prefilled).copy(error = "先前的错误")
+        val state = QuickCreateUiState.initial(date, prefilled).copy(error = "先前的错误")
         val hour = state.withKeypadInput(state.timeParser.onDigit(9))
         val partial = hour.withKeypadInput(hour.timeParser.onDigit(3))
         assertEquals("09:3", partial.timeParser.displayText)
@@ -58,7 +65,7 @@ class QuickCreateStateTest {
 
     @Test
     fun blankTitleHandoffRetainsAllDaySelectionAndInclusiveEndDate() {
-        val state = QuickCreateUiState.initial(null, date, prefilled).copy(
+        val state = QuickCreateUiState.initial(date, prefilled).copy(
             allDay = true,
             allDayDuration = AllDayDurationOption.DAY_3,
             selectedCalendarId = "personal",
@@ -76,7 +83,7 @@ class QuickCreateStateTest {
 
     @Test
     fun blankTitleHandoffRetainsTimeEntryAndNextDayEnd() {
-        val state = QuickCreateUiState.initial(null, date, prefilled).copy(duration = QuickDurationOption.HOUR_1_5)
+        val state = QuickCreateUiState.initial(date, prefilled).copy(duration = QuickDurationOption.HOUR_1_5)
         val parser = listOf(2, 3, 3, 0).fold(state.timeParser) { input, digit -> input.onDigit(digit) }
         val pending = requireNotNull(state.withKeypadInput(parser).handoff("session"))
 
@@ -104,7 +111,7 @@ class QuickCreateStateTest {
 
     @Test
     fun allDayRoundTripKeepsTimedDurationAndPartialInput() {
-        val initial = QuickCreateUiState.initial(null, date, prefilled).copy(duration = QuickDurationOption.MIN_45)
+        val initial = QuickCreateUiState.initial(date, prefilled).copy(duration = QuickDurationOption.MIN_45)
         val partial = initial.withKeypadInput(initial.timeParser.onDigit(9).onDigit(3))
         val timed = partial.copy(allDay = true, allDayDuration = AllDayDurationOption.DAY_2).copy(allDay = false)
         assertEquals(QuickDurationOption.MIN_45, timed.duration)
@@ -114,7 +121,7 @@ class QuickCreateStateTest {
 
     @Test
     fun handoffUsesOnlyConfirmedTimeAndKeepsUnfinishedBuffer() {
-        val initial = QuickCreateUiState.initial(null, date, prefilled)
+        val initial = QuickCreateUiState.initial(date, prefilled)
         assertEquals(prefilled, initial.handoff("session")?.startTime)
         val partial = initial.withKeypadInput(initial.timeParser.onDigit(7).onDigit(3))
         assertNull(partial.handoff("session"))

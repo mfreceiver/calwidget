@@ -3,6 +3,8 @@ package cn.vectory.calwidget.ui
 import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.os.ParcelFileDescriptor
+import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Column
@@ -10,26 +12,33 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.click
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasTextExactly
+import androidx.compose.ui.test.isDisplayed
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelProvider
@@ -44,6 +53,7 @@ import cn.vectory.calwidget.core.model.Calendar
 import cn.vectory.calwidget.core.storage.AccountRepository
 import cn.vectory.calwidget.data.db.AndroidSqlDatabase
 import cn.vectory.calwidget.di.AppGraph
+import cn.vectory.calwidget.ui.common.EventText
 import cn.vectory.calwidget.ui.editor.DraftHandoff
 import cn.vectory.calwidget.ui.navigation.DeepLink
 import cn.vectory.calwidget.ui.navigation.Routes
@@ -74,7 +84,7 @@ class QuickCreateSessionsTest {
         val intent = DeepLink.intent(context, Routes.quickCreate("2026-12-02", null, null))
         ActivityScenario.launch<MainActivity>(intent).use { scenario ->
             val title = compose.onNodeWithContentDescription("日程标题")
-            title.assertIsDisplayed().performTextInput("First draft")
+            title.assertIsDisplayed().performClick().performTextInput("First draft")
             title.assertTextContains("First draft")
             scenario.recreate()
             title.assertTextContains("First draft")
@@ -98,7 +108,7 @@ class QuickCreateSessionsTest {
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         ActivityScenario.launch<WidgetQuickCreateActivity>(newIntent()).use { scenario ->
             val title = compose.onNodeWithContentDescription("日程标题")
-            title.performTextInput("First widget draft")
+            title.performClick().performTextInput("First widget draft")
             val first = scenario.currentSessionId()
             scenario.onActivity { it.startActivity(newIntent()) }
             compose.waitUntil(5_000) { scenario.currentSessionId() != first }
@@ -114,7 +124,7 @@ class QuickCreateSessionsTest {
         val intent = DeepLink.intent(context, Routes.quickCreate(date.toString(), null, null))
         ActivityScenario.launch<MainActivity>(intent).use { scenario ->
             val title = compose.onNodeWithContentDescription("日程标题")
-            title.performTextReplacement("拨盘草稿")
+            title.performClick().performTextReplacement("拨盘草稿")
             title.assertTextContains("拨盘草稿")
             // 先从标题工作区进入拨盘，再输入跨午夜时间。
             compose.onNodeWithText("→", substring = true).performClick()
@@ -171,7 +181,7 @@ class QuickCreateSessionsTest {
             val quick = DeepLink.intent(context, Routes.quickCreate(date.toString(), "12:10", ids.first()))
             ActivityScenario.launch<MainActivity>(quick).use { scenario ->
                 val title = compose.onNodeWithContentDescription("日程标题")
-                title.performTextInput("主界面草稿")
+                title.performClick().performTextInput("主界面草稿")
                 compose.onNodeWithContentDescription("工作日历").assertIsSelected()
                 compose.onNodeWithText("12:10").assertIsDisplayed()
                 compose.onNodeWithContentDescription("完整模式").performClick()
@@ -187,7 +197,7 @@ class QuickCreateSessionsTest {
                 scenario.onActivity { it.startActivity(widget) }
                 compose.onNodeWithContentDescription("完整模式").assertIsDisplayed()
                 // 主界面被挂件透明 Activity 覆盖时，其文本节点仍可能存在。
-                compose.onNodeWithText("日程标题").performTextInput("挂件草稿")
+                compose.onNodeWithText("日程标题").performClick().performTextInput("挂件草稿")
                 compose.onNodeWithContentDescription("个人日历").assertIsSelected()
                 compose.onNodeWithText("全天").performClick()
                 compose.onNodeWithText("2天").performClick()
@@ -350,6 +360,120 @@ class QuickCreateSessionsTest {
         }
     }
 
+    @Test
+    fun threeDayEmptySlotOpensPresetKeypadAndBackClosesSheet() {
+        grantNotifications()
+        val today = LocalDate.now()
+        val date = today.plusDays(1)
+        val time = LocalTime.now().let { it.withMinute(if (it.minute < 30) 0 else 30) }
+        val preset = "%02d:%02d".format(java.util.Locale.ROOT, time.hour, time.minute)
+        ActivityScenario.launch(MainActivity::class.java).use {
+            compose.onNodeWithContentDescription("切换视图，当前月").performClick()
+            compose.onNodeWithText("三天").performClick()
+            val viewport = compose.onNodeWithTag("时间轴滚动-$today").assertIsDisplayed()
+            val slot = compose.onNodeWithTag("空白时间格-$date").assertIsDisplayed()
+            fun openSlot() {
+                val grid = slot.getUnclippedBoundsInRoot()
+                val gridX = (grid.left + grid.right) / 2
+                val viewportBounds = viewport.getUnclippedBoundsInRoot()
+                val point = with(compose.density) {
+                    Offset(
+                        (gridX - viewportBounds.left).toPx(),
+                        (grid.top - viewportBounds.top + 56.dp * (time.hour + time.minute / 60f + 0.25f)).toPx(),
+                    )
+                }
+                viewport.performTouchInput { click(point) }
+                assertPresetKeypad(date, preset)
+            }
+
+            openSlot()
+            systemBack()
+            compose.onNodeWithContentDescription("完整模式").assertDoesNotExist()
+            viewport.assertIsDisplayed()
+            openSlot()
+            compose.onNodeWithContentDescription("日程标题").performTouchInput { click() }
+            compose.waitUntil(5_000) { imeShown() }
+            compose.onNodeWithContentDescription("退格").assertDoesNotExist()
+            systemBack()
+            waitForKeypadAfterIme()
+            assertPresetKeypad(date, preset)
+            systemBack()
+            compose.onNodeWithContentDescription("完整模式").assertDoesNotExist()
+            compose.onNodeWithContentDescription("切换视图，当前三天").assertIsDisplayed()
+            viewport.assertIsDisplayed()
+        }
+    }
+
+    @Test
+    fun presetDraftRestoresWithoutOpeningIme() {
+        grantNotifications()
+        val date = LocalDate.of(2026, 12, 2)
+        val quick = DeepLink.intent(context, Routes.quickCreate(date.toString(), "12:10", null))
+        ActivityScenario.launch<MainActivity>(quick).use { scenario ->
+            assertPresetKeypad(date, "12:10")
+            val title = compose.onNodeWithContentDescription("日程标题")
+            title.performClick().performTextInput("预填深链草稿")
+            compose.waitUntil(5_000) { imeShown() }
+            systemBack()
+            waitForKeypadAfterIme()
+            for (digit in "73") compose.onNode(hasTextExactly(digit.toString())).performClick()
+            scenario.recreate()
+            assertPresetKeypad(date, "07:3")
+            title.assertTextContains("预填深链草稿")
+            compose.onNodeWithText("→ 待补全").assertIsDisplayed()
+            compose.onNodeWithText("全天").performClick()
+            compose.onNodeWithText("2天").performClick()
+            scenario.recreate()
+            compose.onNodeWithText("12月2日 – 12月3日").assertIsDisplayed()
+            compose.onNodeWithContentDescription("退格").assertDoesNotExist()
+            title.assertTextContains("预填深链草稿").assertIsNotFocused()
+            assertFalse(imeShown())
+            compose.onNodeWithText("全天").performClick()
+            assertPresetKeypad(date, "07:3")
+            compose.onNode(hasTextExactly("0")).performClick()
+            compose.onNodeWithContentDescription("完整模式").performClick()
+            title.assertTextContains("预填深链草稿")
+            compose.onNodeWithContentDescription("开始时间 07:30").assertIsDisplayed()
+        }
+
+        val widget = Intent(context, WidgetQuickCreateActivity::class.java)
+            .putExtra(WidgetQuickCreateActivity.EXTRA_DATE, date.toString())
+            .putExtra(WidgetQuickCreateActivity.EXTRA_TIME, "08:40")
+        ActivityScenario.launch<WidgetQuickCreateActivity>(widget).use { scenario ->
+            assertPresetKeypad(date, "08:40")
+            val title = compose.onNodeWithContentDescription("日程标题")
+            title.performClick().performTextInput("预填挂件草稿")
+            compose.waitUntil(5_000) { imeShown() }
+            scenario.recreate()
+            compose.waitUntil(5_000) { !imeShown() }
+            assertPresetKeypad(date, "08:40")
+            title.assertTextContains("预填挂件草稿")
+        }
+    }
+
+    private fun assertPresetKeypad(date: LocalDate, time: String) {
+        compose.onNodeWithContentDescription("开始日期，${EventText.monthDay(date)}").assertIsDisplayed()
+        compose.onNodeWithText(time).assertIsDisplayed()
+        compose.onNodeWithContentDescription("退格").assertIsDisplayed()
+        compose.onNodeWithContentDescription("日程标题").assertIsNotFocused()
+        compose.onNodeWithContentDescription("保存").assertDoesNotExist()
+        assertFalse(imeShown())
+    }
+
+    private fun waitForKeypadAfterIme() {
+        compose.waitUntil(5_000) { !imeShown() }
+        compose.waitUntil(5_000) { compose.onNodeWithContentDescription("退格").isDisplayed() }
+    }
+
+    private fun systemBack() {
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+        compose.waitForIdle()
+    }
+
+    private fun imeShown(): Boolean =
+        ParcelFileDescriptor.AutoCloseInputStream(instrumentation.uiAutomation.executeShellCommand("dumpsys input_method"))
+            .bufferedReader().useLines { lines -> lines.any { it.trim() == "mInputShown=true" } }
+
     private fun grantNotifications() {
         instrumentation.uiAutomation.grantRuntimePermission(context.packageName, Manifest.permission.POST_NOTIFICATIONS)
     }
@@ -367,7 +491,7 @@ class QuickCreateSessionsTest {
             val intent = Intent(context, WidgetQuickCreateActivity::class.java)
                 .putExtra(WidgetQuickCreateActivity.EXTRA_CALENDAR_ID, id)
             ActivityScenario.launch<WidgetQuickCreateActivity>(intent).use { scenario ->
-                compose.onNodeWithContentDescription("日程标题").performTextInput("One saved event")
+                compose.onNodeWithContentDescription("日程标题").performClick().performTextInput("One saved event")
                 scenario.onActivity { activity ->
                     val host = ViewModelProvider(activity)[QuickCreateHost::class.java]
                     val request = checkNotNull(host.request.value)

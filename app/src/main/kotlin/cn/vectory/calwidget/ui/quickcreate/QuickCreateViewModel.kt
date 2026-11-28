@@ -45,7 +45,6 @@ data class QuickCreateUiState(
     val selectedCalendarId: String? = null,
     val timeParser: QuickTimeInputParser = QuickTimeInputParser(time),
     val keypadActive: Boolean = true,
-    val initialFocusTitle: Boolean = false,
     val error: String? = null,
     val errorSeq: Int = 0,
     val saving: Boolean = false,
@@ -87,17 +86,13 @@ data class QuickCreateUiState(
     }
 
     companion object {
-        internal fun initial(timeArg: String?, date: LocalDate, time: LocalTime): QuickCreateUiState {
-            val focusTitle = !timeArg.isNullOrBlank()
-            return QuickCreateUiState(
+        internal fun initial(date: LocalDate, time: LocalTime): QuickCreateUiState =
+            QuickCreateUiState(
                 date = date,
                 time = time,
                 duration = QuickDurationOption.DEFAULT,
                 allDayDuration = AllDayDurationOption.DEFAULT,
-                keypadActive = !focusTitle,
-                initialFocusTitle = focusTitle,
             )
-        }
     }
 }
 
@@ -118,7 +113,7 @@ internal class QuickCreateViewModel(
     private val calendarArg = request.calendarId
 
     private val _state = MutableStateFlow(
-        QuickCreateUiState.initial(timeArg, LocalDate.now(zone), QuickCreateDefaults.AFTER_HOURS_START),
+        QuickCreateUiState.initial(LocalDate.now(zone), QuickCreateDefaults.AFTER_HOURS_START),
     )
     val state: StateFlow<QuickCreateUiState> = _state.asStateFlow()
     val saved = MutableStateFlow<String?>(null)
@@ -148,7 +143,7 @@ internal class QuickCreateViewModel(
                     allDay = restored?.getBoolean("allDay") == true,
                     duration = QuickDurationOption.entries.firstOrNull { it.name == restored?.getString("duration") } ?: prefs.defaultDuration,
                     allDayDuration = AllDayDurationOption.entries.firstOrNull { it.name == restored?.getString("allDayDuration") } ?: prefs.defaultAllDayDuration,
-                    keypadActive = restored?.getBoolean("keypad") ?: timeArg.isNullOrBlank(),
+                    keypadActive = true,
                     calendars = editable,
                     selectedCalendarId = restored?.getString("calendar")?.takeIf { id -> editable.any { it.id == id } } ?: selected?.id,
                     defaultTimedReminderMinutes = prefs.timedReminderMinutes,
@@ -182,7 +177,7 @@ internal class QuickCreateViewModel(
             "title" to state.title, "allDay" to state.allDay, "date" to state.date.toString(),
             "time" to state.time.toString(), "duration" to state.duration.name, "allDayDuration" to state.allDayDuration.name,
             "calendar" to state.selectedCalendarId, "prefilled" to state.timeParser.prefilled.toString(),
-            "digits" to state.timeParser.buffer, "editing" to state.timeParser.editing, "keypad" to state.keypadActive,
+            "digits" to state.timeParser.buffer, "editing" to state.timeParser.editing,
             "error" to state.error,
         )
         _state.value = state

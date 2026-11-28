@@ -1,5 +1,8 @@
 package cn.vectory.calwidget.ui.calendar
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -34,12 +37,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -54,6 +57,7 @@ import cn.vectory.calwidget.ui.common.CalendarColors
 import cn.vectory.calwidget.ui.common.EventText
 import cn.vectory.calwidget.ui.theme.CalSectionCard
 import cn.vectory.calwidget.ui.theme.CalWidgetColors
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.drop
 import java.time.LocalDate
 import java.time.YearMonth
@@ -77,23 +81,28 @@ internal fun MonthPager(
 ) {
     val initialPage = remember { PagerEpoch.pageForMonth(state.anchorDate) }
     val pagerState = rememberPagerState(initialPage = initialPage, pageCount = { PagerEpoch.MONTH_PAGES })
-    val selectedDate by rememberUpdatedState(state.selectedDate)
-    val requestedDate by rememberUpdatedState(jump)
     val weekStart = state.weekStartDay()
-    LaunchedEffect(pagerState, weekStart) {
+    LaunchedEffect(pagerState) {
         snapshotFlow { pagerState.settledPage }.drop(1).collect {
-            val month = PagerEpoch.monthFor(it)
-            val weeks = MonthGrid.cells(YearMonth.from(month), weekStart)
-            if ((requestedDate ?: selectedDate) !in weeks.first().first()..weeks.last().last()) {
-                callbacks.onSelect(month)
-            }
-            onSettled(month)
+            onSettled(PagerEpoch.monthFor(it))
         }
     }
     LaunchedEffect(jump) {
-        if (jump != null) {
-            val page = PagerEpoch.pageForMonth(jump)
-            if (page != pagerState.settledPage) pagerState.scrollToPage(page)
+        val date = jump ?: return@LaunchedEffect
+        val page = PagerEpoch.pageForMonth(date)
+        try {
+            if (pagerState.currentPage != page || pagerState.currentPageOffsetFraction != 0f || pagerState.isScrollInProgress) {
+                pagerState.animateScrollToPage(page, animationSpec = tween(260, easing = FastOutSlowInEasing))
+            }
+            if (!pagerState.isScrollInProgress && pagerState.settledPage == page) {
+                callbacks.onSelect(date)
+            }
+        } catch (e: CancellationException) {
+            // 手势打断时若已越过目标页中线，落页大概率就是今天所在月：先选中今天，
+            // 最终落页若不是该月，onPageSettled 会按网格范围再纠偏。
+            if (pagerState.currentPage == page) callbacks.onSelect(date)
+            throw e
+        } finally {
             onJumpConsumed()
         }
     }
@@ -110,7 +119,7 @@ internal fun MonthPager(
             colorOf = { id -> state.calendarById(id)?.effectiveColor ?: CalendarColors.DEFAULT_HEX_TEXT },
             calendarNameOf = { id -> state.calendarById(id)?.displayName.orEmpty() },
             callbacks = callbacks,
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier.fillMaxSize().testTag("月历页-$month"),
         )
     }
 }
@@ -274,12 +283,19 @@ private fun MonthCell(
     val colors = items.map { colorOf(it.event.calendarId) }.distinct()
     val scheme = MaterialTheme.colorScheme
     val cellShape = RoundedCornerShape(10.dp)
-    val cellBackground = when {
+    val cellBackground by animateColorAsState(when {
         isSelected && isToday -> scheme.primary
         isSelected -> scheme.primaryContainer
         isToday -> scheme.primary.copy(alpha = 0.10f)
         else -> Color.Transparent
-    }
+    }, tween(160))
+    val cellForeground by animateColorAsState(when {
+        isSelected && isToday -> scheme.onPrimary
+        isSelected -> scheme.onPrimaryContainer
+        isToday -> scheme.primary
+        inMonth -> scheme.onSurface
+        else -> scheme.onSurfaceVariant.copy(alpha = 0.5f)
+    }, tween(160))
     val cellBorder = when {
         isSelected && !isToday -> Modifier.border(1.dp, scheme.primary.copy(alpha = 0.45f), cellShape)
         !isSelected && isToday -> Modifier.border(1.25.dp, scheme.primary, cellShape)
@@ -291,6 +307,7 @@ private fun MonthCell(
             .clip(cellShape)
             .background(cellBackground, cellShape)
             .then(cellBorder)
+            .testTag("日期格-$date")
             .selectable(selected = isSelected, role = Role.Button, onClick = onClick)
             .padding(vertical = 3.dp, horizontal = 2.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -306,23 +323,17 @@ private fun MonthCell(
                 fontSize = 15.sp,
                 lineHeight = 17.sp,
                 fontWeight = if (isSelected || isToday) FontWeight.Bold else FontWeight.Normal,
-                color = when {
-                    isSelected && isToday -> scheme.onPrimary
-                    isSelected -> scheme.onPrimaryContainer
-                    isToday -> scheme.primary
-                    inMonth -> scheme.onSurface
-                    else -> scheme.onSurfaceVariant.copy(alpha = 0.5f)
-                },
+                color = cellForeground,
                 maxLines = 1,
             )
             if (lunar != null) {
-                val lunarColor = when {
+                val lunarColor by animateColorAsState(when {
                     isSelected && isToday -> scheme.onPrimary.copy(alpha = 0.88f)
                     isSelected -> if (Lunar.isMonthName(lunar)) scheme.primary else scheme.onPrimaryContainer.copy(alpha = 0.80f)
                     !inMonth -> (if (Lunar.isMonthName(lunar)) scheme.primary else scheme.onSurfaceVariant).copy(alpha = 0.5f)
                     Lunar.isMonthName(lunar) -> scheme.primary
                     else -> scheme.onSurfaceVariant
-                }
+                }, tween(160))
                 Text(
                     lunar,
                     style = MaterialTheme.typography.labelSmall,

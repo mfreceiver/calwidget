@@ -147,12 +147,10 @@ internal fun ColumnScope.QuickCreateSheetContent(
         vm.setKeypadActive(true)
     }
 
-    LaunchedEffect(state.loading) {
-        if (!state.loading && !state.keypadActive && !state.allDay) {
-            titleFocus.requestFocus()
-            keyboard?.show()
-        }
-    }
+    val initialErrorSeq = remember { state.errorSeq }
+    // 配置变更后组合重建：保留下来的 ViewModel 可能仍处于标题输入态（输入法已随界面销毁），
+    // 首帧回到拨盘；进程重建的草稿恢复已在 ViewModel 内置为拨盘。
+    LaunchedEffect(Unit) { vm.setKeypadActive(true) }
     LaunchedEffect(imeVisible, titleFocused) {
         if (imeVisible && titleFocused) titleImeWasVisible = true
         if (!imeVisible && titleImeWasVisible) {
@@ -163,7 +161,7 @@ internal fun ColumnScope.QuickCreateSheetContent(
     LaunchedEffect(state.error, state.errorSeq) {
         when (state.error) {
             QuickTimeInputParser.INCOMPLETE_MESSAGE -> showKeypad()
-            "请输入标题" -> {
+            "请输入标题" -> if (state.errorSeq != initialErrorSeq) {
                 titleFocus.requestFocus()
                 keyboard?.show()
             }
