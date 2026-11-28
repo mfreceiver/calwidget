@@ -14,6 +14,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import cn.vectory.calwidget.core.model.AppSettings
 import cn.vectory.calwidget.core.model.ThemeMode
 import cn.vectory.calwidget.data.settings.SettingsRepository
+import cn.vectory.calwidget.ui.editor.DraftHandoff
 import cn.vectory.calwidget.ui.navigation.DeepLink
 import cn.vectory.calwidget.ui.navigation.Routes
 import cn.vectory.calwidget.ui.quickcreate.QuickCreateHost
@@ -52,9 +53,12 @@ class WidgetQuickCreateActivity : AppCompatActivity() {
                     key(session.sessionId) {
                         QuickCreateSheet(
                             vm = quickCreate.editor(session),
-                            onOpenFullEditor = {
+                            onOpenFullEditor = { pending ->
                                 if (quickCreate.close(session.sessionId)) {
-                                    startActivity(DeepLink.intent(this, Routes.editor(Routes.NEW_EVENT_ID)))
+                                    startActivity(
+                                        DeepLink.intent(this, Routes.editor(Routes.NEW_EVENT_ID))
+                                            .putExtra(DraftHandoff.EXTRA_HANDOFF, pending.toBundle()),
+                                    )
                                     finish()
                                 }
                             },

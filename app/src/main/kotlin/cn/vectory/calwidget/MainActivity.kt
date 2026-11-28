@@ -23,15 +23,16 @@ import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.navigation.NavHostController
 import androidx.navigation.compose.rememberNavController
 import cn.vectory.calwidget.core.model.AppSettings
 import cn.vectory.calwidget.core.model.ThemeMode
 import cn.vectory.calwidget.data.settings.SettingsRepository
 import cn.vectory.calwidget.di.AppGraph
+import cn.vectory.calwidget.ui.editor.DraftHandoff
 import cn.vectory.calwidget.ui.navigation.CalWidgetNavHost
 import cn.vectory.calwidget.ui.navigation.DeepLink
 import cn.vectory.calwidget.ui.navigation.Routes
+import cn.vectory.calwidget.ui.navigation.navigateWithHandoff
 import cn.vectory.calwidget.ui.theme.CalWidgetTheme
 import cn.vectory.calwidget.widget.WidgetUpdater
 import dagger.hilt.android.AndroidEntryPoint
@@ -51,7 +52,7 @@ class MainActivity : AppCompatActivity() {
     lateinit var settingsRepository: SettingsRepository
 
     /** 待处理的外部路由；由 Compose 侧消费后清空。 */
-    private var pendingRoute by mutableStateOf<String?>(null)
+    private var pendingRequest by mutableStateOf<NavigationRequest?>(null)
 
     /** Android 13+ 运行时通知权限（提醒通知）；拒绝不打断使用，设置页自检卡可再次引导。 */
     private val requestNotifications =
@@ -61,7 +62,7 @@ class MainActivity : AppCompatActivity() {
         installSplashScreen()
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        pendingRoute = if (savedInstanceState == null) consumeDeepLink(intent) else savedInstanceState.getString(DeepLink.EXTRA_ROUTE)
+        pendingRequest = if (savedInstanceState == null) consumeDeepLink(intent) else savedInstanceState.toNavigationRequest()
         if (savedInstanceState == null &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
@@ -97,11 +98,15 @@ class MainActivity : AppCompatActivity() {
             }
 
             val navController = rememberNavController()
-            val route = pendingRoute
-            LaunchedEffect(route) {
-                if (route != null) {
-                    navController.navigateFromOutside(route)
-                    pendingRoute = null
+            val request = pendingRequest
+            LaunchedEffect(request) {
+                if (request != null) {
+                    if (request.route == Routes.CALENDAR) {
+                        navController.popBackStack(route = Routes.CALENDAR, inclusive = false)
+                    } else {
+                        navController.navigateWithHandoff(request.route, request.handoff)
+                    }
+                    pendingRequest = null
                 }
             }
 
@@ -128,24 +133,29 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        pendingRoute = consumeDeepLink(intent)
+        pendingRequest = consumeDeepLink(intent)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        outState.putString(DeepLink.EXTRA_ROUTE, pendingRoute)
+        outState.putString(DeepLink.EXTRA_ROUTE, pendingRequest?.route)
+        outState.putBundle(DraftHandoff.EXTRA_HANDOFF, pendingRequest?.handoff?.toBundle())
     }
 
-    private fun consumeDeepLink(intent: Intent?): String? =
-        intent?.getStringExtra(DeepLink.EXTRA_ROUTE)?.takeIf { it.isNotBlank() }
-            ?.also { intent.removeExtra(DeepLink.EXTRA_ROUTE) }
-}
-
-/** 外部路由：回到日历页时清掉其上的页面栈，其它页面直接叠加。 */
-private fun NavHostController.navigateFromOutside(route: String) {
-    if (route == Routes.CALENDAR) {
-        popBackStack(route = Routes.CALENDAR, inclusive = false)
-    } else {
-        navigate(route)
+    private fun consumeDeepLink(intent: Intent?): NavigationRequest? {
+        val request = intent?.extras?.toNavigationRequest()
+        intent?.removeExtra(DeepLink.EXTRA_ROUTE)
+        intent?.removeExtra(DraftHandoff.EXTRA_HANDOFF)
+        return request
     }
+
+    private fun Bundle.toNavigationRequest(): NavigationRequest? {
+        val route = getString(DeepLink.EXTRA_ROUTE)?.takeIf { it.isNotBlank() } ?: return null
+        val handoff = if (route == Routes.editor(Routes.NEW_EVENT_ID)) {
+            runCatching { getBundle(DraftHandoff.EXTRA_HANDOFF)?.let(DraftHandoff::fromBundle) }.getOrNull()
+        } else null
+        return NavigationRequest(route, handoff)
+    }
+
+    private data class NavigationRequest(val route: String, val handoff: DraftHandoff.Pending?)
 }

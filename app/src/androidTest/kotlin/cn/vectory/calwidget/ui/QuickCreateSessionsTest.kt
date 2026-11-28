@@ -1,30 +1,63 @@
 package cn.vectory.calwidget.ui
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.hasTextExactly
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import cn.vectory.calwidget.MainActivity
+import cn.vectory.calwidget.core.domain.QuickTimeInputParser
 import cn.vectory.calwidget.core.model.Account
 import cn.vectory.calwidget.core.model.Calendar
 import cn.vectory.calwidget.core.storage.AccountRepository
 import cn.vectory.calwidget.data.db.AndroidSqlDatabase
 import cn.vectory.calwidget.di.AppGraph
+import cn.vectory.calwidget.ui.editor.DraftHandoff
 import cn.vectory.calwidget.ui.navigation.DeepLink
 import cn.vectory.calwidget.ui.navigation.Routes
 import cn.vectory.calwidget.ui.quickcreate.QuickCreateHost
+import cn.vectory.calwidget.ui.quickcreate.QuickCreateRequest
+import cn.vectory.calwidget.ui.quickcreate.QuickCreateSheetContent
+import cn.vectory.calwidget.ui.theme.CalWidgetTheme
 import cn.vectory.calwidget.widget.WidgetQuickCreateActivity
+import java.time.LocalDate
+import java.time.LocalTime
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -74,6 +107,253 @@ class QuickCreateSessionsTest {
         }
     }
 
+    @Test
+    fun keypadHandoffSurvivesImmediateRecreationTwiceAndDoesNotLeak() {
+        grantNotifications()
+        val date = LocalDate.now().withMonth(12).withDayOfMonth(2)
+        val intent = DeepLink.intent(context, Routes.quickCreate(date.toString(), null, null))
+        ActivityScenario.launch<MainActivity>(intent).use { scenario ->
+            val title = compose.onNodeWithContentDescription("日程标题")
+            title.performTextReplacement("拨盘草稿")
+            title.assertTextContains("拨盘草稿")
+            // 先从标题工作区进入拨盘，再输入跨午夜时间。
+            compose.onNodeWithText("→", substring = true).performClick()
+            for (digit in listOf("2", "3", "3", "0")) compose.onNode(hasTextExactly(digit)).performClick()
+            compose.onNodeWithText("23:30").assertIsDisplayed()
+            compose.onNodeWithText("→ 次日 00:30").assertIsDisplayed()
+
+            compose.onNodeWithContentDescription("完整模式").performClick()
+            scenario.recreate()
+            fun assertEditor() {
+                title.assertTextContains("拨盘草稿")
+                compose.onNodeWithContentDescription("开始日期 12月2日").assertIsDisplayed()
+                compose.onNodeWithContentDescription("结束日期 12月3日").assertIsDisplayed()
+                compose.onNodeWithContentDescription("开始时间 23:30").assertIsDisplayed()
+                compose.onNodeWithContentDescription("结束时间 00:30").assertIsDisplayed()
+                compose.onNodeWithContentDescription("全天").assertIsOff()
+            }
+            assertEditor()
+            scenario.recreate()
+            assertEditor()
+            compose.onNodeWithContentDescription("关闭").performClick()
+            compose.onNodeWithContentDescription("完整模式").assertDoesNotExist()
+            scenario.onActivity { it.startActivity(DeepLink.intent(context, Routes.editor(Routes.NEW_EVENT_ID))) }
+            compose.waitUntil(5_000) { compose.onAllNodesWithContentDescription("日程标题").fetchSemanticsNodes().size == 1 }
+            compose.onNodeWithText("拨盘草稿").assertDoesNotExist()
+        }
+    }
+
+    @Test
+    fun unfinishedTimeBlocksExpansionUntilCorrected() {
+        grantNotifications()
+        ActivityScenario.launch<MainActivity>(DeepLink.intent(context, Routes.quickCreate(null, null, null))).use {
+            for (digit in listOf("7", "3", "0")) compose.onNode(hasTextExactly(digit)).performClick()
+            compose.onNodeWithContentDescription("退格").performClick()
+            val expand = compose.onNodeWithContentDescription("完整模式")
+            repeat(2) {
+                expand.performClick()
+                compose.onNodeWithText("07:3").assertIsDisplayed()
+                compose.onNodeWithText("→ 待补全").assertIsDisplayed()
+                compose.onNodeWithText(QuickTimeInputParser.INCOMPLETE_MESSAGE).assertIsDisplayed()
+            }
+            compose.onNode(hasTextExactly("0")).performClick()
+            compose.onNodeWithText(QuickTimeInputParser.INCOMPLETE_MESSAGE).assertDoesNotExist()
+            expand.performClick()
+            compose.onNodeWithContentDescription("开始时间 07:30").assertIsDisplayed()
+        }
+    }
+
+    @Test
+    fun titleImeAndWidgetHandoffsKeepSeparateDraftsAndSaveOnce() {
+        grantNotifications()
+        withTestCalendars(context, listOf("工作日历", "个人日历")) { ids ->
+            val date = LocalDate.now().withMonth(12).withDayOfMonth(2)
+            val quick = DeepLink.intent(context, Routes.quickCreate(date.toString(), "12:10", ids.first()))
+            ActivityScenario.launch<MainActivity>(quick).use { scenario ->
+                val title = compose.onNodeWithContentDescription("日程标题")
+                title.performTextInput("主界面草稿")
+                compose.onNodeWithContentDescription("工作日历").assertIsSelected()
+                compose.onNodeWithText("12:10").assertIsDisplayed()
+                compose.onNodeWithContentDescription("完整模式").performClick()
+                title.assertTextContains("主界面草稿")
+                compose.onNodeWithText("工作日历").assertIsDisplayed()
+                compose.onNodeWithContentDescription("开始时间 12:10").assertIsDisplayed()
+                compose.onNodeWithContentDescription("结束时间 13:10").assertIsDisplayed()
+
+                val widget = Intent(context, WidgetQuickCreateActivity::class.java)
+                    .putExtra(WidgetQuickCreateActivity.EXTRA_DATE, date.toString())
+                    .putExtra(WidgetQuickCreateActivity.EXTRA_TIME, "08:40")
+                    .putExtra(WidgetQuickCreateActivity.EXTRA_CALENDAR_ID, ids.last())
+                scenario.onActivity { it.startActivity(widget) }
+                compose.onNodeWithContentDescription("完整模式").assertIsDisplayed()
+                // 主界面被挂件透明 Activity 覆盖时，其文本节点仍可能存在。
+                compose.onNodeWithText("日程标题").performTextInput("挂件草稿")
+                compose.onNodeWithContentDescription("个人日历").assertIsSelected()
+                compose.onNodeWithText("全天").performClick()
+                compose.onNodeWithText("2天").performClick()
+                compose.onNodeWithText("12月2日 – 12月3日").assertIsDisplayed()
+                compose.onNodeWithContentDescription("完整模式").performClick()
+                scenario.recreate()
+                title.assertTextContains("挂件草稿")
+                compose.onNodeWithContentDescription("全天").assertIsOn()
+                compose.onNodeWithText("个人日历").assertIsDisplayed()
+                compose.onNodeWithContentDescription("开始日期 12月2日").assertIsDisplayed()
+                compose.onNodeWithContentDescription("结束日期 12月3日").assertIsDisplayed()
+                title.performTextReplacement("恢复后继续编辑")
+                compose.onNodeWithContentDescription("备注").performScrollTo().performTextReplacement("续写备注")
+                val save = compose.onNodeWithContentDescription("保存")
+                save.performSemanticsAction(SemanticsActions.OnClick) { action ->
+                    action()
+                    action()
+                }
+                compose.waitUntil(5_000) { AppGraph.events.listByCalendar(ids.last()).size == 1 }
+                assertEquals(listOf("恢复后继续编辑"), AppGraph.events.listByCalendar(ids.last()).map { it.summary })
+                title.assertTextContains("主界面草稿")
+                compose.onNodeWithContentDescription("关闭").performClick()
+                compose.onNodeWithContentDescription("完整模式").assertDoesNotExist()
+            }
+        }
+    }
+
+    @Test
+    fun coldExternalHandoffOpensOnlyOnceAndRejectsMalformedExtra() {
+        grantNotifications()
+        val route = Routes.editor(Routes.NEW_EVENT_ID)
+        val date = LocalDate.now().withMonth(12).withDayOfMonth(2)
+        val pending = DraftHandoff.Pending(
+            "cold-external", "外部入口草稿", null, false,
+            date, LocalTime.of(10, 15), date, LocalTime.of(11, 15),
+        )
+        val intent = DeepLink.intent(context, route).putExtra(DraftHandoff.EXTRA_HANDOFF, pending.toBundle())
+        ActivityScenario.launch<MainActivity>(intent).use { scenario ->
+            val title = compose.onNodeWithContentDescription("日程标题")
+            title.assertTextContains(pending.title)
+            scenario.recreate()
+            title.assertTextContains(pending.title)
+            compose.onNodeWithContentDescription("关闭").performClick()
+            title.assertDoesNotExist()
+            scenario.onActivity {
+                it.startActivity(DeepLink.intent(context, route).putExtra(DraftHandoff.EXTRA_HANDOFF, "invalid"))
+            }
+            title.assertIsDisplayed()
+            compose.onNodeWithText(pending.title).assertDoesNotExist()
+        }
+    }
+
+    @Test
+    fun missingEventShowsMessageWithoutOpeningNewEditor() {
+        grantNotifications()
+        val intent = DeepLink.intent(context, Routes.editor("missing-event-test"))
+            .putExtra(DraftHandoff.EXTRA_HANDOFF, DraftHandoff.Pending(
+                "other-session", "另一份草稿", null, false,
+                LocalDate.of(2026, 12, 2), LocalTime.of(9, 0),
+                LocalDate.of(2026, 12, 2), LocalTime.of(10, 0),
+            ).toBundle())
+        ActivityScenario.launch<MainActivity>(intent).use {
+            compose.onNodeWithText("日程不存在").assertIsDisplayed()
+            compose.onNodeWithContentDescription("日程标题").assertDoesNotExist()
+            compose.onNodeWithContentDescription("保存").assertDoesNotExist()
+            compose.onNodeWithContentDescription("关闭").performClick()
+            compose.onNodeWithContentDescription("新建日程").assertIsDisplayed()
+        }
+    }
+
+    @Test
+    fun quickCreateCalendarCountsAndControlPositions() {
+        val names = listOf("工作", "个人", "家庭", "第四本日历的完整名称")
+        for (count in 0..4) {
+            withTestCalendars(context, names.take(count)) { ids ->
+                val intent = Intent(context, WidgetQuickCreateActivity::class.java)
+                    .putExtra(WidgetQuickCreateActivity.EXTRA_CALENDAR_ID, ids.firstOrNull())
+                ActivityScenario.launch<WidgetQuickCreateActivity>(intent).use {
+                    val title = compose.onNodeWithContentDescription("日程标题").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+                    val toggle = compose.onNodeWithText("全天").assertHeightIsAtLeast(48.dp).fetchSemanticsNode().boundsInRoot
+                    val time = compose.onNodeWithText("→", substring = true).fetchSemanticsNode().boundsInRoot
+                    assertTrue(time.right <= toggle.left)
+                    assertTrue(title.bottom <= time.top)
+                    assertEquals(1, compose.onAllNodesWithText("全天").fetchSemanticsNodes().size)
+                    assertTrue(compose.onNodeWithContentDescription("开始日期，", substring = true)
+                        .fetchSemanticsNode().boundsInRoot.right <= compose.onNode(hasTextExactly("1"))
+                        .fetchSemanticsNode().boundsInRoot.left)
+                    when (count) {
+                        0 -> {
+                            compose.onNodeWithText("当前没有可编辑的日历").assertIsDisplayed()
+                            compose.onNodeWithText("保存日程").assertIsNotEnabled()
+                            compose.onNodeWithContentDescription("完整模式").assertIsDisplayed()
+                        }
+                        4 -> {
+                            compose.onNodeWithContentDescription("选择日历，工作").performClick()
+                            compose.onNodeWithText("工作").assertIsSelected()
+                            compose.onNodeWithText(names.last()).performClick()
+                            compose.onNodeWithContentDescription("选择日历，${names.last()}").assertIsDisplayed()
+                        }
+                        else -> {
+                            val first = compose.onNodeWithContentDescription("工作").assertIsSelected().fetchSemanticsNode().boundsInRoot
+                            assertTrue(title.right <= first.left)
+                            assertTrue(first.center.y in title.top..title.bottom)
+                            names.take(count).forEach { compose.onNodeWithContentDescription(it).assertIsDisplayed() }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun longCalendarNamesWrapBelowTitleAt360dpAndDoubleFontScale() {
+        val names = listOf("工作日历的完整中文名称", "个人日历的完整中文名称", "家庭日历的完整中文名称")
+        withTestCalendars(context, names) { ids ->
+            ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
+                val date = LocalDate.now().withMonth(12).withDayOfMonth(31)
+                scenario.onActivity { activity ->
+                    val host = ViewModelProvider(activity)[QuickCreateHost::class.java]
+                    val request = QuickCreateRequest(date.toString(), null, ids.first())
+                    host.open(request)
+                    val vm = host.editor(request)
+                    activity.setContent {
+                        val density = LocalDensity.current
+                        val state by vm.state.collectAsStateWithLifecycle()
+                        CompositionLocalProvider(LocalDensity provides Density(density.density, 2f)) {
+                            CalWidgetTheme(darkTheme = false) {
+                                Column(Modifier.width(360.dp)) {
+                                    QuickCreateSheetContent(state, vm, canDismiss = true, onOpenFullEditor = {}, onCancelled = {})
+                                }
+                            }
+                        }
+                    }
+                }
+                val title = compose.onNodeWithContentDescription("日程标题").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+                for (name in names) {
+                    val chip = compose.onNodeWithContentDescription(name).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+                    assertTrue(title.bottom <= chip.top)
+                    assertTrue(chip.right <= title.right)
+                }
+                compose.onNodeWithContentDescription(names.last()).performClick().assertIsSelected()
+                compose.onNodeWithText("全天").assertHeightIsAtLeast(48.dp)
+                for (digit in "0123456789") {
+                    compose.onNode(hasTextExactly(digit.toString())).assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+                }
+                compose.onNodeWithContentDescription("开始日期，12月31日").assertIsDisplayed()
+                for (digit in "2330") compose.onNode(hasTextExactly(digit.toString())).performClick()
+                val start = compose.onNodeWithText("23:30", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+                val end = compose.onNodeWithText("→ 次日 00:30", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+                assertTrue("开始 $start，结束 $end", start.bottom <= end.top)
+                compose.onNodeWithText("全天").performClick()
+                compose.onNodeWithText("12月31日 · 全天").assertIsDisplayed()
+                compose.onNodeWithText("2天").performClick()
+                compose.onNodeWithText("${date.year}年12月31日 – ${date.year + 1}年1月1日").assertIsDisplayed()
+                compose.onNodeWithText("全天").performClick()
+                compose.onNodeWithText("23:30").assertIsDisplayed()
+                compose.onNodeWithText("→ 次日 00:30").assertIsDisplayed()
+                compose.onNodeWithText("保存日程").assertIsDisplayed()
+            }
+        }
+    }
+
+    private fun grantNotifications() {
+        instrumentation.uiAutomation.grantRuntimePermission(context.packageName, Manifest.permission.POST_NOTIFICATIONS)
+    }
+
     private fun ActivityScenario<WidgetQuickCreateActivity>.currentSessionId(): String? {
         var id: String? = null
         onActivity { id = ViewModelProvider(it)[QuickCreateHost::class.java].request.value?.sessionId }
@@ -82,39 +362,48 @@ class QuickCreateSessionsTest {
 
     @Test
     fun widgetSaveRejectsSecondSubmissionInSameSession() {
-        val id = "quick-session-instrumentation"
-        AndroidSqlDatabase.open(context).use { db ->
-            val accounts = AccountRepository(db)
-            val existing = accounts.get()
-            if (existing == null) {
-                accounts.upsert(Account(Account.SINGLE_ACCOUNT_ID, "https://example.invalid/", "fixture", "fixture", null, null, 0, 0))
-            }
-            try {
-                AppGraph.calendars.upsert(Calendar(
-                    id, Account.SINGLE_ACCOUNT_ID, "/fixture/", "测试日历", null, null,
-                    true, false, false, false, null, null, 0, 0,
-                ))
-                val intent = Intent(context, WidgetQuickCreateActivity::class.java)
-                    .putExtra(WidgetQuickCreateActivity.EXTRA_CALENDAR_ID, id)
-                ActivityScenario.launch<WidgetQuickCreateActivity>(intent).use { scenario ->
-                    compose.onNodeWithContentDescription("日程标题").performTextInput("One saved event")
-                    scenario.onActivity { activity ->
-                        val host = ViewModelProvider(activity)[QuickCreateHost::class.java]
-                        val request = checkNotNull(host.request.value)
-                        val vm = host.editor(request)
-                        vm.save()
-                        vm.save()
-                        assertFalse(vm.switchToFullMode())
-                        assertFalse(host.close(request.sessionId))
-                    }
-                    compose.waitUntil(5_000) { AppGraph.events.listByCalendar(id).size == 1 }
-                    compose.waitUntil(5_000) { scenario.state == androidx.lifecycle.Lifecycle.State.DESTROYED }
-                    assertEquals(listOf("One saved event"), AppGraph.events.listByCalendar(id).map { it.summary })
+        withTestCalendars(context, listOf("测试日历")) { ids ->
+            val id = ids.single()
+            val intent = Intent(context, WidgetQuickCreateActivity::class.java)
+                .putExtra(WidgetQuickCreateActivity.EXTRA_CALENDAR_ID, id)
+            ActivityScenario.launch<WidgetQuickCreateActivity>(intent).use { scenario ->
+                compose.onNodeWithContentDescription("日程标题").performTextInput("One saved event")
+                scenario.onActivity { activity ->
+                    val host = ViewModelProvider(activity)[QuickCreateHost::class.java]
+                    val request = checkNotNull(host.request.value)
+                    val vm = host.editor(request)
+                    vm.save()
+                    vm.save()
+                    assertNull(vm.switchToFullMode())
+                    assertFalse(host.close(request.sessionId))
                 }
-            } finally {
-                AppGraph.calendars.delete(id)
-                if (existing == null) accounts.delete()
+                compose.waitUntil(5_000) { AppGraph.events.listByCalendar(id).size == 1 }
+                compose.waitUntil(5_000) { scenario.state == androidx.lifecycle.Lifecycle.State.DESTROYED }
+                assertEquals(listOf("One saved event"), AppGraph.events.listByCalendar(id).map { it.summary })
             }
+        }
+    }
+}
+
+internal fun withTestCalendars(context: Context, names: List<String>, test: (List<String>) -> Unit) {
+    AndroidSqlDatabase.open(context).use { db ->
+        val accounts = AccountRepository(db)
+        val existing = accounts.get()
+        if (existing == null) {
+            accounts.upsert(Account(Account.SINGLE_ACCOUNT_ID, "https://example.invalid/", "fixture", "fixture", null, null, 0, 0))
+        }
+        val ids = names.indices.map { "quick-session-instrumentation-$it" }
+        try {
+            ids.zip(names).forEachIndexed { index, (id, name) ->
+                AppGraph.calendars.upsert(Calendar(
+                    id, Account.SINGLE_ACCOUNT_ID, "/fixture/$index/", name, null, null,
+                    true, false, false, false, null, null, index, 0,
+                ))
+            }
+            test(ids)
+        } finally {
+            ids.forEach(AppGraph.calendars::delete)
+            if (existing == null) accounts.delete()
         }
     }
 }

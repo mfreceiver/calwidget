@@ -102,10 +102,7 @@ import java.time.temporal.ChronoUnit
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun FullEditorScreen(
-    eventId: String,
-    date: String?,
-    time: String?,
-    calendarId: String?,
+    handoff: DraftHandoff.Pending?,
     onSaved: (eventId: String) -> Unit,
     onCancelled: () -> Unit,
     modifier: Modifier = Modifier,
@@ -125,6 +122,7 @@ fun FullEditorScreen(
     }
     var datePickerFor by remember { mutableStateOf<String?>(null) }
 
+    LaunchedEffect(vm) { vm.initialize(handoff) }
     LaunchedEffect(saved) { saved?.let(onSaved) }
     LaunchedEffect(state.deleted) { if (state.deleted) onCancelled() }
 
@@ -174,12 +172,12 @@ fun FullEditorScreen(
                 title = { Text(if (state.isNew) "新建日程" else "编辑日程") },
                 navigationIcon = { IconButton(onClick = onCancelled) { Icon(Icons.Outlined.Close, contentDescription = "关闭") } },
                 actions = {
-                    if (!state.isNew) {
+                    if (!state.isNew && !state.eventMissing) {
                         IconButton(onClick = { vm.showDelete(true) }, enabled = !state.saving && !state.deleting) {
                             Icon(Icons.Outlined.DeleteOutline, contentDescription = "删除日程", tint = MaterialTheme.colorScheme.error)
                         }
                     }
-                    FilledIconButton(
+                    if (!state.eventMissing) FilledIconButton(
                         onClick = vm::save,
                         enabled = state.canSave,
                         modifier = Modifier.padding(end = 8.dp),
@@ -199,6 +197,10 @@ fun FullEditorScreen(
             Box(Modifier.fillMaxSize().padding(innerPadding), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator()
             }
+        } else if (state.eventMissing) {
+            Box(Modifier.fillMaxSize().padding(innerPadding), contentAlignment = Alignment.Center) {
+                Text("日程不存在")
+            }
         } else {
             Column(
                 Modifier.fillMaxSize().padding(innerPadding).consumeWindowInsets(innerPadding).imePadding()
@@ -213,7 +215,7 @@ fun FullEditorScreen(
                     )
                 }
                 CalSectionCard(contentPadding = PaddingValues(vertical = 2.dp)) {
-                    EditorTitleField(state.title, vm::onTitleChange)
+                    EditorTitleField(state.title, vm::onTitleChange, Modifier.fillMaxWidth())
                 }
                 CalSectionCard(contentPadding = PaddingValues(16.dp)) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {

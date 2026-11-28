@@ -1,11 +1,13 @@
 package cn.vectory.calwidget.ui.quickcreate
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
@@ -15,6 +17,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
@@ -24,6 +27,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.OpenInFull
 import androidx.compose.material3.Button
@@ -33,16 +37,13 @@ import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExposedDropdownMenuAnchorType
-import androidx.compose.material3.ExposedDropdownMenuBox
-import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SheetValue
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -59,6 +60,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -67,7 +69,10 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -83,6 +88,7 @@ import cn.vectory.calwidget.core.domain.QuickTimeInputParser
 import cn.vectory.calwidget.core.model.Calendar
 import cn.vectory.calwidget.ui.common.CalendarColors
 import cn.vectory.calwidget.ui.common.EventText
+import cn.vectory.calwidget.ui.editor.DraftHandoff
 import cn.vectory.calwidget.ui.theme.CalWidgetColors
 import java.time.Instant
 import java.time.LocalDate
@@ -92,7 +98,7 @@ import java.time.ZoneOffset
 @Composable
 internal fun QuickCreateSheet(
     vm: QuickCreateViewModel,
-    onOpenFullEditor: () -> Unit,
+    onOpenFullEditor: (DraftHandoff.Pending) -> Unit,
     onSaved: suspend () -> Unit,
     onCancelled: () -> Unit,
 ) {
@@ -114,109 +120,193 @@ internal fun QuickCreateSheet(
         containerColor = CalWidgetColors.cardContainer,
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
     ) {
-        val focus = LocalFocusManager.current
-        val keyboard = LocalSoftwareKeyboardController.current
-        val titleFocus = remember { FocusRequester() }
-        val imeVisible = WindowInsets.isImeVisible
-        var titleFocused by remember { mutableStateOf(false) }
-        var titleImeWasVisible by remember { mutableStateOf(false) }
-        var showDatePicker by remember { mutableStateOf(false) }
+        QuickCreateSheetContent(state, vm, canDismiss, onOpenFullEditor, onCancelled)
+    }
+}
 
-        fun showKeypad() {
-            focus.clearFocus()
-            keyboard?.hide()
-            vm.setKeypadActive(true)
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun ColumnScope.QuickCreateSheetContent(
+    state: QuickCreateUiState,
+    vm: QuickCreateViewModel,
+    canDismiss: Boolean,
+    onOpenFullEditor: (DraftHandoff.Pending) -> Unit,
+    onCancelled: () -> Unit,
+) {
+    val focus = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val titleFocus = remember { FocusRequester() }
+    val imeVisible = WindowInsets.isImeVisible
+    var titleFocused by remember { mutableStateOf(false) }
+    var titleImeWasVisible by remember { mutableStateOf(false) }
+    var showDatePicker by remember { mutableStateOf(false) }
+
+    fun showKeypad() {
+        focus.clearFocus()
+        keyboard?.hide()
+        vm.setKeypadActive(true)
+    }
+
+    LaunchedEffect(state.loading) {
+        if (!state.loading && !state.keypadActive && !state.allDay) {
+            titleFocus.requestFocus()
+            keyboard?.show()
         }
-
-        LaunchedEffect(state.loading) {
-            if (!state.loading && !state.keypadActive && !state.allDay) {
+    }
+    LaunchedEffect(imeVisible, titleFocused) {
+        if (imeVisible && titleFocused) titleImeWasVisible = true
+        if (!imeVisible && titleImeWasVisible) {
+            titleImeWasVisible = false
+            showKeypad()
+        }
+    }
+    LaunchedEffect(state.error, state.errorSeq) {
+        when (state.error) {
+            QuickTimeInputParser.INCOMPLETE_MESSAGE -> showKeypad()
+            "请输入标题" -> {
                 titleFocus.requestFocus()
                 keyboard?.show()
             }
         }
-        LaunchedEffect(imeVisible, titleFocused) {
-            if (imeVisible && titleFocused) titleImeWasVisible = true
-            if (!imeVisible && titleImeWasVisible) {
-                titleImeWasVisible = false
-                showKeypad()
-            }
-        }
-        LaunchedEffect(state.error) {
-            when (state.error) {
-                QuickTimeInputParser.INCOMPLETE_MESSAGE -> showKeypad()
-                "请输入标题" -> {
-                    titleFocus.requestFocus()
-                    keyboard?.show()
-                }
-            }
-        }
+    }
 
-        if (showDatePicker) {
-            QuickDatePicker(state.date, onSelect = vm::onDateChange, onDismiss = { showDatePicker = false })
-        }
+    if (showDatePicker) {
+        QuickDatePicker(state.date, onSelect = vm::onDateChange, onDismiss = { showDatePicker = false })
+    }
 
-        Row(
-            Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text("新建日程", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+        IconButton(
+            enabled = canDismiss && !state.loading,
+            onClick = {
+                val pending = vm.switchToFullMode() ?: return@IconButton
+                keyboard?.hide()
+                onOpenFullEditor(pending)
+            },
+        ) { Icon(Icons.Outlined.OpenInFull, contentDescription = "完整模式") }
+        IconButton(onClick = onCancelled, enabled = canDismiss) { Icon(Icons.Outlined.Close, contentDescription = "关闭") }
+    }
+    if (state.loading) {
+        CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally).padding(12.dp))
+    } else {
+        val keypadVisible = !state.allDay && state.keypadActive && !titleFocused && !imeVisible
+        Column(
+            Modifier.weight(1f, fill = false).fillMaxWidth().verticalScroll(rememberScrollState())
+                .padding(horizontal = 12.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text("新建日程", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-            IconButton(
-                enabled = canDismiss && !state.loading,
-                onClick = {
-                    if (!vm.switchToFullMode()) return@IconButton
-                    keyboard?.hide()
-                    onOpenFullEditor()
-                },
-            ) { Icon(Icons.Outlined.OpenInFull, contentDescription = "完整模式") }
-            IconButton(onClick = onCancelled, enabled = canDismiss) { Icon(Icons.Outlined.Close, contentDescription = "关闭") }
-        }
-        if (state.loading) {
-            CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally).padding(12.dp))
-        } else {
-            val keypadVisible = !state.allDay && state.keypadActive && !titleFocused && !imeVisible
-            Column(
-                Modifier.weight(1f, fill = false).fillMaxWidth().verticalScroll(rememberScrollState())
-                    .padding(horizontal = 12.dp, vertical = 4.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
+            val titleStyle = MaterialTheme.typography.titleMedium.copy(fontSize = 18.sp)
+            TitleCalendarRow(state, titleStyle, vm::onCalendarChange) { modifier ->
                 EditorTitleField(
                     title = state.title,
                     onTitleChange = vm::onTitleChange,
-                    modifier = Modifier.heightIn(min = 48.dp).focusRequester(titleFocus).onFocusChanged {
+                    modifier = modifier.heightIn(min = 48.dp).focusRequester(titleFocus).onFocusChanged {
                         titleFocused = it.isFocused
                         if (titleFocused) vm.setKeypadActive(false)
                     },
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                     keyboardActions = KeyboardActions(onNext = { showKeypad() }, onDone = { showKeypad() }),
-                    textStyle = MaterialTheme.typography.titleMedium.copy(fontSize = 18.sp),
+                    textStyle = titleStyle,
                     enabled = canDismiss,
                 )
-                state.error?.takeIf { it == "请输入标题" }?.let { QuickError(it) }
-                if (!state.allDay) TimePreview(state, keypadVisible, ::showKeypad)
-                state.error?.takeUnless { it == "请输入标题" }?.let { QuickError(it) }
-                if (keypadVisible) {
-                    KeypadWorkspace(state, vm, onDatePicker = { showDatePicker = true })
-                } else {
-                    FlowSettings(state, vm, onDatePicker = { showDatePicker = true })
-                }
             }
-            Button(
-                onClick = vm::save,
-                enabled = state.canSave && saved == null,
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp).heightIn(min = 48.dp),
-                shape = CircleShape,
+            if (state.candidates.isEmpty()) QuickError("当前没有可编辑的日历")
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (state.saving) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-                else Text("保存日程")
+                TimePreview(state, keypadVisible, Modifier.weight(1f), ::showKeypad)
+                AllDayToggle(state.allDay, vm::onAllDayChange)
             }
+            if (keypadVisible) {
+                KeypadWorkspace(state, vm, onDatePicker = { showDatePicker = true })
+            } else {
+                FlowSettings(state, vm, onDatePicker = { showDatePicker = true })
+            }
+        }
+        state.error?.takeUnless { it == "当前没有可编辑的日历" }?.let { message ->
+            QuickError(message, Modifier.padding(horizontal = 12.dp))
+        }
+        Button(
+            onClick = vm::save,
+            enabled = state.canSave && canDismiss,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp).heightIn(min = 48.dp),
+            shape = CircleShape,
+        ) {
+            if (state.saving) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+            else Text("保存日程")
         }
     }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun TimePreview(state: QuickCreateUiState, keypadVisible: Boolean, onEdit: () -> Unit) {
+private fun TitleCalendarRow(
+    state: QuickCreateUiState,
+    titleStyle: TextStyle,
+    onCalendarChange: (String) -> Unit,
+    title: @Composable (Modifier) -> Unit,
+) {
+    val calendars = state.candidates
+    if (calendars.isEmpty()) {
+        title(Modifier.fillMaxWidth())
+        return
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val measurer = rememberTextMeasurer()
+        val density = LocalDensity.current
+        val chipStyle = MaterialTheme.typography.labelLarge
+        val titleWidth = with(density) { measurer.measure("日程标题", titleStyle).size.width.toDp() } + 32.dp
+        val inlineLimit = minOf(maxWidth * 0.48f, maxWidth - maxOf(144.dp, titleWidth) - 8.dp)
+        val groupWidth = if (calendars.size <= 3) {
+            calendars.fold(4.dp * (calendars.size - 1)) { width, calendar ->
+                val labelWidth = with(density) { measurer.measure(calendar.displayName, chipStyle).size.width.toDp() }
+                width + (labelWidth + 26.dp).coerceIn(48.dp, 112.dp)
+            }
+        } else {
+            val labelWidth = with(density) {
+                measurer.measure(state.selectedCalendar?.displayName ?: "选择日历", chipStyle).size.width.toDp()
+            }
+            (labelWidth + 38.dp).coerceIn(80.dp, 112.dp)
+        }
+
+        // 保留同一个标题输入节点，避免窗口宽度变化时丢失输入焦点。
+        val inline = groupWidth <= inlineLimit
+        Column(horizontalAlignment = Alignment.End) {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                title(Modifier.weight(1f))
+                if (inline) EditorCalendarPicker(calendars, state.selectedCalendar, onCalendarChange, Modifier.widthIn(max = inlineLimit))
+            }
+            if (!inline) EditorCalendarPicker(calendars, state.selectedCalendar, onCalendarChange)
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun TimePreview(state: QuickCreateUiState, keypadVisible: Boolean, modifier: Modifier, onEdit: () -> Unit) {
+    if (state.allDay) {
+        val end = state.date.plusDays(state.allDayDuration.days - 1)
+        val summary = if (end == state.date) {
+            "${EventText.monthDay(state.date)} · 全天"
+        } else if (end.year != state.date.year) {
+            "${EventText.monthDayInYear(state.date, end)} – ${EventText.monthDayInYear(end, state.date)}"
+        } else {
+            "${EventText.monthDay(state.date)} – ${EventText.monthDay(end)}"
+        }
+        val style = if (end.year == state.date.year) MaterialTheme.typography.titleMedium else MaterialTheme.typography.bodyMedium
+        Text(summary, modifier.padding(horizontal = 8.dp), style = style)
+        return
+    }
     val end = state.endDateTime
     val endTime = EventText.time(end.toLocalTime())
     val endLabel = when {
@@ -226,7 +316,7 @@ private fun TimePreview(state: QuickCreateUiState, keypadVisible: Boolean, onEdi
         else -> "${EventText.monthDayInYear(end.toLocalDate(), state.date)} $endTime"
     }
     FlowRow(
-        Modifier.fillMaxWidth().heightIn(min = 48.dp)
+        modifier.heightIn(min = 48.dp)
             .clickable(role = Role.Button, onClickLabel = "输入开始时间", onClick = onEdit).padding(horizontal = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         itemVerticalAlignment = Alignment.CenterVertically,
@@ -241,42 +331,18 @@ private fun TimePreview(state: QuickCreateUiState, keypadVisible: Boolean, onEdi
 
 @Composable
 private fun KeypadWorkspace(state: QuickCreateUiState, vm: QuickCreateViewModel, onDatePicker: () -> Unit) {
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val leftWidth = (maxWidth - 8.dp) * 0.38f
-        val labelStyle = MaterialTheme.typography.labelLarge
-        val measurer = rememberTextMeasurer()
-        val density = LocalDensity.current
-        val labels = state.candidates.map { it.displayName }
-        // 与日期菜单一致：今天 / 明天 / 后天用短标签，避免 2× 字号下左列折行
-        val today = LocalDate.now()
-        val dateLabel = quickDates(today).firstOrNull { it.first == state.date }?.second ?: EventText.monthDayInYear(state.date, today)
-        val fitsVertically = with(density) {
-            val textHeight = measurer.measure("全天", labelStyle, maxLines = 1).size.height.toDp()
-            val optionHeight = maxOf(48.dp, textHeight + 12.dp)
-            48.dp + optionHeight * (2 + labels.size) + 4.dp * (2 + labels.size) <= 210.dp
-        }
-        val inlineChips = labels.size in 1..2 && fitsVertically && labels.all {
-            val width = with(density) { measurer.measure(it, labelStyle, maxLines = 1).size.width.toDp() }
-            width + 44.dp <= leftWidth
-        }
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (labels.size <= 3 && !inlineChips) QuickCalendarPicker(state, vm::onCalendarChange)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Column(Modifier.weight(0.38f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    AllDayToggle(state.allDay, vm::onAllDayChange)
-                    QuickMenu(dateLabel, "起始日期") { close ->
-                        DateOptions(vm::onDateChange, onDatePicker, close)
-                    }
-                    QuickMenu(state.duration.label, "时长") { close ->
-                        QuickDurationOption.entries.forEach { option ->
-                            DropdownMenuItem(text = { Text(option.label) }, onClick = { vm.onDurationChange(option); close() })
-                        }
-                    }
-                    if (inlineChips || labels.size > 3) QuickCalendarPicker(state, vm::onCalendarChange, inlineChips)
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(Modifier.weight(0.38f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            QuickMenu(EventText.monthDayInYear(state.date, LocalDate.now()), "开始日期", caption = "开始") { close ->
+                DateOptions(vm::onDateChange, onDatePicker, close)
+            }
+            QuickMenu(state.duration.label, "时长", caption = "时长") { close ->
+                QuickDurationOption.entries.forEach { option ->
+                    DropdownMenuItem(text = { Text(option.label) }, onClick = { vm.onDurationChange(option); close() })
                 }
-                EmbeddedTimeKeypad(state.timeParser, vm::onKeypadChange, Modifier.weight(0.62f), compact = true)
             }
         }
+        EmbeddedTimeKeypad(state.timeParser, vm::onKeypadChange, Modifier.weight(0.62f), compact = true)
     }
 }
 
@@ -286,7 +352,7 @@ private fun FlowSettings(state: QuickCreateUiState, vm: QuickCreateViewModel, on
     val today = LocalDate.now()
     val dates = quickDates(today)
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
-        AllDayToggle(state.allDay, vm::onAllDayChange)
+        OptionCaption("开始")
         dates.forEach { (date, label) ->
             FilterChip(state.date == date, { vm.onDateChange(date) }, label = { Text(label) }, shape = CircleShape)
         }
@@ -297,7 +363,8 @@ private fun FlowSettings(state: QuickCreateUiState, vm: QuickCreateViewModel, on
             shape = CircleShape,
         )
     }
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
+        OptionCaption("时长")
         if (state.allDay) {
             AllDayDurationOption.entries.forEach { option ->
                 FilterChip(state.allDayDuration == option, { vm.onAllDayDurationChange(option) },
@@ -310,7 +377,6 @@ private fun FlowSettings(state: QuickCreateUiState, vm: QuickCreateViewModel, on
             }
         }
     }
-    QuickCalendarPicker(state, vm::onCalendarChange)
 }
 
 @Composable
@@ -326,65 +392,79 @@ private fun AllDayToggle(checked: Boolean, onChange: (Boolean) -> Unit) {
 }
 
 @Composable
-private fun QuickMenu(label: String, action: String, leading: (@Composable () -> Unit)? = null,
+private fun OptionCaption(text: String, modifier: Modifier = Modifier) {
+    Text(text, modifier, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
+@Composable
+private fun QuickMenu(
+    label: String,
+    action: String,
+    modifier: Modifier = Modifier,
+    caption: String? = null,
+    leading: (@Composable () -> Unit)? = null,
     options: @Composable (() -> Unit) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
-    Box {
-        Row(
-            Modifier.heightIn(min = 48.dp).clickable(role = Role.Button, onClickLabel = action) { expanded = true }
-                .padding(horizontal = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            leading?.invoke()
-            Text(
-                label,
-                style = MaterialTheme.typography.labelLarge,
-                modifier = Modifier.weight(1f, fill = false),
-                maxLines = 1,
-                softWrap = false,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Icon(Icons.Filled.ArrowDropDown, null, Modifier.size(16.dp))
-        }
-        DropdownMenu(expanded, onDismissRequest = { expanded = false }) { options { expanded = false } }
+    val valueStyle = MaterialTheme.typography.labelLarge
+    val captionStyle = MaterialTheme.typography.labelMedium
+    val arrow: @Composable () -> Unit = { Icon(Icons.Filled.ArrowDropDown, null, Modifier.size(16.dp)) }
+    val value: @Composable (Modifier, Int) -> Unit = { textModifier, maxLines ->
+        Text(
+            label,
+            modifier = textModifier.clearAndSetSemantics {},
+            style = valueStyle,
+            maxLines = maxLines,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun QuickCalendarPicker(state: QuickCreateUiState, onSelect: (String) -> Unit, vertical: Boolean = false) {
-    val calendars = state.candidates
-    when {
-        calendars.isEmpty() -> QuickError("当前没有可编辑的日历")
-        calendars.size > 3 -> {
-            val current = state.selectedCalendar
-            QuickMenu(current?.displayName ?: "选择日历", "选择日历", leading = { if (current != null) CalendarDot(current) }) { close ->
-                calendars.forEach { calendar ->
-                    DropdownMenuItem(
-                        text = { Text(calendar.displayName) }, leadingIcon = { CalendarDot(calendar) },
-                        onClick = { onSelect(calendar.id); close() },
-                    )
+    Box(modifier) {
+        val anchor = Modifier.heightIn(min = 48.dp)
+            .clickable(role = Role.Button, onClickLabel = action) { expanded = true }
+            .semantics { contentDescription = "$action，$label" }
+            .padding(horizontal = 4.dp)
+        if (caption == null) {
+            Row(
+                Modifier.clip(CircleShape).then(anchor),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                leading?.invoke()
+                value(Modifier.weight(1f, fill = false), 1)
+                arrow()
+            }
+        } else {
+            BoxWithConstraints(anchor, contentAlignment = Alignment.CenterStart) {
+                val measurer = rememberTextMeasurer()
+                val inlineWidth = with(LocalDensity.current) {
+                    (measurer.measure(caption, captionStyle).size.width +
+                        measurer.measure(label, valueStyle).size.width).toDp()
+                } + 24.dp
+                if (inlineWidth <= maxWidth) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        OptionCaption(caption, Modifier.clearAndSetSemantics {})
+                        value(Modifier, 1)
+                        arrow()
+                    }
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            OptionCaption(caption, Modifier.clearAndSetSemantics {})
+                            arrow()
+                        }
+                        value(Modifier, Int.MAX_VALUE)
+                    }
                 }
             }
         }
-        vertical -> Column { calendars.forEach { QuickCalendarChip(it, state.selectedCalendarId, onSelect) } }
-        else -> FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            calendars.forEach { QuickCalendarChip(it, state.selectedCalendarId, onSelect) }
-        }
+        DropdownMenu(expanded, onDismissRequest = { expanded = false }) { options { expanded = false } }
     }
-}
-
-@Composable
-private fun QuickCalendarChip(calendar: Calendar, selected: String?, onSelect: (String) -> Unit) {
-    FilterChip(
-        selected = calendar.id == selected,
-        onClick = { onSelect(calendar.id) },
-        label = { Text(calendar.displayName, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) },
-        leadingIcon = { CalendarDot(calendar) },
-        shape = CircleShape,
-    )
 }
 
 private fun quickDates(today: LocalDate): List<Pair<LocalDate, String>> =
@@ -415,8 +495,8 @@ private fun QuickDatePicker(date: LocalDate, onSelect: (LocalDate) -> Unit, onDi
 }
 
 @Composable
-private fun QuickError(message: String) {
-    Text(message, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+private fun QuickError(message: String, modifier: Modifier = Modifier) {
+    Text(message, modifier, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
 }
 
 @Composable
@@ -436,7 +516,7 @@ internal fun EditorTitleField(
         singleLine = true,
         enabled = enabled,
         textStyle = textStyle,
-        modifier = modifier.fillMaxWidth().semantics { contentDescription = "日程标题" },
+        modifier = modifier.semantics { contentDescription = "日程标题" },
         keyboardOptions = keyboardOptions,
         keyboardActions = keyboardActions,
         colors = TextFieldDefaults.colors(
@@ -450,50 +530,61 @@ internal fun EditorTitleField(
     )
 }
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun EditorCalendarPicker(candidates: List<Calendar>, selected: Calendar?, onSelect: (String) -> Unit) {
-    when {
-        candidates.isEmpty() -> Text("当前没有可编辑的日历", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
-        candidates.size <= 3 -> {
-            Text("日历", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                candidates.forEach { calendar ->
-                    FilterChip(
-                        selected = calendar.id == selected?.id,
-                        onClick = { onSelect(calendar.id) },
-                        label = { Text(calendar.displayName, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                        leadingIcon = { CalendarDot(calendar) },
-                        shape = CircleShape,
-                    )
-                }
-            }
-        }
-        else -> {
-            var expanded by remember { mutableStateOf(false) }
-            ExposedDropdownMenuBox(expanded = expanded, onExpandedChange = { expanded = it }) {
-                OutlinedTextField(
-                    value = selected?.displayName.orEmpty(),
-                    onValueChange = {},
-                    readOnly = true,
-                    singleLine = true,
-                    label = { Text("日历") },
-                    leadingIcon = { if (selected != null) CalendarDot(selected) },
-                    trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
-                    modifier = Modifier.menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable).fillMaxWidth(),
-                )
-                ExposedDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-                    candidates.forEach { calendar ->
-                        DropdownMenuItem(
-                            text = { Text(calendar.displayName) },
-                            leadingIcon = { CalendarDot(calendar) },
-                            onClick = {
-                                onSelect(calendar.id)
-                                expanded = false
-                            },
+private fun EditorCalendarPicker(
+    candidates: List<Calendar>,
+    selected: Calendar?,
+    onSelect: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (candidates.size <= 3) {
+        FlowRow(modifier, horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End)) {
+            candidates.forEach { calendar ->
+                val checked = calendar.id == selected?.id
+                val colors = MaterialTheme.colorScheme
+                Surface(
+                    selected = checked,
+                    onClick = { onSelect(calendar.id) },
+                    modifier = Modifier.widthIn(max = 112.dp).semantics {
+                        contentDescription = calendar.displayName
+                        role = Role.RadioButton
+                    },
+                    shape = CircleShape,
+                    color = if (checked) colors.secondaryContainer else Color.Transparent,
+                    contentColor = if (checked) colors.onSecondaryContainer else colors.onSurfaceVariant,
+                    border = if (checked) null else BorderStroke(1.dp, colors.outlineVariant),
+                ) {
+                    Row(
+                        Modifier.heightIn(min = 32.dp).padding(horizontal = 6.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        CalendarDot(calendar)
+                        Text(
+                            calendar.displayName, Modifier.clearAndSetSemantics {},
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
+            }
+        }
+    } else {
+        QuickMenu(
+            selected?.displayName ?: "选择日历", "选择日历",
+            modifier = modifier.widthIn(max = 112.dp),
+            leading = { selected?.let { CalendarDot(it) } },
+        ) { close ->
+            candidates.forEach { calendar ->
+                val isCurrent = calendar.id == selected?.id
+                DropdownMenuItem(
+                    text = { Text(calendar.displayName) },
+                    leadingIcon = { CalendarDot(calendar) },
+                    trailingIcon = { if (isCurrent) Icon(Icons.Filled.Check, null) },
+                    modifier = Modifier.semantics { this.selected = isCurrent },
+                    onClick = { onSelect(calendar.id); close() },
+                )
             }
         }
     }

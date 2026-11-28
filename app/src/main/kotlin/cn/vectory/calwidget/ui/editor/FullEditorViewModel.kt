@@ -1,5 +1,6 @@
 package cn.vectory.calwidget.ui.editor
 
+import android.os.Bundle
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -40,6 +41,7 @@ import javax.inject.Inject
 enum class RecurrenceEnd { NEVER, COUNT, UNTIL }
 
 private const val DEFAULT_CUSTOM_MINUTES = 90
+private const val KEY_FORM = "full_editor_form"
 
 data class FullEditorUiState(
     val loading: Boolean = true,
@@ -76,14 +78,13 @@ data class FullEditorUiState(
     val showDeleteDialog: Boolean = false,
     val error: String? = null,
     val deleted: Boolean = false,
-    /** 新建时是否已从快捷创建接手草稿。 */
-    val fromHandoff: Boolean = false,
+    val eventMissing: Boolean = false,
 ) {
     val countValid: Boolean
         get() = keepOriginalRrule || preset == null || end != RecurrenceEnd.COUNT ||
             countText.toIntOrNull()?.let { it in 1..999 } == true
     val customReminderValid: Boolean get() = allDay || !customReminderSelected || customMinutesText.toIntOrNull() != null
-    val canSave: Boolean get() = !loading && !saving && !deleting && title.isNotBlank() && calendarId != null && timeValid && customReminderValid && countValid
+    val canSave: Boolean get() = !loading && !eventMissing && !saving && !deleting && title.isNotBlank() && calendarId != null && timeValid && customReminderValid && countValid
     val timeValid: Boolean get() = if (allDay) !endDate.isBefore(startDate) else endInstant.isAfter(startInstant)
     val startInstant: Instant get() = startDate.atTime(startTime).atZone(zoneId).toInstant()
     val endInstant: Instant get() = endDate.atTime(endTime).atZone(zoneId).toInstant()
@@ -93,10 +94,10 @@ data class FullEditorUiState(
 @HiltViewModel
 class FullEditorViewModel @Inject constructor(
     private val events: EventRepository,
-    calendars: CalendarRepository,
+    private val calendars: CalendarRepository,
     private val settings: SettingsRepository,
     private val icsEditor: IcsEditor,
-    savedStateHandle: SavedStateHandle,
+    private val savedStateHandle: SavedStateHandle,
 ) : ViewModel() {
     private val systemZone: ZoneId = ZoneId.systemDefault()
     private val eventIdArg: String? = savedStateHandle.get<String>(Routes.ARG_EVENT_ID)?.takeIf { it != Routes.NEW_EVENT_ID }
@@ -107,22 +108,39 @@ class FullEditorViewModel @Inject constructor(
     private val _state = MutableStateFlow(FullEditorUiState(zoneId = systemZone))
     val state: StateFlow<FullEditorUiState> = _state.asStateFlow()
 
-    init {
+    private var initialized = false
+
+    internal fun initialize(handoff: DraftHandoff.Pending?) {
+        if (initialized) return
+        initialized = true
         viewModelScope.launch {
             val prefs = settings.settings.first()
             val (allCalendars, existing) = withContext(Dispatchers.IO) {
                 calendars.list() to eventIdArg?.let { events.get(it) }
             }
-            val editable = allCalendars.filter { it.isEditable }
-            if (existing != null) {
-                loadExisting(existing, editable, allCalendars)
-            } else {
-                loadNew(prefs.defaultCalendarId, prefs.timedReminderMinutes, prefs.allDayReminder, editable)
+            if (eventIdArg != null && existing == null) {
+                _state.value = _state.value.copy(loading = false, eventId = eventIdArg, eventMissing = true)
+                return@launch
             }
+            val editable = allCalendars.filter { it.isEditable }
+            val form = savedStateHandle.get<Bundle>(KEY_FORM)
+            val restored = if (existing != null) {
+                val initial = loadExisting(existing)
+                form?.let(initial::restoreForm) ?: initial
+            } else {
+                form?.let(_state.value::restoreForm)
+                    ?: loadNew(handoff, prefs.timedReminderMinutes, prefs.allDayReminder)
+            }
+            // 已有事件所属日历若已不可编辑（被隐藏或变为只读），仍保留在候选里，保存时不静默挪到别的日历。
+            val own = if (existing != null) allCalendars.firstOrNull { it.id == restored.calendarId }?.takeIf { !it.isEditable } else null
+            val choices = editable + listOfNotNull(own)
+            val selected = listOfNotNull(restored.calendarId, prefs.defaultCalendarId)
+                .firstOrNull { id -> choices.any { it.id == id } } ?: editable.firstOrNull()?.id
+            storeForm(restored.copy(loading = false, calendars = choices, calendarId = selected))
         }
     }
 
-    private fun loadExisting(event: Event, editable: List<Calendar>, allCalendars: List<Calendar>) {
+    private fun loadExisting(event: Event): FullEditorUiState {
         val idx = icsEditor.index(event.icalendarData, event.uid, systemZone)
         val parsed = runCatching { icsEditor.parse(event.icalendarData).mainEvent(event.uid) }.getOrNull()
         val zone = idx.timezoneId?.let { runCatching { ZoneId.of(it) }.getOrNull() } ?: systemZone
@@ -132,101 +150,90 @@ class FullEditorViewModel @Inject constructor(
         val preset = idx.rrule?.let { RecurrencePreset.fromRruleText(it) }
         val timedMinutes = if (idx.isAllDay) null else idx.reminderMinutes ?: alarm?.let { ReminderOptions.DEFAULT_TIMED_MINUTES }
         val customMinutes = timedMinutes?.takeIf { it !in ReminderOptions.TIMED_CHOICES_MINUTES }
-        _state.update {
-            it.copy(
-                loading = false,
-                eventId = event.id,
-                isRecurringMaster = event.isRecurringMaster,
-                isDetachedInstance = event.isDetachedException,
-                title = idx.summary,
-                allDay = idx.isAllDay,
-                startDate = idx.allDayStartDate ?: start.toLocalDate(),
-                startTime = start.toLocalTime(),
-                endDate = idx.allDayEndDateExcl?.minusDays(1) ?: end.toLocalDate(),
-                endTime = end.toLocalTime(),
-                zoneId = zone,
-                floating = idx.isFloating,
-                calendarId = event.calendarId,
-                calendars = editable + if (editable.none { c -> c.id == event.calendarId }) listOfNotNull(allCalendars.firstOrNull { c -> c.id == event.calendarId }) else emptyList(),
-                preset = preset,
-                keepOriginalRrule = idx.rrule != null && preset == null,
-                originalRruleText = idx.rrule,
-                end = when { preset?.count != null -> RecurrenceEnd.COUNT; preset?.until != null -> RecurrenceEnd.UNTIL; else -> RecurrenceEnd.NEVER },
-                count = preset?.count ?: 5,
-                countText = (preset?.count ?: 5).toString(),
-                until = preset?.until ?: LocalDate.now(systemZone).plusYears(1),
-                reminderMinutes = timedMinutes,
-                customMinutes = customMinutes ?: DEFAULT_CUSTOM_MINUTES,
-                customMinutesText = (customMinutes ?: DEFAULT_CUSTOM_MINUTES).toString(),
-                customReminderSelected = customMinutes != null,
-                allDayReminder = if (idx.isAllDay) alarm?.toAllDayReminder(start.toLocalDate()) else null,
-                location = idx.location ?: "",
-                description = idx.description ?: "",
-            )
-        }
+        return FullEditorUiState(
+            eventId = event.id,
+            isRecurringMaster = event.isRecurringMaster,
+            isDetachedInstance = event.isDetachedException,
+            title = idx.summary,
+            allDay = idx.isAllDay,
+            startDate = idx.allDayStartDate ?: start.toLocalDate(),
+            startTime = start.toLocalTime(),
+            endDate = idx.allDayEndDateExcl?.minusDays(1) ?: end.toLocalDate(),
+            endTime = end.toLocalTime(),
+            zoneId = zone,
+            floating = idx.isFloating,
+            calendarId = event.calendarId,
+            preset = preset,
+            keepOriginalRrule = idx.rrule != null && preset == null,
+            originalRruleText = idx.rrule,
+            end = when { preset?.count != null -> RecurrenceEnd.COUNT; preset?.until != null -> RecurrenceEnd.UNTIL; else -> RecurrenceEnd.NEVER },
+            count = preset?.count ?: 5,
+            countText = (preset?.count ?: 5).toString(),
+            until = preset?.until ?: LocalDate.now(systemZone).plusYears(1),
+            reminderMinutes = timedMinutes,
+            customMinutes = customMinutes ?: DEFAULT_CUSTOM_MINUTES,
+            customMinutesText = (customMinutes ?: DEFAULT_CUSTOM_MINUTES).toString(),
+            customReminderSelected = customMinutes != null,
+            allDayReminder = if (idx.isAllDay) alarm?.toAllDayReminder(start.toLocalDate()) else null,
+            location = idx.location ?: "",
+            description = idx.description ?: "",
+        )
     }
 
-    private fun loadNew(defaultCalendarId: String?, defaultTimed: Int?, defaultAllDay: ReminderSpec?, editable: List<Calendar>) {
-        val handoff = DraftHandoff.take()
-        val zone = systemZone
-        val now = java.time.ZonedDateTime.now(zone)
+    private fun loadNew(
+        handoff: DraftHandoff.Pending?,
+        defaultTimed: Int?,
+        defaultAllDay: ReminderSpec?,
+    ): FullEditorUiState {
+        val now = java.time.ZonedDateTime.now(systemZone)
         val parsedDate = dateArg?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
         val parsedTime = timeArg?.let { runCatching { LocalTime.parse(it) }.getOrNull() }
         val start = when {
-            handoff?.date != null && handoff.time != null -> QuickCreateDefaults.fromCell(handoff.date, handoff.time, zone)
-            parsedDate != null && parsedTime != null -> QuickCreateDefaults.fromCell(parsedDate, parsedTime, zone)
-            parsedDate != null -> parsedDate.atTime(QuickCreateDefaults.AFTER_HOURS_START).atZone(zone)
+            parsedDate != null && parsedTime != null -> QuickCreateDefaults.fromCell(parsedDate, parsedTime, systemZone)
+            parsedDate != null -> parsedDate.atTime(QuickCreateDefaults.AFTER_HOURS_START).atZone(systemZone)
             else -> QuickCreateDefaults.nextStartTime(now)
         }
-        val calendarId = handoff?.calendarId ?: calendarArg ?: defaultCalendarId
-        val draft = handoff?.draft
-        val timing = draft?.timing
-        val allDay = handoff?.allDay == true || timing is EventTiming.AllDay
-        val timed = timing as? EventTiming.Timed
-        val draftStart = timed?.start?.atZone(zone)
-        val draftEnd = timed?.end?.atZone(zone)
         val defaultEnd = start.plusHours(1)
-        val reminder = draft?.reminders?.firstOrNull()
-        // 同时保留定时与全天默认提醒，新建时来回切换「全天」开关不会丢失对应默认提醒。
-        val timedMinutes = (reminder as? ReminderSpec.BeforeStart)?.minutes ?: defaultTimed
-        val allDaySpec = (reminder as? ReminderSpec.AllDayAt) ?: defaultAllDay
-        val customMinutes = timedMinutes?.takeIf { it !in ReminderOptions.TIMED_CHOICES_MINUTES }
-        _state.update {
-            it.copy(
-                loading = false,
-                title = handoff?.title ?: draft?.summary.orEmpty(),
-                allDay = allDay,
-                startDate = handoff?.date ?: (timing as? EventTiming.AllDay)?.startDate ?: draftStart?.toLocalDate() ?: start.toLocalDate(),
-                startTime = handoff?.time ?: draftStart?.toLocalTime() ?: start.toLocalTime(),
-                endDate = handoff?.endDate ?: (timing as? EventTiming.AllDay)?.endDateExcl?.minusDays(1)
-                    ?: draftEnd?.toLocalDate() ?: if (allDay) start.toLocalDate() else defaultEnd.toLocalDate(),
-                endTime = handoff?.endTime ?: draftEnd?.toLocalTime() ?: defaultEnd.toLocalTime(),
-                zoneId = zone,
-                calendarId = editable.firstOrNull { c -> c.id == calendarId }?.id ?: editable.firstOrNull()?.id,
-                calendars = editable,
-                location = draft?.location ?: "",
-                description = draft?.description ?: "",
-                reminderMinutes = timedMinutes,
-                customMinutes = customMinutes ?: DEFAULT_CUSTOM_MINUTES,
-                customMinutesText = (customMinutes ?: DEFAULT_CUSTOM_MINUTES).toString(),
-                customReminderSelected = customMinutes != null,
-                allDayReminder = allDaySpec,
-                fromHandoff = handoff != null,
-            )
-        }
+        val customMinutes = defaultTimed?.takeIf { it !in ReminderOptions.TIMED_CHOICES_MINUTES }
+        return FullEditorUiState(
+            title = handoff?.title.orEmpty(),
+            allDay = handoff?.allDay == true,
+            startDate = handoff?.startDate ?: start.toLocalDate(),
+            startTime = handoff?.startTime ?: start.toLocalTime(),
+            endDate = handoff?.endDate ?: defaultEnd.toLocalDate(),
+            endTime = handoff?.endTime ?: defaultEnd.toLocalTime(),
+            zoneId = systemZone,
+            calendarId = if (handoff != null) handoff.calendarId else calendarArg,
+            reminderMinutes = defaultTimed,
+            customMinutes = customMinutes ?: DEFAULT_CUSTOM_MINUTES,
+            customMinutesText = (customMinutes ?: DEFAULT_CUSTOM_MINUTES).toString(),
+            customReminderSelected = customMinutes != null,
+            allDayReminder = defaultAllDay,
+        )
     }
 
-    fun onTitleChange(v: String) = _state.update { it.copy(title = v, error = null) }
-    fun onAllDayChange(v: Boolean) = _state.update { it.copy(allDay = v, error = null) }
-    fun onStartDate(v: LocalDate) = _state.update { it.copy(startDate = v, endDate = if (it.endDate.isBefore(v)) v else it.endDate, error = null) }
-    fun onStartTime(v: LocalTime) = _state.update { it.copy(startTime = v, error = null) }
-    fun onEndDate(v: LocalDate) = _state.update { it.copy(endDate = v, error = null) }
-    fun onEndTime(v: LocalTime) = _state.update { it.copy(endTime = v, error = null) }
-    fun onCalendar(v: String) = _state.update { it.copy(calendarId = v, error = null) }
-    fun onLocation(v: String) = _state.update { it.copy(location = v) }
-    fun onDescription(v: String) = _state.update { it.copy(description = v) }
-    fun onReminderMinutes(v: Int?) = _state.update { it.copy(reminderMinutes = v, customReminderSelected = false) }
-    fun selectCustomReminder() = _state.update {
+    private fun storeForm(state: FullEditorUiState) {
+        savedStateHandle[KEY_FORM] = state.toFormBundle()
+        _state.value = state
+    }
+
+    private fun updateForm(transform: (FullEditorUiState) -> FullEditorUiState) {
+        val current = _state.value
+        if (current.loading || current.eventMissing) return
+        storeForm(transform(current))
+    }
+
+    fun onTitleChange(v: String) = updateForm { it.copy(title = v, error = null) }
+    fun onAllDayChange(v: Boolean) = updateForm { it.copy(allDay = v, error = null) }
+    fun onStartDate(v: LocalDate) = updateForm { it.copy(startDate = v, endDate = if (it.endDate.isBefore(v)) v else it.endDate, error = null) }
+    fun onStartTime(v: LocalTime) = updateForm { it.copy(startTime = v, error = null) }
+    fun onEndDate(v: LocalDate) = updateForm { it.copy(endDate = v, error = null) }
+    fun onEndTime(v: LocalTime) = updateForm { it.copy(endTime = v, error = null) }
+    fun onCalendar(v: String) = updateForm { it.copy(calendarId = v, error = null) }
+    fun onLocation(v: String) = updateForm { it.copy(location = v) }
+    fun onDescription(v: String) = updateForm { it.copy(description = v) }
+    fun onReminderMinutes(v: Int?) = updateForm { it.copy(reminderMinutes = v, customReminderSelected = false) }
+    fun selectCustomReminder() = updateForm {
         if (it.customReminderSelected) it else it.copy(
             customMinutesText = it.customMinutes.toString(),
             reminderMinutes = it.customMinutes,
@@ -237,24 +244,26 @@ class FullEditorViewModel @Inject constructor(
     fun onCustomMinutes(value: String) {
         if (value.any { it !in '0'..'9' }) return
         val minutes = value.toIntOrNull()
-        _state.update { it.copy(customMinutes = minutes ?: it.customMinutes, customMinutesText = value, reminderMinutes = minutes) }
+        updateForm { it.copy(customMinutes = minutes ?: it.customMinutes, customMinutesText = value, reminderMinutes = minutes) }
     }
-    fun onAllDayReminder(v: ReminderSpec?) = _state.update { it.copy(allDayReminder = v) }
-    fun onPreset(freq: RecurrencePreset.Freq?) = _state.update { s ->
+    fun onAllDayReminder(v: ReminderSpec?) = updateForm { it.copy(allDayReminder = v) }
+    fun onPreset(freq: RecurrencePreset.Freq?) = updateForm { s ->
         s.copy(preset = freq?.let { RecurrencePreset(it, byDay = if (it == RecurrencePreset.Freq.WEEKLY) listOf(s.startDate.dayOfWeek) else emptyList()) }, keepOriginalRrule = false, error = null)
     }
-    fun onWeeklyDay(day: java.time.DayOfWeek, checked: Boolean) = _state.update { s ->
-        val days = (s.preset?.byDay ?: emptyList()).let { if (checked) (it + day).distinct().sortedBy { d -> d.value } else it - day }
-        s.copy(preset = s.preset?.copy(byDay = days), error = null)
+    // 每周重复至少保留一个星期：取消唯一勾选项时保持原状，避免生成空的 BYDAY 规则。
+    fun onWeeklyDay(day: java.time.DayOfWeek, checked: Boolean) = updateForm { s ->
+        val preset = s.preset?.takeIf { it.freq == RecurrencePreset.Freq.WEEKLY } ?: return@updateForm s
+        val days = if (checked) (preset.byDay + day).distinct().sortedBy { it.value } else preset.byDay - day
+        if (days.isEmpty()) s else s.copy(preset = preset.copy(byDay = days), error = null)
     }
-    fun onInterval(v: Int) = _state.update { it.copy(preset = it.preset?.copy(interval = v.coerceIn(1, 99))) }
-    fun onEnd(v: RecurrenceEnd) = _state.update { it.copy(end = v) }
+    fun onInterval(v: Int) = updateForm { it.copy(preset = it.preset?.copy(interval = v.coerceIn(1, 99))) }
+    fun onEnd(v: RecurrenceEnd) = updateForm { it.copy(end = v) }
     fun onCountText(value: String) {
         if (value.any { it !in '0'..'9' }) return
         val parsed = value.toIntOrNull()?.takeIf { it in 1..999 }
-        _state.update { it.copy(countText = value, count = parsed ?: it.count) }
+        updateForm { it.copy(countText = value, count = parsed ?: it.count) }
     }
-    fun onUntil(v: LocalDate) = _state.update { it.copy(until = v) }
+    fun onUntil(v: LocalDate) = updateForm { it.copy(until = v) }
     fun showDelete(v: Boolean) = _state.update { it.copy(showDeleteDialog = v) }
 
     private fun buildRecurrence(): RruleEdit {
@@ -298,7 +307,7 @@ class FullEditorViewModel @Inject constructor(
 
     fun save() {
         val s = _state.value
-        if (s.loading || s.saving || s.deleting || !s.customReminderValid || !s.countValid || savedFlow.value != null) return
+        if (s.loading || s.eventMissing || s.saving || s.deleting || !s.customReminderValid || !s.countValid || savedFlow.value != null) return
         val draft = draft() ?: run {
             _state.update { it.copy(error = if (it.title.isBlank()) "请输入标题" else "结束时间必须晚于开始时间") }
             return
@@ -329,6 +338,7 @@ class FullEditorViewModel @Inject constructor(
     val saved: StateFlow<String?> = savedFlow.asStateFlow()
 
     fun deleteSeries() {
+        if (_state.value.eventMissing) return
         val id = _state.value.eventId ?: return
         _state.update { it.copy(deleting = true, error = null) }
         viewModelScope.launch {

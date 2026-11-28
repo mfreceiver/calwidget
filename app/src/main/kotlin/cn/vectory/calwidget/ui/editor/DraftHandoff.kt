@@ -1,45 +1,47 @@
 package cn.vectory.calwidget.ui.editor
 
-import cn.vectory.calwidget.core.model.EventDraft
+import android.os.Bundle
+import androidx.core.os.bundleOf
 import java.time.LocalDate
 import java.time.LocalTime
 
-/**
- * 快捷创建 → 完整编辑器的草稿交接（仅内存，进程内有效）。
- * 快捷创建页点击「完整模式」时写入 [pending]，随后导航到 [cn.vectory.calwidget.ui.navigation.Routes.editor]（eventId = new），
- * 完整编辑器启动时读取并清空。
- */
+/** 从快捷创建交给目标编辑器导航项的草稿。 */
 object DraftHandoff {
+    const val KEY_HANDOFF = "quick_create_handoff"
+    const val EXTRA_HANDOFF = "cn.vectory.calwidget.extra.DRAFT_HANDOFF"
+
     data class Pending(
-        /** 已含标题时的草稿；标题为空时为 null，由 [title] 单独携带。 */
-        val draft: EventDraft?,
+        val sessionId: String,
         val title: String,
         val calendarId: String?,
-        val date: LocalDate?,
-        val time: LocalTime?,
-        val allDay: Boolean = false,
-        /** 编辑器中的结束日期；全天使用包含最后一天的日期。 */
-        val endDate: LocalDate? = null,
-        val endTime: LocalTime? = null,
-    )
-
-    @Volatile
-    var pending: Pending? = null
-
-    fun put(
-        draft: EventDraft?,
-        title: String,
-        calendarId: String?,
-        date: LocalDate?,
-        time: LocalTime?,
-        allDay: Boolean = false,
-        endDate: LocalDate? = null,
-        endTime: LocalTime? = null,
-    ) = put(Pending(draft, title, calendarId, date, time, allDay, endDate, endTime))
-
-    fun put(value: Pending) {
-        pending = value
+        val allDay: Boolean,
+        val startDate: LocalDate,
+        val startTime: LocalTime,
+        /** 全天结束日期包含最后一天。 */
+        val endDate: LocalDate,
+        val endTime: LocalTime,
+    ) {
+        fun toBundle(): Bundle = bundleOf(
+            "sessionId" to sessionId, "title" to title, "calendarId" to calendarId,
+            "allDay" to allDay, "startDate" to startDate.toString(), "startTime" to startTime.toString(),
+            "endDate" to endDate.toString(), "endTime" to endTime.toString(),
+        )
     }
 
-    fun take(): Pending? = pending.also { pending = null }
+    // Bundle 的单值 getter 会把类型错误折算成缺省值，需要检查原始类型。
+    @Suppress("DEPRECATION")
+    fun fromBundle(bundle: Bundle): Pending? = runCatching {
+        val calendarId = bundle["calendarId"]
+        require(bundle.containsKey("calendarId") && (calendarId == null || calendarId is String && calendarId.isNotBlank()))
+        Pending(
+            sessionId = (bundle["sessionId"] as String).also { require(it.isNotBlank()) },
+            title = bundle["title"] as String,
+            calendarId = calendarId,
+            allDay = bundle["allDay"] as Boolean,
+            startDate = LocalDate.parse(bundle["startDate"] as String),
+            startTime = LocalTime.parse(bundle["startTime"] as String),
+            endDate = LocalDate.parse(bundle["endDate"] as String),
+            endTime = LocalTime.parse(bundle["endTime"] as String),
+        ).also { require(!it.endDate.isBefore(it.startDate)) }
+    }.getOrNull()
 }

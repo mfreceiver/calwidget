@@ -1,7 +1,7 @@
 package cn.vectory.calwidget.ui.navigation
 
 /**
- * Compose Navigation 路由表（单一事实源；页面参数一律走路径/查询参数，禁止把对象塞进 Bundle）。
+ * Compose Navigation 路由表。路径和查询携带页面参数，编辑器草稿保存在目标导航项的状态中。
  *
  * - 日历主界面：[CALENDAR]
  * - 设置：[SETTINGS] 及其子页

@@ -3,7 +3,6 @@ package cn.vectory.calwidget.ui.quickcreate
 import cn.vectory.calwidget.core.domain.AllDayDurationOption
 import cn.vectory.calwidget.core.domain.QuickDurationOption
 import cn.vectory.calwidget.core.domain.QuickTimeInputParser
-import cn.vectory.calwidget.ui.editor.DraftHandoff
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.ZoneId
@@ -65,12 +64,11 @@ class QuickCreateStateTest {
             selectedCalendarId = "personal",
         )
 
-        val pending = transfer(state)
-        assertNull(pending.draft)
+        val pending = requireNotNull(state.handoff("session"))
         assertEquals("", pending.title)
         assertEquals("personal", pending.calendarId)
-        assertEquals(date, pending.date)
-        assertEquals(prefilled, pending.time)
+        assertEquals(date, pending.startDate)
+        assertEquals(prefilled, pending.startTime)
         assertTrue(pending.allDay)
         assertEquals(date.plusDays(2), pending.endDate)
         assertEquals(LocalTime.of(15, 30), pending.endTime)
@@ -80,12 +78,11 @@ class QuickCreateStateTest {
     fun blankTitleHandoffRetainsTimeEntryAndNextDayEnd() {
         val state = QuickCreateUiState.initial(null, date, prefilled).copy(duration = QuickDurationOption.HOUR_1_5)
         val parser = listOf(2, 3, 3, 0).fold(state.timeParser) { input, digit -> input.onDigit(digit) }
-        val pending = transfer(state.withKeypadInput(parser))
+        val pending = requireNotNull(state.withKeypadInput(parser).handoff("session"))
 
-        assertNull(pending.draft)
         assertFalse(pending.allDay)
-        assertEquals(date, pending.date)
-        assertEquals(LocalTime.of(23, 30), pending.time)
+        assertEquals(date, pending.startDate)
+        assertEquals(LocalTime.of(23, 30), pending.startTime)
         assertEquals(date.plusDays(1), pending.endDate)
         assertEquals(LocalTime.of(1, 0), pending.endTime)
     }
@@ -115,10 +112,26 @@ class QuickCreateStateTest {
         assertEquals(AllDayDurationOption.DAY_2, timed.allDayDuration)
     }
 
-    private fun transfer(state: QuickCreateUiState): DraftHandoff.Pending {
-        DraftHandoff.put(state.handoff(null))
-        val pending = requireNotNull(DraftHandoff.take())
-        assertNull(DraftHandoff.take())
-        return pending
+    @Test
+    fun handoffUsesOnlyConfirmedTimeAndKeepsUnfinishedBuffer() {
+        val initial = QuickCreateUiState.initial(null, date, prefilled)
+        assertEquals(prefilled, initial.handoff("session")?.startTime)
+        val partial = initial.withKeypadInput(initial.timeParser.onDigit(7).onDigit(3))
+        assertNull(partial.handoff("session"))
+        assertEquals("073", partial.timeParser.buffer)
+        val complete = partial.withKeypadInput(partial.timeParser.onDigit(0))
+        assertEquals(LocalTime.of(7, 30), complete.handoff("session")?.startTime)
+        val backspace = complete.withKeypadInput(complete.timeParser.onBackspace())
+        assertNull(backspace.handoff("session"))
+        assertEquals("073", backspace.timeParser.buffer)
+        val empty = (1..3).fold(backspace) { state, _ -> state.withKeypadInput(state.timeParser.onBackspace()) }
+        assertTrue(empty.timeParser.editing)
+        assertEquals("", empty.timeParser.buffer)
+        assertNull(empty.handoff("session"))
+        assertEquals(prefilled, empty.withKeypadInput(empty.timeParser.onClear()).handoff("session")?.startTime)
+        val allDay = requireNotNull(partial.copy(allDay = true).handoff("session"))
+        assertTrue(allDay.allDay)
+        assertEquals(prefilled, allDay.startTime)
+        assertNull(allDay.calendarId)
     }
 }

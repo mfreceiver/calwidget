@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
@@ -36,6 +37,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -48,6 +50,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.lifecycle.viewmodel.compose.viewModel
 import cn.vectory.calwidget.ui.quickcreate.QuickCreateHost
 import cn.vectory.calwidget.ui.quickcreate.QuickCreateRequest
+import cn.vectory.calwidget.ui.editor.DraftHandoff
 import cn.vectory.calwidget.ui.quickcreate.QuickCreateSheet
 import cn.vectory.calwidget.ui.settings.SyncReportSummary
 import java.time.LocalDate
@@ -58,7 +61,7 @@ class CalendarActions(
     val onOpenSettings: () -> Unit,
     val onOpenAccount: () -> Unit,
     val onOpenSyncSettings: () -> Unit,
-    val onOpenFullEditor: () -> Unit,
+    val onOpenFullEditor: (DraftHandoff.Pending) -> Unit,
     val onOpenDetail: (eventId: String, conflict: Boolean) -> Unit,
     val onOpenEditor: (eventId: String) -> Unit = {},
 )
@@ -138,31 +141,47 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
+                val returnButtonSize = 44.dp
+                val shadowPadding = 16.dp
                 AnimatedVisibility(
                     visible = showReturnToToday,
+                    modifier = Modifier
+                        .size(returnButtonSize)
+                        .wrapContentSize(align = Alignment.Center, unbounded = true),
                     enter = fadeIn() + scaleIn(initialScale = 0.8f),
                     exit = fadeOut() + scaleOut(targetScale = 0.8f),
                 ) {
-                    SmallFloatingActionButton(
-                        onClick = {
-                            val target = LocalDate.now(zone)
-                            if (state.mode == CalendarViewMode.MONTH) vm.selectDate(target)
-                            jump = target
-                        },
-                        shape = CircleShape,
-                        containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                        elevation = FloatingActionButtonDefaults.elevation(defaultElevation = 3.dp),
-                        modifier = Modifier
-                            .size(44.dp)
-                            .semantics { contentDescription = "回到今天，${EventText.monthDay(today)}" },
-                    ) {
-                        Text(
-                            "今",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.clearAndSetSemantics { },
-                        )
+                    // 阴影随按钮一起淡化，留白只扩展动画层。
+                    Box(Modifier.padding(shadowPadding)) {
+                        SmallFloatingActionButton(
+                            onClick = {
+                                if (showReturnToToday) {
+                                    val target = LocalDate.now(zone)
+                                    if (state.mode == CalendarViewMode.MONTH) vm.selectDate(target)
+                                    jump = target
+                                }
+                            },
+                            shape = CircleShape,
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                            elevation = FloatingActionButtonDefaults.elevation(defaultElevation = 3.dp),
+                            modifier = Modifier
+                                .size(returnButtonSize)
+                                .semantics {
+                                    if (showReturnToToday) {
+                                        contentDescription = "回到今天，${EventText.monthDay(today)}"
+                                    } else {
+                                        hideFromAccessibility()
+                                    }
+                                },
+                        ) {
+                            Text(
+                                "今",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.clearAndSetSemantics { },
+                            )
+                        }
                     }
                 }
                 FloatingActionButton(
@@ -208,8 +227,8 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
             QuickCreateSheet(
                 vm = quickCreate.editor(request),
                 onCancelled = { quickCreate.close(request.sessionId) },
-                onOpenFullEditor = {
-                    if (quickCreate.close(request.sessionId)) actions.onOpenFullEditor()
+                onOpenFullEditor = { pending ->
+                    if (quickCreate.close(request.sessionId)) actions.onOpenFullEditor(pending)
                 },
                 onSaved = {
                     vm.refreshAfterQuickCreate()

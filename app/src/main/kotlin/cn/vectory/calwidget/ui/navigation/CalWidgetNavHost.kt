@@ -1,5 +1,6 @@
 package cn.vectory.calwidget.ui.navigation
 
+import android.os.Bundle
 import androidx.compose.animation.AnimatedContentTransitionScope
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
@@ -20,6 +21,7 @@ import androidx.navigation.navArgument
 import cn.vectory.calwidget.ui.calendar.CalendarActions
 import cn.vectory.calwidget.ui.calendar.CalendarScreen
 import cn.vectory.calwidget.ui.detail.EventDetailScreen
+import cn.vectory.calwidget.ui.editor.DraftHandoff
 import cn.vectory.calwidget.ui.editor.FullEditorScreen
 import cn.vectory.calwidget.ui.quickcreate.QuickCreateHost
 import cn.vectory.calwidget.ui.quickcreate.QuickCreateRequest
@@ -32,7 +34,7 @@ import cn.vectory.calwidget.ui.settings.ViewSettingsScreen
 
 /**
  * 应用导航图：日历（起点）→ 详情 / 快速创建 / 设置；详情 → 完整编辑器；快速创建 → 完整编辑器（草稿经
- * `DraftHandoff` 由 QuickCreateViewModel 交接，并把快速创建页从返回栈弹出）。设置各子页使用横向滑入 / 滑出过渡，返回统一 popBackStack。
+ * `DraftHandoff` 附在目标导航项上，快速创建抽屉由宿主关闭）。设置各子页使用横向滑入 / 滑出过渡，返回统一 popBackStack。
  */
 @Composable
 fun CalWidgetNavHost(navController: NavHostController, modifier: Modifier = Modifier) {
@@ -43,7 +45,9 @@ fun CalWidgetNavHost(navController: NavHostController, modifier: Modifier = Modi
                     onOpenSettings = { navController.navigate(Routes.SETTINGS) },
                     onOpenAccount = { navController.navigate(Routes.SETTINGS_ACCOUNT) },
                     onOpenSyncSettings = { navController.navigate(Routes.SETTINGS_SYNC) },
-                    onOpenFullEditor = { navController.navigate(Routes.editor(Routes.NEW_EVENT_ID)) },
+                    onOpenFullEditor = { pending ->
+                        navController.navigateWithHandoff(Routes.editor(Routes.NEW_EVENT_ID), pending)
+                    },
                     onOpenDetail = { id, conflict -> navController.navigate(Routes.detail(id, conflict)) },
                     onOpenEditor = { id -> navController.navigate(Routes.editor(id)) },
                 ),
@@ -85,11 +89,9 @@ fun CalWidgetNavHost(navController: NavHostController, modifier: Modifier = Modi
             route = Routes.EDITOR,
             arguments = listOf(navArgument(Routes.ARG_EVENT_ID) { type = NavType.StringType }) + Routes.optionalQueryArguments(),
         ) { entry ->
+            val handoff = entry.savedStateHandle.get<Bundle>(DraftHandoff.KEY_HANDOFF)?.let(DraftHandoff::fromBundle)
             FullEditorScreen(
-                eventId = entry.arguments?.getString(Routes.ARG_EVENT_ID).orEmpty(),
-                date = entry.optionalString(Routes.ARG_DATE),
-                time = entry.optionalString(Routes.ARG_TIME),
-                calendarId = entry.optionalString(Routes.ARG_CALENDAR_ID),
+                handoff = handoff,
                 onSaved = { navController.popBackStack() },
                 onCancelled = { navController.popBackStack() },
             )
@@ -167,3 +169,10 @@ private fun Routes.optionalQueryArguments() = listOf(
 
 /** 空串视为未提供（`Routes.quickCreate(null, …)` 会生成 `date=` 这类空参数）。 */
 private fun NavBackStackEntry.optionalString(name: String): String? = arguments?.getString(name)?.takeIf { it.isNotBlank() }
+
+internal fun NavHostController.navigateWithHandoff(route: String, handoff: DraftHandoff.Pending?) {
+    navigate(route)
+    if (handoff != null) {
+        currentBackStackEntry?.savedStateHandle?.set(DraftHandoff.KEY_HANDOFF, handoff.toBundle())
+    }
+}

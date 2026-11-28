@@ -47,6 +47,7 @@ data class QuickCreateUiState(
     val keypadActive: Boolean = true,
     val initialFocusTitle: Boolean = false,
     val error: String? = null,
+    val errorSeq: Int = 0,
     val saving: Boolean = false,
     val defaultTimedReminderMinutes: Int? = ReminderOptions.DEFAULT_TIMED_MINUTES,
     val defaultAllDayReminder: ReminderSpec? = null,
@@ -56,22 +57,34 @@ data class QuickCreateUiState(
     val canSave: Boolean get() = !loading && !saving && selectedCalendar != null
     val startDateTime get() = date.atTime(time).atZone(ZoneId.systemDefault())
     val endDateTime get() = startDateTime.plus(duration.duration)
-    fun withKeypadInput(next: QuickTimeInputParser): QuickCreateUiState = copy(
-        timeParser = next,
-        time = next.currentTime ?: if (next == QuickTimeInputParser(next.prefilled)) next.prefilled else time,
-        error = null,
-    )
+    fun withKeypadInput(next: QuickTimeInputParser): QuickCreateUiState {
+        if (next == timeParser) return this
+        val confirmed = next.confirm() as? QuickTimeInputParser.Confirm.Ok
+        return copy(
+            timeParser = next,
+            time = confirmed?.time ?: time,
+            error = error.takeIf { it == QuickTimeInputParser.INCOMPLETE_MESSAGE && confirmed == null },
+        )
+    }
 
-    fun handoff(draft: EventDraft?): DraftHandoff.Pending = DraftHandoff.Pending(
-        draft = draft,
-        title = title,
-        calendarId = selectedCalendarId,
-        date = date,
-        time = time,
-        allDay = allDay,
-        endDate = if (allDay) date.plusDays(allDayDuration.days - 1) else endDateTime.toLocalDate(),
-        endTime = endDateTime.toLocalTime(),
-    )
+    internal fun confirmedInput(): QuickCreateUiState? {
+        if (allDay) return this
+        val confirmed = timeParser.confirm() as? QuickTimeInputParser.Confirm.Ok ?: return null
+        return copy(time = confirmed.time)
+    }
+
+    internal fun handoff(sessionId: String): DraftHandoff.Pending? = confirmedInput()?.let { input ->
+        DraftHandoff.Pending(
+            sessionId = sessionId,
+            title = title,
+            calendarId = selectedCalendarId,
+            allDay = allDay,
+            startDate = date,
+            startTime = input.time,
+            endDate = if (allDay) date.plusDays(allDayDuration.days - 1) else input.endDateTime.toLocalDate(),
+            endTime = input.endDateTime.toLocalTime(),
+        )
+    }
 
     companion object {
         internal fun initial(timeArg: String?, date: LocalDate, time: LocalTime): QuickCreateUiState {
@@ -99,6 +112,7 @@ internal class QuickCreateViewModel(
     request: QuickCreateRequest,
 ) : ViewModel() {
     private val zone: ZoneId = ZoneId.systemDefault()
+    private val sessionId = request.sessionId
     private val dateArg = request.date
     private val timeArg = request.time
     private val calendarArg = request.calendarId
@@ -127,6 +141,7 @@ internal class QuickCreateViewModel(
                 it.copy(
                     loading = false,
                     title = restored?.getString("title").orEmpty(),
+                    error = restored?.getString("error"),
                     date = restored?.getString("date")?.let(LocalDate::parse) ?: start.toLocalDate(),
                     time = restoredTime,
                     timeParser = QuickTimeInputParser(prefilled, restored?.getString("digits").orEmpty(), restored?.getBoolean("editing") == true),
@@ -143,26 +158,34 @@ internal class QuickCreateViewModel(
         }
     }
 
-    fun onTitleChange(value: String) = updateDraft { it.copy(title = value, error = null) }
-    fun onAllDayChange(value: Boolean) = updateDraft { it.copy(allDay = value, error = null) }
-    fun onDateChange(value: LocalDate) = updateDraft { it.copy(date = value, error = null) }
+    fun onTitleChange(value: String) = updateDraft { if (it.title == value) it else it.copy(title = value, error = it.timeError) }
+    fun onAllDayChange(value: Boolean) = updateDraft { if (it.allDay == value) it else it.copy(allDay = value, error = null) }
+    fun onDateChange(value: LocalDate) = updateDraft { if (it.date == value) it else it.copy(date = value, error = it.timeError) }
     fun onDurationChange(value: QuickDurationOption) = updateDraft { it.copy(duration = value) }
     fun onAllDayDurationChange(value: AllDayDurationOption) = updateDraft { it.copy(allDayDuration = value) }
-    fun onCalendarChange(id: String) = updateDraft { it.copy(selectedCalendarId = id, error = null) }
+    fun onCalendarChange(id: String) = updateDraft { if (it.selectedCalendarId == id) it else it.copy(selectedCalendarId = id, error = it.timeError) }
 
-    fun setKeypadActive(active: Boolean) = updateDraft { it.copy(keypadActive = active, error = null) }
+    private val QuickCreateUiState.timeError get() = error.takeIf { it == QuickTimeInputParser.INCOMPLETE_MESSAGE }
+
+    fun setKeypadActive(active: Boolean) = updateDraft { it.copy(keypadActive = active) }
     fun onKeypadChange(next: QuickTimeInputParser) = updateDraft { it.withKeypadInput(next) }
 
     private fun updateDraft(transform: (QuickCreateUiState) -> QuickCreateUiState) {
         if (isSaving || saved.value != null) return
-        val state = transform(_state.value)
-        _state.value = state
+        val previous = _state.value
+        val state = transform(previous)
+        if (state != previous) storeDraft(state)
+    }
+
+    private fun storeDraft(state: QuickCreateUiState) {
         savedStateHandle[QuickCreateHost.DRAFT] = bundleOf(
             "title" to state.title, "allDay" to state.allDay, "date" to state.date.toString(),
             "time" to state.time.toString(), "duration" to state.duration.name, "allDayDuration" to state.allDayDuration.name,
             "calendar" to state.selectedCalendarId, "prefilled" to state.timeParser.prefilled.toString(),
             "digits" to state.timeParser.buffer, "editing" to state.timeParser.editing, "keypad" to state.keypadActive,
+            "error" to state.error,
         )
+        _state.value = state
     }
 
     private fun buildDraft(s: QuickCreateUiState, summary: String): EventDraft {
@@ -178,28 +201,20 @@ internal class QuickCreateViewModel(
     fun save() {
         val s = _state.value
         if (s.loading || s.saving || saved.value != null) return
-        if (!s.allDay) {
-            val confirmation = s.timeParser.confirm()
-            if (confirmation is QuickTimeInputParser.Confirm.Incomplete) {
-                _state.update { it.copy(error = confirmation.message, keypadActive = true) }
-                return
-            }
-        }
+        val confirmed = s.confirmedInput() ?: return showError(QuickTimeInputParser.INCOMPLETE_MESSAGE)
         val summary = s.title.trim()
-        if (summary.isBlank()) {
-            _state.update { it.copy(error = "请输入标题") }
-            return
-        }
-        val draft = buildDraft(s, summary)
-        val calendar = s.selectedCalendar ?: run { _state.update { it.copy(error = "当前没有可编辑的日历") }; return }
-        _state.update { it.copy(saving = true, error = null) }
+        if (summary.isBlank()) return showError("请输入标题")
+        val calendar = s.selectedCalendar ?: return showError("当前没有可编辑的日历")
+        val draft = buildDraft(confirmed, summary)
+        storeDraft(s.copy(saving = true, error = null))
         viewModelScope.launch {
             val event = try {
                 withContext(Dispatchers.IO) { events.create(calendar.id, draft) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _state.update { it.copy(saving = false, error = "保存日程失败") }
+                val failed = _state.value
+                storeDraft(failed.copy(saving = false, error = "保存日程失败", errorSeq = failed.errorSeq + 1))
                 return@launch
             }
             _state.update { it.copy(saving = false) }
@@ -215,14 +230,21 @@ internal class QuickCreateViewModel(
         }
     }
 
-    /** 切换到完整模式：暂存草稿，由导航目标（FullEditorViewModel）读取。 */
-    fun switchToFullMode(): Boolean {
+    fun switchToFullMode(): DraftHandoff.Pending? {
         val s = _state.value
-        if (s.loading || s.saving || saved.value != null) return false
-        val summary = s.title.trim()
-        val draft = buildDraft(s, summary.ifBlank { "(无标题)" })
-        DraftHandoff.put(s.handoff(draft.takeIf { summary.isNotBlank() }))
-        return true
+        if (s.loading || s.saving || saved.value != null) return null
+        return s.handoff(sessionId) ?: run {
+            showError(QuickTimeInputParser.INCOMPLETE_MESSAGE)
+            null
+        }
+    }
+
+    private fun showError(message: String) = updateDraft {
+        it.copy(
+            error = message,
+            errorSeq = it.errorSeq + 1,
+            keypadActive = it.keypadActive || message == QuickTimeInputParser.INCOMPLETE_MESSAGE,
+        )
     }
 }
 
