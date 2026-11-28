@@ -224,6 +224,8 @@ private val CompactSpacing = 4.dp
 private val CompactVerticalPadding = 4.dp
 private val CompactFullKeyHeight = 44.dp
 private val CompactReducedKeyHeight = 40.dp
+/** 紧凑标题行里日历芯片区的最小宽度：至少完整露出一本并露出下一本的边缘，提示可横向滚动；再窄（窄窗 / 大字体）就把芯片放到标题下方整行。 */
+private val CompactInlinePickerMinWidth = 72.dp
 
 /**
  * 紧凑布局按键高度：可用高度放得下 44dp 按键时用 44dp，否则降到 40dp。
@@ -418,7 +420,7 @@ private fun TitleCalendarRow(
     titleStyle: TextStyle,
     onCalendarChange: (String) -> Unit,
     modifier: Modifier = Modifier,
-    /** 紧凑布局：日历芯片始终留在标题行（放不下时横向滚动），不换到标题下方占一整行。 */
+    /** 紧凑布局：日历芯片留在标题行（放不下时横向滚动）；只有同行可用宽度连一本芯片都放不下（窄窗 / 大字体）时才换到标题下方占一整行。 */
     inlineOnly: Boolean = false,
     title: @Composable (Modifier) -> Unit,
 ) {
@@ -446,7 +448,7 @@ private fun TitleCalendarRow(
         }
 
         // 保留同一个标题输入节点，避免窗口宽度变化时丢失输入焦点。
-        val inline = inlineOnly || groupWidth <= inlineLimit
+        val inline = if (inlineOnly) inlineLimit >= CompactInlinePickerMinWidth else groupWidth <= inlineLimit
         Column(horizontalAlignment = Alignment.End) {
             Row(
                 Modifier.fillMaxWidth(),

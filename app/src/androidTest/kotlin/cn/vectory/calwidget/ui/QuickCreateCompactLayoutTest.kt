@@ -25,6 +25,8 @@ import androidx.compose.ui.test.click
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasAnyDescendant
+import androidx.compose.ui.test.assertIsNotSelected
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasText
@@ -87,6 +89,8 @@ class QuickCreateCompactLayoutTest {
         // 全天用例断言独立的日期芯片：日期取今天之后第 10 天，不会与「今天」「明天」「后天」芯片重合，与设备日期无关。
         val allDayDate = LocalDate.now().plusDays(10)
         val allDayLabel = EventText.monthDay(allDayDate)
+        // 开始芯片上的日期跨年时带年份（与设备日期无关），摘要里的日期不带年份。
+        val allDayChipLabel = EventText.monthDayInYear(allDayDate, LocalDate.now())
         withTestCalendars(context, listOf("工作", "个人")) {
             openQuickCreate(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE, date = allDayDate.toString()) {
                 val visible = compose.onNode(sheetBody).getUnclippedBoundsInRoot()
@@ -121,7 +125,7 @@ class QuickCreateCompactLayoutTest {
                 compose.waitForIdle()
                 inSheet(hasText("$allDayLabel · 全天")).assertIsDisplayed().inside(visible)
                 key("1").assertDoesNotExist()
-                for (chip in listOf("今天", "明天", "后天", allDayLabel, "1天", "2天", "3天")) {
+                for (chip in listOf("今天", "明天", "后天", allDayChipLabel, "1天", "2天", "3天")) {
                     inSheet(hasTextExactly(chip)).assertIsDisplayed().inside(visible)
                 }
                 inSheet(hasTextExactly("保存日程")).assertIsDisplayed().inside(visible)
@@ -145,14 +149,22 @@ class QuickCreateCompactLayoutTest {
                     val centerY = bounds.top + (bounds.bottom - bounds.top) / 2
                     assertTrue("$icon 应与标题同一行：$bounds vs $title", centerY >= title.top && centerY <= title.bottom)
                 }
-                // 芯片固定留在标题行：前两本露在同行上限内，第三本横向滚动可达，任何一本都不换到标题下方。
+                // 芯片固定留在标题行：前两本完整落在芯片区的横向滚动视口内，第三本横向滚动可达并可选中，任何一本都不换到标题下方。
+                val viewport = inSheet(
+                    SemanticsMatcher.keyIsDefined(SemanticsProperties.HorizontalScrollAxisRange) and hasAnyDescendant(hasContentDescription(names[0])),
+                ).assertIsDisplayed().getUnclippedBoundsInRoot()
                 for (name in names.take(2)) {
-                    val chip = inSheet(hasContentDescription(name)).assertIsDisplayed().insideHorizontally(visible)
+                    val chip = inSheet(hasContentDescription(name)).assertIsDisplayed().inside(viewport)
                     val centerY = chip.top + (chip.bottom - chip.top) / 2
                     assertTrue("$name 应与标题同一行：$chip vs $title", centerY >= title.top && centerY <= title.bottom)
                     assertTrue("$name 应在标题右侧：$chip vs $title", chip.left >= title.right - 1.dp)
                 }
-                inSheet(hasContentDescription(names[2])).performScrollTo().assertIsDisplayed()
+                assertTrue("芯片区应在标题右侧：$viewport vs $title", viewport.left >= title.right - 1.dp)
+                inSheet(hasContentDescription(names[2])).performScrollTo().assertIsDisplayed().inside(viewport)
+                inSheet(hasContentDescription(names[2])).performClick()
+                compose.waitForIdle()
+                inSheet(hasContentDescription(names[2])).assertIsSelected()
+                inSheet(hasContentDescription(names[0])).assertIsNotSelected()
                 for (digit in listOf("1", "5", "9", "0")) key(digit).assertHeightIsAtLeast(44.dp).inside(visible)
                 inSheet(hasTextExactly("保存日程")).assertIsDisplayed().inside(visible)
                 snapshot("landscape-three-long-calendar-names")
@@ -243,55 +255,97 @@ class QuickCreateCompactLayoutTest {
         grantNotifications()
         val names = listOf("工作日历的完整中文名称", "个人日历的完整中文名称", "家庭日历的完整中文名称", "第四本日历")
         withTestCalendars(context, names) { ids ->
-            val initialOrientation = context.resources.configuration.orientation
-            ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
-                try {
-                    scenario.onActivity { it.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE }
-                    compose.waitUntil(15_000) { context.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE }
-                    scenario.onActivity { activity ->
-                        val host = ViewModelProvider(activity)[QuickCreateHost::class.java]
-                        val request = QuickCreateRequest("2026-12-31", "15:30", ids.first())
-                        host.open(request)
-                        val vm = host.editor(request)
-                        activity.setContent {
-                            val density = LocalDensity.current
-                            val state by vm.state.collectAsStateWithLifecycle()
-                            CompositionLocalProvider(LocalDensity provides Density(density.density, 2f)) {
-                                CalWidgetTheme(darkTheme = false) {
-                                    Column(Modifier.width(360.dp)) {
-                                        QuickCreateSheetContent(state, vm, canDismiss = true, onOpenFullEditor = {}, onCancelled = {})
-                                    }
+            showNarrowSheet(360.dp, "2026-12-31", "15:30", ids.first()) {
+                val visible = compose.onNode(sheetBody).getUnclippedBoundsInRoot()
+                snapshot("landscape-360dp-font-scale-2-four-calendars")
+                assertTrue("字体放大后正文允许滚动", scrollExtent() > 0f)
+                compose.onNodeWithText("新建日程").assertDoesNotExist()
+
+                val title = inSheet(hasContentDescription("日程标题")).assertIsDisplayed().insideHorizontally(visible)
+                val menu = inSheet(hasContentDescription("选择日历，", substring = true)).assertIsDisplayed().insideHorizontally(visible)
+                assertTrue("日历下拉不应与标题重叠：$menu vs $title", menu.top >= title.bottom - 1.dp || menu.left >= title.right - 1.dp)
+                val time = inSheet(hasText("15:30")).assertIsDisplayed().insideHorizontally(visible)
+                val toggle = inSheet(hasTextExactly("全天")).assertIsDisplayed().insideHorizontally(visible)
+                assertTrue("$title / $time", title.bottom <= time.top)
+                assertTrue("$time / $toggle", time.right <= toggle.left)
+                val keyOne = key("1").insideHorizontally(visible)
+                for (digit in listOf("2", "3", "4", "5", "6", "7", "8", "9", "0")) key(digit).insideHorizontally(visible)
+                inSheet(hasContentDescription("退格")).insideHorizontally(visible)
+                inSheet(hasContentDescription("开始日期，", substring = true)).insideHorizontally(visible)
+                inSheet(hasContentDescription("时长，", substring = true)).insideHorizontally(visible)
+                val save = inSheet(hasTextExactly("保存日程")).insideHorizontally(visible)
+                assertTrue("保存按钮不应与拨盘重叠：$save vs $keyOne", save.right <= keyOne.left)
+
+                inSheet(hasTextExactly("保存日程")).performScrollTo().assertIsDisplayed()
+                key("0").assertIsDisplayed()
+                snapshot("landscape-360dp-font-scale-2-four-calendars-scrolled")
+            }
+        }
+    }
+
+    @Test
+    fun landscapeVeryNarrowWindowKeepsCalendarChipsReachableBelowTheTitle() {
+        grantNotifications()
+        // 270dp 宽的窗口里标题行放不下标题、操作图标和哪怕一本芯片：芯片整行换到标题下方，而不是以零宽度留在标题行里点不到。
+        val names = listOf("工作日历的完整中文名称", "个人日历的完整中文名称")
+        withTestCalendars(context, names) { ids ->
+            showNarrowSheet(270.dp, "2026-12-31", "15:30", ids.first()) {
+                val visible = compose.onNode(sheetBody).getUnclippedBoundsInRoot()
+                snapshot("landscape-270dp-font-scale-2-two-calendars")
+                val title = inSheet(hasContentDescription("日程标题")).assertIsDisplayed().insideHorizontally(visible)
+                for (icon in listOf("完整模式", "关闭")) {
+                    val bounds = inSheet(hasContentDescription(icon)).assertIsDisplayed().insideHorizontally(visible)
+                    val centerY = bounds.top + (bounds.bottom - bounds.top) / 2
+                    assertTrue("$icon 应与标题同一行：$bounds vs $title", centerY >= title.top && centerY <= title.bottom)
+                    assertTrue("$icon 不应压住标题：$bounds vs $title", bounds.left >= title.right - 1.dp)
+                }
+                val scrollingChips = SemanticsMatcher.keyIsDefined(SemanticsProperties.HorizontalScrollAxisRange) and
+                    hasAnyDescendant(hasContentDescription(names[0]))
+                assertTrue("窄窗下芯片不应以零宽度挤在标题行里", compose.onAllNodes(scrollingChips).fetchSemanticsNodes().isEmpty())
+                val first = inSheet(hasContentDescription(names[0])).assertIsDisplayed().getUnclippedBoundsInRoot()
+                val second = inSheet(hasContentDescription(names[1])).assertIsDisplayed().getUnclippedBoundsInRoot()
+                assertTrue("芯片应在标题下方：$first vs $title", first.top >= title.bottom - 1.dp && second.top >= title.bottom - 1.dp)
+                assertTrue("芯片不应互相重叠：$first vs $second", first.right <= second.left + 1.dp || first.bottom <= second.top + 1.dp)
+                assertTrue("芯片应完整可见（左右不出抽屉）：$first / $second", first.left >= visible.left - 1.dp && second.right <= visible.right + 1.dp)
+                inSheet(hasContentDescription(names[1])).performClick()
+                compose.waitForIdle()
+                inSheet(hasContentDescription(names[1])).assertIsSelected()
+                inSheet(hasContentDescription(names[0])).assertIsNotSelected()
+                inSheet(hasTextExactly("保存日程")).performScrollTo().assertIsDisplayed()
+                snapshot("landscape-270dp-font-scale-2-two-calendars-scrolled")
+            }
+        }
+    }
+
+    /** 把快捷创建抽屉以指定宽度（模拟窄窗）和两倍字体挂到 ComponentActivity 上，锁定横屏；结束后恢复原方向。 */
+    private fun showNarrowSheet(width: Dp, date: String, time: String, calendarId: String, block: () -> Unit) {
+        // 记下启动前的屏幕方向：结束后恢复到它（而不是假定竖屏或启动后的值），设备若原本锁定横屏也能还原。
+        val initialOrientation = context.resources.configuration.orientation
+        ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
+            try {
+                scenario.onActivity { it.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE }
+                compose.waitUntil(15_000) { context.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE }
+                scenario.onActivity { activity ->
+                    val host = ViewModelProvider(activity)[QuickCreateHost::class.java]
+                    val request = QuickCreateRequest(date, time, calendarId)
+                    host.open(request)
+                    val vm = host.editor(request)
+                    activity.setContent {
+                        val density = LocalDensity.current
+                        val state by vm.state.collectAsStateWithLifecycle()
+                        CompositionLocalProvider(LocalDensity provides Density(density.density, 2f)) {
+                            CalWidgetTheme(darkTheme = false) {
+                                Column(Modifier.width(width)) {
+                                    QuickCreateSheetContent(state, vm, canDismiss = true, onOpenFullEditor = {}, onCancelled = {})
                                 }
                             }
                         }
                     }
-                    compose.waitForIdle()
-                    val visible = compose.onNode(sheetBody).getUnclippedBoundsInRoot()
-                    snapshot("landscape-360dp-font-scale-2-four-calendars")
-                    assertTrue("字体放大后正文允许滚动", scrollExtent() > 0f)
-                    compose.onNodeWithText("新建日程").assertDoesNotExist()
-
-                    val title = inSheet(hasContentDescription("日程标题")).assertIsDisplayed().insideHorizontally(visible)
-                    val menu = inSheet(hasContentDescription("选择日历，", substring = true)).assertIsDisplayed().insideHorizontally(visible)
-                    assertTrue("日历下拉不应与标题重叠：$menu vs $title", menu.top >= title.bottom - 1.dp || menu.left >= title.right - 1.dp)
-                    val time = inSheet(hasText("15:30")).assertIsDisplayed().insideHorizontally(visible)
-                    val toggle = inSheet(hasTextExactly("全天")).assertIsDisplayed().insideHorizontally(visible)
-                    assertTrue("$title / $time", title.bottom <= time.top)
-                    assertTrue("$time / $toggle", time.right <= toggle.left)
-                    val keyOne = key("1").insideHorizontally(visible)
-                    for (digit in listOf("2", "3", "4", "5", "6", "7", "8", "9", "0")) key(digit).insideHorizontally(visible)
-                    inSheet(hasContentDescription("退格")).insideHorizontally(visible)
-                    inSheet(hasContentDescription("开始日期，", substring = true)).insideHorizontally(visible)
-                    inSheet(hasContentDescription("时长，", substring = true)).insideHorizontally(visible)
-                    val save = inSheet(hasTextExactly("保存日程")).insideHorizontally(visible)
-                    assertTrue("保存按钮不应与拨盘重叠：$save vs $keyOne", save.right <= keyOne.left)
-
-                    inSheet(hasTextExactly("保存日程")).performScrollTo().assertIsDisplayed()
-                    key("0").assertIsDisplayed()
-                    snapshot("landscape-360dp-font-scale-2-four-calendars-scrolled")
-                } finally {
-                    restoreOrientation(scenario, initialOrientation)
                 }
+                compose.waitForIdle()
+                block()
+            } finally {
+                restoreOrientation(scenario, initialOrientation)
             }
         }
     }
@@ -331,10 +385,10 @@ class QuickCreateCompactLayoutTest {
         time: String = "12:10",
         block: () -> Unit,
     ) {
+        // 记下启动前的屏幕方向：结束后恢复到它（而不是假定竖屏或启动后的值），设备若原本锁定横屏也能还原。
+        val initialOrientation = context.resources.configuration.orientation
         val intent = DeepLink.intent(context, Routes.quickCreate(date, time, null))
         ActivityScenario.launch<MainActivity>(intent).use { scenario ->
-            // 记下测试前的屏幕方向：结束后恢复到它（而不是假定竖屏），设备若原本锁定横屏也能还原。
-            val initialOrientation = context.resources.configuration.orientation
             try {
                 scenario.onActivity { it.requestedOrientation = orientation }
                 awaitSheetLayout(landscape = orientation == ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE)
