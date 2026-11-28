@@ -65,7 +65,6 @@ import cn.vectory.calwidget.ui.quickcreate.QuickCreateSheetContent
 import cn.vectory.calwidget.ui.theme.CalWidgetTheme
 import java.io.File
 import java.time.LocalDate
-import kotlin.math.abs
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule

@@ -442,6 +442,10 @@ class CalendarPagingTest {
         // 落回原页且状态不变：与原状态相等，ViewModel 不重复加载。
         assertEquals(month(), month().settledOn(LocalDate.of(2026, 11, 1), today))
         assertEquals(LocalDate.of(2026, 11, 24), month(selected = LocalDate.of(2026, 11, 24)).settledOn(LocalDate.of(2026, 11, 1), today).selectedDate)
+        // 普通翻回今天所在月（没有「今」目标）且原选中日不在网格内：选中新月首日，而不是今天。
+        val pagedToNovember = month(selected = LocalDate.of(2026, 10, 15)).settledOn(LocalDate.of(2026, 11, 1), today)
+        assertEquals(LocalDate.of(2026, 11, 1), pagedToNovember.selectedDate)
+        assertReturnToToday(pagedToNovember, shown = true)
         // 「今」跨页正常落到今天所在月：目标日期在网格内 → 选中它，「今」不再显示。
         val landed = month(selected = LocalDate.of(2026, 10, 15)).settledOn(LocalDate.of(2026, 11, 1), today, landing = today)
         assertEquals(today, landed.selectedDate)

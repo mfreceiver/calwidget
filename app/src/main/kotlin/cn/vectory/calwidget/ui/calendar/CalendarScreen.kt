@@ -97,7 +97,7 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
     LaunchedEffect(zone) {
         while (true) {
             val now = ZonedDateTime.now(zone)
-            delay(java.time.Duration.between(now, now.toLocalDate().plusDays(1).atStartOfDay(zone)).toMillis())
+            delay(java.time.Duration.between(now, now.toLocalDate().plusDays(1).atStartOfDay(zone)).toMillis().coerceAtLeast(1L))
             dayTick++
         }
     }

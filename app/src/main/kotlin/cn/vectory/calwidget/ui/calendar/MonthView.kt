@@ -124,8 +124,10 @@ internal fun MonthPager(
                 // 已经对齐在今天所在月：与 animateScrollToPage 的提前返回条件完全相同，保证只要进入下面的动画分支就一定会开始一次新的滚动。
                 if (pagerState.isScrollInProgress) {
                     // 已有滚动（拖动 / 回弹 / 无障碍翻页）恰好经过今天所在月：锚点仍是上一次落定的月份，现在点选今天会被按旧网格拒绝；
-                    // 记下目标交给这次滚动的落页——落在今天所在月就选中今天，被带到别的月就按普通翻页处理。
+                    // 记下目标交给这次滚动的落页——落在今天所在月就选中今天，被带到别的月就按普通翻页处理。本分支没有新的滚动，
+                    // 协程正常结束，目标留给那次滚动的落页（finally 不清除）。
                     landing = date
+                    completed = true
                 } else {
                     // 静止在今天所在月：没有新的滚动、不会有属于本次请求的落页回调，直接选中今天且不留目标。
                     landing = null
@@ -135,11 +137,12 @@ internal fun MonthPager(
                 // 跨页：只负责滑动，选中今天由落页回调完成；被手势接管时按普通翻页处理。
                 landing = date
                 pagerState.animateScrollToPage(page, animationSpec = tween(260, easing = FastOutSlowInEasing))
-                // 正常滑到目标页：立刻按本次请求上报落页并消费目标（拖动接管已把目标清掉，这里带回的就是普通翻页）；
+                // 正常滑到目标页：立刻按本次请求上报落页并消费目标（拖动接管已把目标清掉，这里带回的就是普通翻页）。
+                // 落页回调的首参是落定月首日（锚点），不是今天：今天落在首/末页的溢出格时二者不同；
                 // 落稳监听随后的普通上报不会改变结果，也不重复加载。
                 val target = landing
                 landing = null
-                onSettled(date, target)
+                onSettled(PagerEpoch.monthFor(page), target)
                 completed = true
             }
         } finally {

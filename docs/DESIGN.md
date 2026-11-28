@@ -1,1 +1,378 @@
-docs/DESIGN.md
+# CalWidget 技术架构与开发方案
+
+> 本文是 **CalWidget**（`cn.vectory.calwidget`）的工程设计与实施蓝图。
+> 需求基线见 [`REQUIREMENTS.md`](./REQUIREMENTS.md)，环境与设备硬约束见 [`../AGENTS.md`](../AGENTS.md)。
+
+---
+
+## 1. 复盘：`caldesk` 新增 / 修改 / 同步不可用的根因与 `CalWidget` 重构方案
+
+在设计 CalWidget 前，我们逐行排查了本机兄弟项目 `caldesk`（`~/home_projects/caldesk`）的源码，确认了导致「新增/修改难以正常使用、状态容易卡死、写入破坏远端数据」的 **6 个直接根因**。CalWidget 在协议层与数据层逐一从设计根上彻底重构：
+
+| # | `caldesk` 中的真实问题（源码实证） | 对使用造成的影响 | `CalWidget` 的重构硬规约 |
+|---|---|---|---|
+| **1** | **更新忽略已存 `RemoteHref` 且破坏跨日历移动**<br>`CalDavClient.cs:170-175` 的 `PutEventAsync` 永远用 `UidToFilename(evt.Uid).ics` 拼接路径；改选所属日历时直接把旧 `ETag` 发往新日历 `PUT`，且不删旧日历原件。 | 其他客户端创建的事件若文件名不等于 `<uid>.ics`，编辑必报 **412** 或产生重复事件；把事件从一个日历移到另一个日历必报 412 且双日历残留。 | 同日历更新**严格使用事件记录的规范化 `remote_href`** 发 `PUT`；修改所属日历建模为显式 **`MOVE` 两阶段事务**：先对目标日历 `PUT If-None-Match: *`，确认 2xx 后再对源 `old_remote_href` 发 `DELETE If-Match: old_etag`（404/410 视为已清理）。 |
+| **2** | **有损 iCalendar 序列化与缺失的字段/提醒**<br>`QuickAddViewModel.cs:364` 写入 Windows 非 IANA 时区 ID（如 `China Standard Time`）且缺 `VTIMEZONE`；`IcalMapper.BuildICalendar` 未写 `PRODID` 且**根本不写 `VALARM`**（`QuickAddViewModel.cs:384-388` 只改了全局默认提醒设置，未写入事件本身）；`EditInPlace` 写入 `DTEND` 时未清除原有 `DURATION`（违反 RFC 5545 §3.6.1）。 | 跨端（Radicale / 手机 / macOS）时区解析错误、提醒丢失；带 `DURATION` 的远端事件编辑回传后被严格服务端拒绝（400/403）；历史 CQ-001/CQ-004 还会销毁复杂 `RRULE` 与同资源 `RECURRENCE-ID`。 | 自研**行保留式（line-preserving）RFC 5545 `IcsDocument` 外科编辑引擎**：仅定点增删改受影响属性；写入 `DTEND` 时必移除 `DURATION`；一律使用标准 IANA `TZID`（如 `Asia/Shanghai`）并附带 `VTIMEZONE`（或 UTC `Z`）；完整读写 `VALARM`；每次修改更新 `DTSTAMP`、`LAST-MODIFIED` 并递增 `SEQUENCE`；未修改的 `X-*`、`ATTENDEE`、复杂 `RRULE` 与 `RECURRENCE-ID` 组件逐字原样保留。 |
+| **3** | **死胡同式 `Conflict`/`Error` 状态机与零恢复 UI**<br>`SyncEngine.cs:518-532` 遇到 `412` 直接删除 `sync_operations` 并标记 `Conflict`，`CalDesk.App` 中只有一条状态计数文案而**无任何冲突解决界面**；`CREATE` 遇网络超时实际已写上服务器时，重试带 `If-None-Match: *` 也会吃 `412` 永久锁死。 | 一旦出现 412 或服务端拒收，事件从此处于死态，无法重试也无法恢复，用户只能在困惑中放弃操作。 | ① `CREATE` 遇 412 先 `GET` 目标 href：若远端 UID 一致且主体等价（上次超时已落盘），自动采纳远端 `ETag` 收敛为 `CLEAN`。<br>② `UPDATE`/`DELETE` 遇 412 先 `GET` 最新远端版本：若远端已 404/410（删除场景直接完成；编辑场景记为远端已删冲突）；若 200 先做**语义等价比对**，一致则自愈为 `CLEAN`，确实分叉才保存 `conflict_remote_ics` + `conflict_remote_etag` 置 `CONFLICT`，提供**一等冲突解决弹窗**（「保留本地覆盖远端」「采用远端覆盖本地」「另存为副本」）。<br>③ 瞬态错误保留队列指数退避；永久 4xx 保留可读错误并提供「编辑后重试 / 放弃本地修改还原远端」。 |
+| **4** | **ETag 解析脆弱、PUT 无返回 ETag 留脏值、Href 未归一化**<br>`CalDavClient.cs:189` 直接 `new EntityTagHeaderValue(ifMatchEtag)`（弱/未加引号 ETag 抛 `FormatException`）；`PUT` 响应若不含 `ETag` 头（`204 No Content` 常见）则本地 `ETag` 维持 null/旧值；`SyncEngine.cs:307` 仅做原始字符串比对 `remote_href`。 | 未加引号 ETag 直接导致推送崩溃；无 ETag 响应使下一次编辑必然失败；URL 编码差异（`%40` vs `@`）引发重复条目。 | 宽容解析并规范化强/弱/无引号 ETag（保留精确比对 token 并按 HTTP 语法输出 `If-Match`）；若 `PUT` 返回 2xx 但缺少 ETag 或为弱 ETag，立即补发 `PROPFIND Depth:0 (getetag)`（再兜底 `GET`）取回权威 ETag 后落库；所有 `remote_href` 统一规范化为 decoded/canonical origin-relative 路径，按 `remote_href` 优先 + `(calendar_id, uid)` 兜底去重合并。 |
+| **5** | **Pull 先于 Push 与触发丢失**<br>`SyncEngine.cs:41-71` 先 Pull 后 Push；`SyncRunner.cs:148` 在同步进行中遇到新触发直接 `return` 丢弃。 | 本地新建/修改在同步窗口内无法立即触发补传，状态在先拉后推中反复闪烁。 | `SyncCoordinator` 在同一临界区合并排队请求：同步中收到触发绝不丢弃，当前轮结束后自动补跑一轮；`SyncEngine` 固定**先 Push Outbox，再逐日历 Pull**（单日历错误隔离，互不连坐）。 |
+| **6** | **本地写操作未同步更新 `icalendar_data`**<br>`EventService` 与 `QuickAddViewModel` 修改字段后 `ICalendarData` 为空或仍保留旧 ICS 原文。 | 推送前本地重复展开、提醒 `VALARM` 读取与二次编辑均基于过期或空 ICS 运作。 | 本地写入事务中**即时调用 `IcsEditor`** 生成/修补最新完整的 `icalendar_data` 随行落库，保证本地展示、提醒调度、二次编辑与待上传报文 100% 同源一致。 |
+
+---
+
+## 2. 技术栈与开发环境（对齐 `dshdroid`）
+
+全部版本基线与 `~/home_projects/dshdroid/gradle/libs.versions.toml` 及 `dshdroid/app/build.gradle.kts` 保持一致（桌面挂件补充对齐 `miwidget`）：
+
+| 维度 | 版本 / 约定 | 说明 |
+|---|---|---|
+| **Gradle Wrapper** | `9.8.2` + `foojay-resolver-convention 0.8.0` | 与 `dshdroid` 一致 |
+| **AGP / Kotlin** | AGP `9.4.1` / Kotlin `2.4.21` | `gradle.properties` 钉死 `android.builtInKotlin=false` 与 `android.newDsl=false` |
+| **JDK & Bytecode** | `jvmToolchain(21)` / `jvmTarget = JVM_17` | 编译器加 `-Xannotation-default-target=param-property`（KSP2 + Hilt 必需） |
+| **Android SDK** | `compileSdk = 35`、`minSdk = 34`、`targetSdk = 34` | 面向 HyperOS 4（Android 14+），无旧版历史包袱 |
+| **DI & 编译插件** | KSP `2.3.12`、Hilt `2.60.1`、`hilt-navigation-compose 1.2.0` | 与 `dshdroid` 相同 |
+| **Compose & AndroidX** | Compose BOM `2025.12.00`、`material3`、`material-icons-extended`、`foundation`、`navigation-compose 2.8.5`、`activity-compose 1.9.3`、`lifecycle 2.8.7`、`core-ktx 1.15.0`、`appcompat 1.7.0`、`core-splashscreen 1.0.1` | 与 `dshdroid` 相同 |
+| **桌面挂件** | `androidx.glance:glance-appwidget:1.1.1`、`androidx.glance:glance-material:1.1.1` | 对齐 `miwidget` |
+| **网络 / 序列化 / 调度 / 存储** | `okhttp 4.12.0`、`kotlinx-coroutines 1.9.0`、`kotlinx-serialization-json 1.7.3`、`datastore-preferences 1.1.1`、`work-runtime-ktx 2.10.0`、`security-crypto 1.1.0` | 凭据放 `EncryptedSharedPreferences`，用户偏好放 DataStore |
+| **SQLite 引擎策略** | 生产：`android.database.sqlite.SQLiteOpenHelper`；JVM 单测：`org.xerial:sqlite-jdbc:3.41.2.2` | 借鉴 `dshdroid` `LedgerSql` 抽象：同一套 SQL DDL/DAO 在真机与纯 JVM 单测跑真 SQLite |
+| **测试库** | `junit 4.13.2`、`kotlinx-coroutines-test 1.9.0`、`mockwebserver 4.12.0`、`okhttp-tls 4.12.0`、`androidx-junit 1.3.0`、`espresso-core 3.7.0`、`androidx-test-runner 1.7.0` | `:core` 可 100% 离线模拟 Radicale 与真实 SQLite |
+| **构建变体 & 签名** | `debug`（`.debug` 后缀，`x86_64`）；`release`（`isMinifyEnabled = true`、`isShrinkResources = true`、`arm64-v8a`、`zh`/`en` 资源过滤） | Release 使用 `~/.android/app-release-shared.keystore`（`alias=release`，凭据来自 `pass android/release-shared/*`），缺失凭据时 fail-loud |
+
+---
+
+## 3. 多模块与分层架构
+
+```text
+calwidget/
+├─ build-logic/                 # Gradle 约定插件（calw-jvm-library：toolchain 21 / bytecode 17）
+├─ core/                        # 纯 JVM Kotlin 模块（零 Android SDK 依赖，可独立单测）
+│  ├─ model/                    # Account / CalendarMeta / CalendarEvent / EventOccurrence / OutboxOp / Defaults
+│  ├─ ical/                     # 无损行保留 IcsDocument / IcsParser / IcsEditor / IcsFolder / ValarmCodec / RruleExpander
+│  ├─ caldav/                   # OkHttp CalDavClient / DavXmlParser / DavRequestBodies / HrefNormalizer / EtagNormalizer / OriginGuard
+│  ├─ storage/                  # SqlDatabase 抽象 / DDL Migrations / DAOs / Outbox 合并队列
+│  ├─ sync/                     # SyncEngine / SyncCoordinator / EventMutationService / ConflictResolver
+│  └─ domain/                   # ViewProjector(日/三日/周重叠列/月) / WidgetAgendaProjector / ReminderPlanner / QuickTimeInputParser
+└─ app/                         # Android 应用壳（package: cn.vectory.calwidget）
+   ├─ di/                       # Hilt 模块
+   ├─ data/                     # AndroidSqlDatabase / CredentialStore / SettingsDataStore / InvalidationBus
+   ├─ sync/                     # HourlySyncWorker (WorkManager 1h) / SyncManager
+   ├─ reminder/                 # ReminderAlarmScheduler / ReminderReceiver / SnoozeReceiver / BootAndTimeReceiver
+   ├─ lunar/                    # ChineseLunarFormatter (android.icu.util.ChineseCalendar)
+   ├─ ui/                       # MainActivity / 四视图 / EventDetailSheet / QuickCreateSheet + 数字键盘 / FullEditor / ConflictSheet / Settings
+   └─ widget/                   # Widget2x2Receiver / Widget4x2Receiver / Glance UI / WidgetQuickCreateActivity / WidgetEventDetailActivity / RerenderScheduler
+```
+
+依赖方向硬规则：`:app → :core`，`:core` **严禁**引入任何 `android.*` 或 `androidx.*` 类。
+
+---
+
+## 4. 本地 SQLite Schema 与事务设计
+
+生产端（`AndroidSqlDatabase`，开启 `WAL` 与 `PRAGMA foreign_keys=ON`）与测试端（`JdbcSqlDatabase`）共享同一套 SQL DDL 与 `user_version` 迁移脚本。
+
+### 4.1 核心表结构（v1）
+
+```sql
+CREATE TABLE accounts (
+    id TEXT PRIMARY KEY,
+    server_url TEXT NOT NULL,
+    username TEXT NOT NULL,
+    display_name TEXT,
+    principal_url TEXT,
+    home_set_url TEXT,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE calendars (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    remote_url TEXT NOT NULL UNIQUE,      -- 规范化远端集合 URL
+    display_name TEXT NOT NULL,
+    remote_color TEXT,                    -- #AARRGGBB 或 #RRGGBB
+    local_color TEXT,                     -- 非空则覆盖 remote_color
+    is_visible INTEGER NOT NULL DEFAULT 1,
+    is_local_readonly INTEGER NOT NULL DEFAULT 0,
+    remote_readonly INTEGER NOT NULL DEFAULT 0,
+    supports_sync_token INTEGER NOT NULL DEFAULT 0,
+    ctag TEXT,
+    sync_token TEXT,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms INTEGER NOT NULL,
+    FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+);
+
+CREATE TABLE events (
+    id TEXT PRIMARY KEY,                  -- 本地 UUID
+    calendar_id TEXT NOT NULL,
+    uid TEXT NOT NULL,                    -- RFC 5545 UID
+    remote_href TEXT,                     -- 规范化 origin-relative 路径，新建未上传时为 NULL
+    etag TEXT,                            -- 规范化 ETag
+    icalendar_data TEXT NOT NULL,         -- 完整 VCALENDAR 原文（本地写时同步更新）
+    summary TEXT NOT NULL DEFAULT '',
+    description TEXT,
+    location TEXT,
+    is_all_day INTEGER NOT NULL DEFAULT 0,
+    start_epoch_ms INTEGER NOT NULL,      -- 定时=精确UTC毫秒；全天=本地00:00对应毫秒（仅用于快速索引）
+    end_epoch_ms INTEGER NOT NULL,        -- exclusive end
+    all_day_start_date TEXT,              -- 全天事件 YYYY-MM-DD（防时区漂移权威字段）
+    all_day_end_date_excl TEXT,           -- 全天事件 exclusive end YYYY-MM-DD
+    timezone_id TEXT,                     -- IANA TZID，floating/all-day 可为空
+    is_floating INTEGER NOT NULL DEFAULT 0,
+    rrule TEXT,                           -- 主规则规范串（仅展示与预设匹配参考，原文在 icalendar_data）
+    recurrence_id TEXT,                   -- 若远端独立资源是 RECURRENCE-ID 例外，存其标识
+    reminder_minutes INTEGER,             -- 主 VALARM 提前分钟数，NULL=不提醒
+    sync_status TEXT NOT NULL DEFAULT 'CLEAN', -- CLEAN / NEW_LOCAL / MODIFIED_LOCAL / DELETED_LOCAL / CONFLICT / ERROR
+    conflict_remote_ics TEXT,             -- CONFLICT 时保存的服务器最新 ICS
+    conflict_remote_etag TEXT,            -- CONFLICT 时服务器最新 ETag
+    conflict_remote_deleted INTEGER NOT NULL DEFAULT 0, -- 1=远端已被删除但本地改过
+    last_error TEXT,
+    deleted_at_ms INTEGER,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    FOREIGN KEY (calendar_id) REFERENCES calendars(id) ON DELETE CASCADE
+);
+
+CREATE TABLE sync_outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id TEXT NOT NULL UNIQUE,        -- 每条事件最多一条合并后的待推送操作
+    op_kind TEXT NOT NULL,                -- CREATE / UPDATE / MOVE / DELETE
+    target_calendar_id TEXT NOT NULL,     -- MOVE 的目标日历
+    target_href TEXT,                     -- 预期写入路径（CREATE 在入队时即按 <cal>/<uid>.ics 确定，保障幂等重试）
+    old_calendar_id TEXT,                 -- MOVE 原日历
+    old_remote_href TEXT,                 -- MOVE 原资源路径（待 DELETE）
+    old_etag TEXT,                        -- MOVE 原 ETag
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    next_attempt_at_ms INTEGER,
+    created_at_ms INTEGER NOT NULL,
+    FOREIGN KEY (event_id) REFERENCES events(id) ON DELETE CASCADE
+);
+
+CREATE TABLE fired_reminders (
+    reminder_key TEXT PRIMARY KEY,        -- "<eventId>|<occurrenceStartIso>|<triggerMin>"
+    fired_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX idx_events_range ON events(calendar_id, start_epoch_ms, end_epoch_ms);
+CREATE INDEX idx_events_recurring ON events(calendar_id, start_epoch_ms) WHERE rrule IS NOT NULL;
+CREATE INDEX idx_events_href ON events(remote_href);
+CREATE INDEX idx_events_uid ON events(calendar_id, uid);
+CREATE INDEX idx_outbox_due ON sync_outbox(next_attempt_at_ms, created_at_ms);
+CREATE UNIQUE INDEX uniq_events_cal_href ON events(calendar_id, remote_href) WHERE remote_href IS NOT NULL;
+```
+
+### 4.2 Outbox 合并状态机（同一事件未推送期间的连续操作）
+
+| 已有 Pending Op | 新本地操作 | 合并后结果 |
+|---|---|---|
+| 无 | `CREATE` | 插入 `CREATE`（预先固定 `target_href = <calPath>/<uid>.ics`） |
+| `CREATE` | `UPDATE`（含改日历） | 保持 **`CREATE`**，更新 `target_calendar_id` 与新 `target_href` |
+| `CREATE` | `DELETE` | 删除 `sync_outbox` 记录并物理删除 `events` 行（从未上云） |
+| 无 | `UPDATE`（同日历） | 插入 `UPDATE` |
+| 无 | `UPDATE`（跨日历） | 插入 `MOVE`，记录 `old_calendar_id / old_remote_href / old_etag` 与新 `target_calendar_id / target_href` |
+| `UPDATE` | `UPDATE`（同日历） | 保持 `UPDATE`，清零重试退避计时 |
+| `UPDATE` | `UPDATE`（换新日历） | 升级为 **`MOVE`**（保留最初远端的 `old_*` 以便清理旧日历） |
+| `MOVE` | `UPDATE`（再换日历或改字段） | 保持 **`MOVE`**，若换回原 `old_calendar_id` 则退化回 `UPDATE` 并恢复 `remote_href = old_remote_href`；否则更新 `target_*` 且保留原始 `old_*` |
+| `UPDATE` / `MOVE` | `DELETE` | 转为 **`DELETE`**（若为 `MOVE`，删除对象是仍在服务器上的 `old_remote_href` 与 `old_etag`！） |
+
+---
+
+## 5. 无损 RFC 5545 解析、编辑与重复展开引擎
+
+所有逻辑位于 `core/ical/`，纯 Kotlin 实现，不依赖外部 iCalendar DOM 库：
+
+1. **行展开与折行（RFC 5545 §3.1）**：
+   - 解析时按 `\r\n[ \t]` / `\n[ \t]` 无损展开续行；保留未知属性行、未知参数与完整组件树。
+   - 序列化时使用 `\r\n`，每行严格按 **UTF-8 75 字节（octets）上限**折行，避免截断多字节中文字符。
+2. **行保留式外科编辑（`IcsEditor`）**：
+   - 新建：生成规范 `VCALENDAR`（`VERSION:2.0`、`PRODID:-//CalWidget//Android Calendar//ZH`、若使用带 `TZID` 的时间则嵌入标准 `VTIMEZONE`、主 `VEVENT` 含 `UID`、`DTSTAMP`、`CREATED`、`LAST-MODIFIED`、`SEQUENCE:0`、`DTSTART`、`DTEND`、`SUMMARY`、可选 `LOCATION`/`DESCRIPTION`/`RRULE`/`VALARM`）。
+   - 编辑：定位目标 `VEVENT`（按 `UID` 且非 `RECURRENCE-ID` 优先），只修改用户变更了的属性行；
+     - 写入 `DTEND` 时**必须删除同 VEVENT 内原有 `DURATION` 行**；
+     - 时间类型（全天 `VALUE=DATE` ↔ 带时间 `TZID=` / `Z`）变更时整体替换 `DTSTART`/`DTEND` 参数；
+     - `RRULE` 仅当用户显式改动了重复规则时才重写或删除；处于「自定义（保留原规则）」态时原封不动保留原 `RRULE`；
+     - `VALARM` 仅更新/增删本应用管理的显示提醒块（`ACTION:DISPLAY`），不破坏邮件或其他扩展 `VALARM`；
+     - 递增 `SEQUENCE`，刷新 `DTSTAMP` 与 `LAST-MODIFIED`。
+   - 删除单次重复实例：向主 `VEVENT` 追加规范化的 `EXDATE`（Value 类型与 `DTSTART` 一致）。
+3. **三层时区解析（`TimezoneResolver`）**：
+   - ① `VALUE=DATE` → 民用日期 `LocalDate`；
+   - ② `Z` 后缀 → UTC `Instant`；
+   - ③ 浮动时间（无 `Z` 无 `TZID`）→ 按当前设备时区 `ZoneId.systemDefault()` 墙上时间解释；
+   - ④ `TZID` → 按「系统 `ZoneId` → 剥离 `/domain/build/` 前缀 → 资源内嵌 `VTIMEZONE` 固定偏移兜底」三级查找（兼容常见 Windows/Legacy ID 映射如 `China Standard Time` → `Asia/Shanghai`）。
+4. **重复规则展开器（`RruleExpander`）**：
+   - 支持 RFC 5545 全部常用频率（`YEARLY` / `MONTHLY` / `WEEKLY` / `DAILY` / `HOURLY` / `MINUTELY` 等）与 `INTERVAL`、`COUNT`、`UNTIL`（正确处理 `DATE` 与 `DATE-TIME` 类型匹配，避免丢失最后一次）、`BYDAY`（含第 N 个星期几如 `1MO` / `-1FR`）、`BYMONTHDAY`、`BYMONTH`、`BYYEARDAY`、`BYSETPOS`、`WKST`；
+   - 支持合并同 UID 组的 `RDATE`、`EXDATE` 以及同资源或分离资源的 `RECURRENCE-ID` 例外覆盖（以 `RecurrenceId` 替换同原起始时刻的 master 实例，确保视图不重复显示）；
+   - 单 UID 展开设置硬上限（如最大迭代步数 `100_000` 与 CPU 超时保护，参考 `miscreen` CQ-006），防止畸形 `SECONDLY` 规则卡死设备。
+
+---
+
+## 6. CalDAV 客户端与双向同步引擎
+
+### 6.1 安全 HTTP 与协议适配（`CalDavClient`）
+- 基于 OkHttp 4.12.0，关闭自动重定向（`followRedirects(false)`），手动实现同源重定向守卫（参照 `caldesk` 与 `miscreen` 安全策略）：
+  - 严禁跨源（`scheme + host + port` 必须同源）与 HTTPS → HTTP 降级；
+  - `PROPFIND`/`REPORT` 在 301/302/303/307/308 时保留原 HTTP 方法与请求体；
+  - `PUT`/`DELETE` 仅允许跟随 307/308 同源重定向；
+  - Basic Auth 凭据绝不发往非同源主机。
+- **ETag 与 Href 规范化**：
+  - `EtagNormalizer`：统一解析 `"abc"`、`W/"abc"` 与无引号 `abc`，在发 `If-Match` 时按 HTTP 规范带引号；
+  - `HrefNormalizer`：把服务器返回的相对路径、未编码中文或绝对同源 URL 统一转为规范化的 origin-relative 路径。
+
+### 6.2 同步主流程（`SyncCoordinator` + `SyncEngine`）
+
+`SyncCoordinator` 在同一临界区排队、合并强制拉取和重置标志、提交空闲状态，并以排他锁保护整轮同步及账户更换。它通过 `StateFlow` 发布空闲、同步中和重置中。调用 `syncNow` 可等待自己所加入轮次的报告。账户更换或清除会使旧账户轮次失效并清空诊断。
+
+`AppGraph` 在每轮内依序写入尝试时间、成功时间、结果、来源和结构化问题。一次 DataStore 编辑同时维护旧版摘要。问题按阶段、原因、级别、可重试性和 HTTP 状态合并，至多保存 5 组。鉴权、证书及冲突使用独立分类。前台恢复依据成功时间（15 分钟）、瞬时失败时间（60 秒）和进程内单调时钟节流，需要用户处理的失败不自动重试（仅剩冲突时按 15 分钟例行刷新），待处理重置只受 3 秒防抖。Worker 仅对可重试结果退避。
+
+重置先持久化 `reset_pending` 并清理旧失败摘要，再以 SQLite 单事务清空账户的 `ctag` 和 `sync_token`。联网后按原顺序处理到期 outbox，再强制拉取。重置轮次实际执行后，无论结果如何都原子更新诊断并删除重置标记：游标已清空，之后任何一轮同步都会按需全量拉取，冲突等事件级问题不应让每次同步重复重置。轮次因离线或进程退出而未执行时标记保留，续跑仍按重置处理。事件、ETag、outbox（含 MOVE 中间态）、墓碑、冲突及本地日历设置不受清游标操作影响。
+
+单轮 `SyncEngine.sync()` 固定按以下顺序执行：
+
+1. **阶段 A：日历集合元信息刷新与自动发现**
+   - 向导与同步共用发现实现，包括两级 well-known、同源落地 URL 和 Depth 1 / Depth 0 兜底。401 / 407 停止探测；路径失败但兜底成功时本轮无需记录问题。
+   - 发现时仅更新远端名称、颜色及已知的远端权限。UNKNOWN 保留已有权限，新日历暂按只读处理。游标由拉取阶段提交。
+   - 发现耗尽后，若各已有目标均已实际拉取或验证未变且上传无异常，则路径受限仅作提示；已无有效目标时报告「未发现可同步日历」。
+2. **阶段 B：先 Push（处理 `sync_outbox` 到期队列）**
+   - **`CREATE`**：对 `op.target_href` 发 `PUT` + `If-None-Match: *`。
+     - 若返回 **2xx**：取得 ETag（响应头缺失则立即 `PROPFIND Depth:0 getetag`，再兜底 `GET`），更新为 `CLEAN` 并删除 outbox。
+     - 若返回 **412**：`GET` 该 `target_href`；若存在且 `UID` 相同（上次超时成功写入），直接采纳远端 ETag 收敛为 `CLEAN`；否则转为真冲突进入冲突记录。
+   - **`UPDATE`**：使用 `evt.remote_href`（为空才退回 `<cal>/<uid>.ics`）发 `PUT` + `If-Match`（若远端从未给过 ETag 则先查一次 ETag）。
+     - 返回 **2xx**：补查/记录新 ETag，仅当本行 `updated_at_ms` 在 PUT 期间未被用户再次改动时才置 `CLEAN` 并删 outbox（复刻并固化 `caldesk` CQ-003 并发编辑防覆盖护栏）。
+     - 返回 **412**：执行「412 自愈与分叉判定」（拉取最新远端 ICS，若语义一致则自动收敛 `CLEAN`，确实不同或远端 404 则保存 `conflict_remote_*` 并置 `CONFLICT`，清除该 outbox 以停止无效重试）。
+   - **`MOVE`（跨日历移动）**：
+     - Step 1：向目标日历 `op.target_href` 发 `PUT` + `If-None-Match: *`；
+     - Step 2：确认目标 2xx 并取回新 ETag 后，向原 `op.old_remote_href` 发 `DELETE`（带 `If-Match: old_etag`，若返回 404/410 视为已清理）；
+     - 若 Step 1 成功但 Step 2 因网络失败，本地事务把该事件主键切换为目标位置，并将 outbox 原子降级为一条仅清理 `old_remote_href` 的补偿清理任务，避免下次重试重复 `PUT` 到目标。拉取时按源、目标所属日历保护对应 href，防止重新导入待删的源资源。
+   - **`DELETE`**：对 `remote_href` 发 `DELETE`（带 `If-Match` 若有 ETag；404/410 视为已删除成功），成功后物理删除本地行（级联删除 outbox）；若 412 则 `GET` 远端版本让用户在冲突面板决定「强制删除远端」或「放弃删除并恢复本地事件」。
+   - **错误处理**：网络/超时/429/5xx 使用指数退避（30s → 2m → 5m → 15m）保留队列；鉴权或证书错误保留本地操作等待处理；永久资源错误标记 `ERROR`。队列错误使用固定文案，避免把服务器返回和异常原文写入数据或展示。
+3. **阶段 C：后 Pull（逐日历独立隔离）**
+   - 对每个日历：先通过 `ctag` 快速比对（支持且 `ctag` 未变且本地无强制全量标志时可跳过 `REPORT`，但当本地事件数异常或用户触发「重置同步状态」时强制跳过 `ctag` 短路）；
+   - 优先使用 `REPORT sync-collection`：
+     - 携带 `sync-token` 增量拉取；若服务器返回 `403`/`409`/`412(valid-sync-token)`，清零 token 并在本轮立即执行空 token 全量拉取；
+     - 对空 token 全量结果执行成员对账（仅清扫 `CLEAN` 且已知 `remote_href` 但本次未出现且未解析失败的本地行）；
+     - 若 `sync-collection` 条目缺失 `calendar-data`，逐条 `GET` 补全后再推进 `sync-token`。
+   - 若服务器不支持 `sync-collection`（405/501），回退到宽窗口 `REPORT calendar-query`（如过去 180 天 ~ 未来 365 天）。
+   - 本本地正处于 `NEW_LOCAL / MODIFIED_LOCAL / DELETED_LOCAL / CONFLICT` 的事件在 Pull 阶段严格受保护，绝不静默覆盖（仅在本地脏数据且远端 ETag 变化时升级标记 `CONFLICT`）。
+
+---
+
+## 7. UI 与交互技术规格
+
+### 7.1 Material 3 设计体系与四视图排布
+- **全局 M3 视觉系统**：冷灰蓝多级 Surface 色阶（浅色 `#F6F8FC` 画布 + `#FFFFFF` 分组圆角卡片，深色 `#0F131A` + `#151A24`）、`CalSectionCard`（18dp 圆角 + 0.5dp 描边）、等宽数字排版（`fontFeatureSettings = "tnum"`）、Edge-to-Edge 状态栏/导航栏适配，以及可选 Android 14+ 动态取色（`AppSettings.dynamicColor`）。顶栏与行级动作统一使用图标按钮，表单主提交与对话确认保持文字按钮。
+- **顶栏**：`CalendarTopBar` 测量实际标题、副标题与状态标签宽度，以完整标签、短标签、图标顺序适配。图标态仍挤压标题时，把操作放在下一行右侧。视图与同步共享等高胶囊组件，使用 14sp Medium / 20sp 行高、16dp 图标、8dp 水平内边距和 4dp 内部间距。状态点击由账户、冲突与同步结果决定。圆形「今」仍按当前日期是否可见或已选中决定是否显示，当前分页翻不到今天（三日视图的分页起点晚于今天）时不显示（`CalendarUiState.canPageTo`）。
+- **回到今天按钮**：圆面为 44dp，与主「+」按钮间隔 12dp。淡入淡出及缩放使用居中的 76dp 动画层，为外投影预留绘制范围。外层仍报告 44dp，保持主按钮锚点固定。月视图静止在今天所在月（与 `animateScrollToPage` 的提前返回条件相同：当前页即目标页且偏移为零，且没有滚动在进行）时直接选中今天；已有滚动（拖动、回弹、无障碍翻页）恰好对齐在今天所在月时不直接点选（锚点仍是上次落定的月份，点选会被旧网格拒绝），而是记下目标交给这次滚动的落页；跨页以 260ms 滑动，Pager 只负责滑动，选中今天与锚点、数据窗口都由落页回调写入。点击时现取今天（`CalendarViewModel.today()`，ViewModel 跨午夜保留时仍正确）。「今」的目标日期由发起它的那个月 Pager 实例自己持有（`remember`，不跨界面重建保留）：跨页动画开始时（或已有滚动恰好对齐在今天所在月时）记下，跨页动画正常返回时由跳转协程直接上报落页（首参是目标月首日，即锚点；今天落在首/末页的溢出格时二者不同）并消费目标（不等落稳监听，`snapshotFlow` 对连续交接的落稳合并不影响它）；依附已有滚动的目标则由之后第一次被观察到的落稳带回（`onPageSettled(page, date, landing)`，只带回一次并随即清除，连续交接被合并时目标多留到下一次被观察到的落稳，仍受同一落页规则约束），落页规则（`settledOn(pageStart, today, landing)`）：落页正是「今」要翻到的那一页（`PagerEpoch.pageForMonth(目标)`，末页网格能容纳下一年初的今天）且网格内有目标日期则选中它（动画正常落到今天所在月、已有滚动恰好停在今天所在月，含跨过月末午夜的情况），落在别的页时即使其溢出格里有目标日期也按普通翻页规则——保留仍在新网格内的选中日，否则选中页首日；时间轴视图页内含今天选今天，否则页首日。用户手指开始拖动页面（Pager 的 `DragInteraction.Start`，含接管「今」动画）或滑动没能开始（跳转协程在记下目标与滑动之间被取消：Pager 被替换）即丢弃目标：动画被接管后按普通翻页处理，之后的无障碍翻页等普通滚动也不会再被当成「今」落页；`currentPage` 已在今天所在月且页偏移为零（与 `animateScrollToPage` 的提前返回条件相同）时库不会再开始新滚动，所以不调用它：静止时直接选中今天且不产生目标；滚动进行中则如上记下目标。动画分支因此一定会开始一次属于本次请求的新滚动。同月直接选中（`selectMonthDate`）与落页回调一样核对 Pager 身份。切换视图 / 改周首日使 Pager 被替换时，旧 Pager 连同它的目标一起离开组合，不可能改写新 Pager 的请求或落页（目标、请求与终止回调同属一个组合作用域，不存在跨代次的写入与清理）。onResume 与详情关闭触发的数据刷新（`refresh()`）只重载数据，不涉及跳转请求。落页后锚点与选中日都没变不重复加载；当前代次的任何滚动结束都算用户操作过。今天按需取当前日期（ViewModel 跨午夜保留时仍正确）；界面上的今天随状态变化重新取值并在午夜刷新一次（月历页与「今」按钮以参数接收）。跳转请求与目标都不跨界面重建保留：动画期间重建会停在锚点所在页并保留原选中日（状态始终一致），用户再点一次即可。切换视图或周首日丢弃旧请求（跳转请求随 Pager 的组合作用域保存，新 Pager 读不到旧请求）；落页回调带 Pager 身份（建立时的视图、周首日与代次），由 ViewModel 在更新状态的同一临界区内核对，切换视图或改周首日（含同帧内改回原值）后旧 Pager 迟到的回调一律丢弃，不会写入新视图。月历格点选同样核对 Pager 身份与锚点月网格（`selectMonthDate`）：不在锚点月网格内的日期不选（翻页中途露出的相邻页格子；同时属于两个月网格的相邻月日期按同一日期处理，选中结果相同）。月视图的「今」按可翻到的月页比较（`PagerEpoch.pageForMonth`）：末页网格能显示并选中下一年度、翻不到的今天时同样不再显示。
+- **视图切换锚点**：`CalendarUiState.switchedTo(mode)` 在同一次状态更新里写入 `mode` 与 `anchorDate = pageStartFor(mode, selectedDate, weekStart)`（月视图取选中日所在月 1 日，周视图取所在周首日，三日 / 单日取选中日本身）；选中日超出目标视图的可翻页范围时夹到范围内最近的日期——月视图夹到可翻月份的网格内（`pageableRange`：可翻页月份 2024-01…2063-12，末页网格能显示到 2064-01），时间轴视图夹到新视图首屏内最近的日期（`TimelinePaging`，含末页整页；锚点再取夹取后日期所在页的首日：原日期仍在首屏内就保留它，超出末页取末页最后一天，如周视图末页的 2064-01-31 切三日视图落在 01-30 起的末页并保留 01-31，02-02 则取 02-01）——冷启动的初始月视图（`initialCalendarState`）走同一规则，设置首次到达时若用户尚未操作且状态仍是冷启动原样（`isInitial`）则按真实周首日重建并开启新的一代 Pager（`withSettings`），避免默认周首日的夹取结果残留；修改周首日后若选中日不在按新周首日重排的当前页内，则以选中日重新定位（`withWeekStart`）。Pager 以 `key(mode, weekStart, pagerGeneration)` 重建并把 `initialPage` 设为锚点所在页；`pagerGeneration` 是 ViewModel 在每次实际切换视图或改周首日时加一的代次（同帧内改回原值也会产生新代次，旧 Pager 必然被替换）。`rememberSaveable` 恢复的是离开前保存的页码：若与锚点页不一致——离开日历页期间改周首日被重新定位、切换视图、进程重建——则在首次组合时判定一次并在首次测量前按锚点校正（`requestScrollToPage`），顶栏与网格始终一致；翻页中途的偏移不恢复（恢复页与锚点页一致时同样吸附回页首），避免露出相邻页的日期格
+- **统一日历卡片与悬浮冻结全天条**：月视图与单日/三天/周时间轴视图均承载在 `CalSectionCard` 圆角卡片内，共享选中日高亮胶囊与 `CalInsetDivider`。月视图顶部卡片内选中日期采用整格圆角矩形填充（`RoundedCornerShape(10.dp)`，选中今日为主色实心、其余选中日为主色容器填充+描边）；三天视图采用圆角胶囊表头（公历日 + 完整星期 + 可选完整农历月日，`Lunar.isFirstDay` 轻强调初一）；周视图采用两行圆角胶囊表头（单字星期 + 公历日）；单日视图省略重复表头。时间轴存在全天/跨日事件时，使用 `FloatingAllDayOverlay` 独立悬浮冻结在 24h 网格顶部（与日期表头及时间列像素级对齐，时间轴顶部通过 `onSizeChanged` 动态预留 `topClearanceDp` 净空防止零点事件被遮挡，超过 3 行支持点击展开/收起）。
+- **农历副标题**：`Lunar` 基于 Android 内置 `android.icu.util.ChineseCalendar`（`API 24+` 原生可用，无需第三方农历库或年份查表），`LunarLabels` 置于 `:core` 负责可单测文本规则：
+  - `dayLabel`：月视图格内各月「初一」显示农历月名（如 `腊月`、`闰二月`），其余日期显示农历日名（`初二`…`三十`）；
+  - `monthDayLabel`：单日顶栏与三天表头展示完整农历月日（如 `十月二十`、`冬月初一`、`闰二月初三`）；
+  - 单日/三天/月视图受设置项「显示农历」控制，周视图保持两行紧凑。
+
+### 7.2 快捷创建（Calvetica 风格内嵌拨盘）与完整编辑
+- **载体与会话**：主日历在 Scaffold 同级展示 `QuickCreateSheet`，挂件 Activity 复用同一 `ModalBottomSheet`。导航深链由日历宿主消费。宿主持有会话键和独立 `ViewModelStore`，草稿标量写入 `SavedStateHandle`，关闭或切换完整模式时清理。保存进行中不允许关闭或重入。
+- **工作区**：标题与日历共用第一行，时间或全天摘要与「全天」开关共用第二行，三种工作区只复用一组控件。拨盘展开时右侧 62% 为 `EmbeddedTimeKeypad`，左侧 38% 为带「开始」「时长」标签的菜单。定时会话打开或恢复时展示拨盘，空白格和带时间的外部入口保留预填日期与时间。标题聚焦或全天时改用通栏流式设置，收起标题输入法后切回拨盘。正文统一滚动，保存区固定（高度受限的紧凑布局见下）。
+- **数字键盘输入解析器（`QuickTimeInputParser`，纯 `:core` 可单测）**：
+  - 维护缓冲区 `digits: String`（最多 4 位）与是否正在编辑态：
+    - 初始展示已有预填时间（如 `14:30`）；首次按下数字键即替换预填时间并开始新录入，未录入时按退格保留预填时间；
+    - 首键为 `0..2` 时按位录入，为 `3..9` 时自动补前导零；若第 1 位为 `2` 则第 2 位仅允许 `0..3`；第 3 位仅允许 `0..5`；第 4 位允许 `0..9`（无效按键忽略，确保永远合法）；
+    - 输满 4 位实时解析成 `LocalTime(hh, mm)` 并即时预览结束时间（含「次日 HH:mm」提示）；按退格逐位回退；按「清空」重置；若仍在编辑且缓冲未满（包括退格至空），保存或扩展都保留缓冲、拒绝提交并持续提示补全（「请输入 4 位时间，如 0930」）。重复错误递增序号，焦点变更不清除提示。
+- **日历选择器规则**：
+  - 过滤条件：`calendars.filter { it.isVisible && !it.isLocalReadonly && !it.remoteReadonly }`；
+  - 快捷创建中 1–3 本使用单行带色点胶囊，单个最多 112dp，超过 3 本使用紧凑下拉。同行时日历组最多占 48%，为标题保留至少 144dp 或按字号测出的标题与内边距宽度。放不下时整组移到标题下方靠右换行。无候选时标题占满并单独提示；
+  - **完整模式**统一采用单卡片三条单行下拉选择行（日历 / 重复 / 提醒，仅当选中重复或自定义提醒时渐进展开子参数）+ 无边框地点与备注 `BasicTextField`（图标首行对齐），顶栏右上角采用删除图标 + 保存对勾图标按钮。
+- **持续时间与全天联动**：
+  - 定时事件：`30分钟`、`45分钟`、`1小时`、`1.5小时`、`2小时`（5 档固定枚举 `QuickDurationOption`）；
+  - 全天事件：`1天`、`2天`、`3天`（3 档固定枚举）；
+  - 全天摘要使用包含最后一天的闭区间，跨年显示两端年份。切回定时保留此前的拨盘缓冲和时长。
+- **高度受限的紧凑布局**：`QuickCreateSheetContent` 按窗口容器高度判定（`LocalWindowInfo.containerSize` 换算成 dp 后 `< 480dp`，含系统栏、不含输入法；横屏手机约 410dp、竖屏与平板 800dp 以上，阈值两侧余量都超过 70dp）走 `CompactSheetBody`，否则 `RegularSheetBody`，结构与原竖屏布局逐项一致），不看抽屉内容区的约束高度：`ModalBottomSheet` 已把输入法与底部导航栏从内容区扣掉，临界高度下把输入法高度加回会随输入法动画越过阈值（导航栏 24dp、剩余 490dp 时：隐藏算得 466dp，输入法达到 24dp 算得 490dp），两套布局各自创建标题输入节点，来回切换会销毁聚焦节点；窗口高度在输入法动画期间不变。`BoxWithConstraints` 读到的内容区实际高度只用于按键高度预算。紧凑布局整列可滚动、内容不足时垂直居中：去掉「新建日程」文字行，操作图标并入标题行，日历选择固定留在标题行（`TitleCalendarRow(inlineOnly = true)`，`EditorCalendarPicker(singleLine = true)` 单行排放，超出同行上限 `inlineLimit` 的部分横向滚动，标准横屏约 246dp 至少露出两本；`inlineLimit` 小于 `CompactInlinePickerMinWidth`（72dp，同行滚动视口的最小宽度阈值：同行上限低于它就换行；临界宽度下可先露出部分芯片或下拉锚点，实际换行的窗口宽度随标题测量结果变化，约 350dp 以下的窄窗才会触发）时退回常规布局的做法，芯片换到标题下方整行，正文随之滚动，不会出现零宽度的芯片区；操作图标插槽 `actions` 位于标题行内部，芯片换行时图标不随之移动；同行可用宽度与 48% 上限按扣除操作图标宽度 `CompactActionsWidth`（两个 48dp `IconButton` 及其 8dp 间距）及芯片到图标的一段间距后的行宽计算）；拨盘态左列以拨盘高度 `compactKeypadHeight(keyHeight, rowSpacing)` 为最小高度并用 `Arrangement.SpaceBetween` 让「保存日程」贴底，出错信息复用左列槽位、不占标题下一行，「当前没有可编辑的日历」与 `state.error`（如时间未补全）逐条同时显示。按键高度经 `EmbeddedTimeKeypad(keyHeight, rowSpacing)` 传入，并以 `LocalMinimumInteractiveComponentSize` 覆盖 Material3 的 48dp 最小触控尺寸；`compactKeyHeight(availableHeight)` 按预算（标题行 58 + 时间行 48 + 7 个 4dp 间距 / 内边距 + 4 × 键高）在 44dp 与 40dp 之间取舍。两种布局复用同一组控件，文案与 `contentDescription` 不变。
+- **交接与恢复**：宿主成功关闭当前会话后，把 `DraftHandoff.Pending` 编码为 Bundle。挂件经显式 Intent 交给主界面，主界面导航后同步写入目标导航项的 `SavedStateHandle`，路由继续使用 `editor/new`。编辑器组合从目标项读取交接并传给幂等初始化，表单快照写入 ViewModel 自己的 `SavedStateHandle`。每次可编辑字段更新后保存表单快照，并在初次加载后立即存档。恢复按表单快照、本次交接、路由参数或默认值的顺序取值。已有事件以仓库数据作为表单初值，查无事件时只显示关闭入口。每次初始化重新筛选可编辑日历，并按原选择、默认、首本的顺序回退。
+
+### 7.3 只读查看 → 完整编辑流转
+- 所有事件点击先入 `EventDetailSheet`（或 `WidgetEventDetailActivity`），已同步干净事件隐藏冗余状态胶囊，地点图标与多行正文顶部对齐；
+- 查看页顶行右侧根据 `fromWidget` 与所属日历可编辑性（`!isLocalReadonly && !remoteReadonly`）展示「进入主应用」「编辑」「删除」图标按钮；
+- 点击「编辑」图标进入 `FullEditorScreen`，编辑提交后返回查看页/刷新视图、挂件与闹钟。
+
+### 7.4 设置页隐私与单行日历管理
+- `SettingsHomeViewModel` 对外仅暴露 `hasAccount`、`lastSyncAtMs`、`syncHadProblems` 汇总的脱敏状态文案（`未配置` / `已配置` / `已同步` / `已配置 · 同步异常`），不展示服务器 URL。
+- `AccountSettingsViewModel` 读取已保存账户时不将明文密码加载到 UI 状态（`password = ""`），界面提示「如需修改请填写，留空则不修改」，仅当用户输入新密码时才启用显示切换与更新；测试/保存时若密码留空则在 IO 线程读取加密存储的原密码，并与 `AccountForm.savedPasswordFingerprint` 校验隔离。
+- `CalendarManagementScreen` 将全部日历收敛进单组紧凑单行列表：前置 42dp 颜色圆点+编辑角标点击打开调色板（内置「恢复远端颜色」按钮），尾部提供显隐（眼睛）与只读（锁）图标按钮，顶部右上角以刷新图标触发重新发现。
+
+---
+
+## 8. Jetpack Glance 桌面挂件（2×2 & 4×2）
+
+### 8.1 AppWidgetProvider 配置
+- `Widget2x2Receiver`（`res/xml/calwidget_2x2_info.xml`）：
+  - `targetCellWidth="2"`, `targetCellHeight="2"`, `minWidth="110dp"`, `minHeight="110dp"`, `minResizeWidth="110dp"`, `minResizeHeight="110dp"`, `resizeMode="horizontal|vertical"`, `updatePeriodMillis="0"`, `widgetCategory="home_screen"`
+- `Widget4x2Receiver`（`res/xml/calwidget_4x2_info.xml`）：
+  - `targetCellWidth="4"`, `targetCellHeight="2"`, `minWidth="250dp"`, `minHeight="110dp"`, `minResizeWidth="180dp"`, `minResizeHeight="110dp"`, `resizeMode="horizontal|vertical"`, `updatePeriodMillis="0"`, `widgetCategory="home_screen"`
+
+### 8.2 数据投影（`WidgetAgendaProjector`）与版式
+- 输入：当前 `Instant` + 所有 `isVisible == true` 日历的事件（绝对共用主应用显隐设置）。
+- 窗口：`[today 00:00, today + 7 days 00:00)`（最多未来 7 天）。
+- 过滤：排除 `end <= now` 的已结束事件（定时与全天均按各自精确边界判定）。
+- 排序：按发生日期升序 → 全天置顶 → 定时按开始时间升序。
+- **纯净底色与双规格行排布**：
+  - 挂件卡片固定采用 `DayNight(day = #FFFFFF, night = #151A24)` 净白 / 深灰蓝底色（`widget_loading.xml` 占位同步），关闭系统壁纸取色染色；
+  - `WidgetRow` 拆出 `dayOffsetDays: Int`、`timeText: String` 与 `dateText: String`（由 `WidgetAgendaProjector.wideDateLabel` 生成：`今天`、`明天` 或具体日期 `M月d日`）；
+  - **2×2（`Variant.SMALL`）**：色点 + 单行标题 + 可选 `+N` 偏移角标 + `timeText`（`HH:mm` / `全天` / `进行中`）；
+  - **4×2（`Variant.WIDE`）**：色点 + 单行标题 + **完整日期胶囊 `dateText`**（今天突出着色，明天与后续 `M月d日` 用柔和胶囊，最多覆盖 7 天）+ `timeText`。
+- **容量与 `+K` 规则**：
+  - 通过 Glance `SizeMode.Responsive` 绑定尺寸档位（2×2 / 4×2 默认展示 `maxItems = 3` 或 `4`，纵向拉伸可扩展至 `6` 或 `7`）；
+  - 截断 `visibleItems = allItems.take(maxItems)`，`overflowCount = (allItems.size - visibleItems.size).coerceAtLeast(0)`；当 `overflowCount > 0` 时在末行显示 `+$overflowCount`。
+- **交互映射（`actionStartActivity`）**：
+  - `+` 按钮 → `WidgetQuickCreateActivity`
+  - 单条事件行 → `WidgetEventDetailActivity`（传入 `eventId` 与 `occurrenceStartEpochMs`，默认进只读查看模式）
+  - 头部日期/空白区 → `MainActivity`
+- **刷新调度**：
+  - `HourlySyncWorker`（`PeriodicWorkRequestBuilder<HourlySyncWorker>(1, TimeUnit.HOURS)`，约束 `NetworkType.CONNECTED`）每小时后台同步后刷新全部 Glance 实例；
+  - `WidgetRerenderScheduler` 计算未来 7 天列表中**最早的定时事件结束时间**与**次日 00:00:01**，以 `AlarmManager.setExactAndAllowWhileIdle` 预约一次本地重绘广播，到期仅重投影本地 SQLite 并更新挂件，不触发网络。
+
+---
+
+## 9. 本地链式提醒调度引擎
+
+- **纯逻辑计划器（`core/domain/ReminderPlanner`）**：
+  - 过滤 `calendars.filter { it.isVisible }`（隐藏日历彻底跳过）；
+  - 展开未来 14 天内的事件实例；
+  - 读取每个事件 `VALARM` 触发时刻（若为本地全天事件且存有默认全天时间如 `09:00` / 前一天 `21:00`，按对应绝对 `ZonedDateTime` 计算）；
+  - 过滤已在 `fired_reminders` 记录中或已超时过久（如超过开始时刻且非延迟闹钟）的项；
+  - 输出按 `triggerAtEpochMs` 升序排列的 `List<PlannedReminder>`。
+- **Android 执行层（`app/reminder/`）**：
+  - Manifest 声明日历专属安装权限 `USE_EXACT_ALARM`（移除需手工授权的 `SCHEDULE_EXACT_ALARM`）；
+  - `ReminderScheduler.scheduleExactOrBestEffort`（提醒链与稍后提醒共用）：优先通过 `canScheduleExactAlarms()` + `runCatching` 调用 `AlarmManager.setExactAndAllowWhileIdle`，受限时静默降级 `AlarmManager.setAndAllowWhileIdle` 尽力而为；
+  - `ReminderReceiver` 收到触发广播 → 校验日历仍未隐藏且事件未删除/改期 → 发送高优先级通知（含「10 分钟后再提醒」PendingIntent）→ 写入 `fired_reminders` → 立刻链式调度再下一个提醒；
+  - `BootAndTimeReceiver` 监听 `BOOT_COMPLETED`、`LOCKED_BOOT_COMPLETED`、`MY_PACKAGE_REPLACED`、`TIME_SET`、`TIMEZONE_CHANGED`，触发后重算整条链并刷新桌面挂件；
+  - `HyperOsPermissionCard`：仅在通知关闭或被屏蔽时显示温和提示卡，其余省电/HyperOS 自启动引导收拢进默认折叠的可选「提醒延迟优化」卡片（移除精确闹钟检查与误用白名单状态显示自启动的缺陷）。
+
+---
+
+## 10. 分阶段开发里程碑与验收标准
+
+严格按 **M0 → M7** 顺序推进，每个里程碑必须通过对应自动化门禁后再进入下一阶段：
+
+| 里程碑 | 交付内容 | 验收门禁 |
+|---|---|---|
+| **M0：工程脚手架** | 建立对齐 `dshdroid` 的 Gradle 配置（`9.8.2` / AGP `9.4.1` / Kotlin `2.4.21` / `build-logic` / `:core` / `:app` / `libs.versions.toml` / 统一 release 签名 fail-loud 门禁与包名 `cn.vectory.calwidget`） | `./gradlew :core:test :app:testDebugUnitTest :app:assembleDebug :app:lintDebug` 全通过 |
+| **M1：数据模型、SQLite 与无损 ICS 引擎** | `:core` 领域模型、SQLite Schema + `JdbcSqlDatabase` + DAO、`IcsDocument`/`IcsEditor`/`ValarmCodec`/`TimezoneResolver`/`RruleExpander`、`QuickTimeInputParser`、`WidgetAgendaProjector`、`ReminderPlanner` | `:core:test` 全通过：真 `sqlite-jdbc` 实库事务与 Outbox 合并测试；ICS 往返保真测试（含 Windows TZID 纠正、`DURATION` 清理、`VALARM` 读写、复杂 `RRULE` 保真、`RECURRENCE-ID` 展开、75-octet 中文折行） |
+| **M2：CalDAV 客户端与重构版同步引擎** | `:core` `CalDavClient`（同源重定向守卫、ETag/Href 归一化）与 `SyncEngine`/`SyncCoordinator`/`EventMutationService`/`ConflictResolver` | `:core:test` + `MockWebServer` 假 Radicale 集成测试全绿，显式覆盖：**①非标准 href 编辑**、**②跨日历 MOVE**、**③PUT 无 ETag 返回后补查**、**④CREATE 超时重试 412 自愈**、**⑤UPDATE 412 冲突分叉与三种解决策略**、**⑥本地只读拦截**、**⑦sync-token 412 失效全量对账** |
+| **M3：App 存储/同步壳与账户/日历设置** | `AndroidSqlDatabase`、`CredentialStore`、`SettingsDataStore`、`HourlySyncWorker`、账户连接与发现页、逐日历管理页（显隐/只读/12+ 调色板）、新建默认值页（固定 5 档时长 + 定时/全天分开提醒） | `:app:testDebugUnitTest :app:assembleDebug :app:lintDebug` 通过 |
+| **M4：主应用四视图、查看模式与冲突中心** | 单日 / 三天 / 周时间轴视图（重叠分列 + 跨日切割 + 空白格点击）、月视图（网格 + 下方列表）、`ChineseLunarFormatter`（可隐藏）、`EventDetailSheet`（先看后改，只读隐藏编辑/删除）、`ConflictResolutionSheet` | `:core:test :app:testDebugUnitTest :app:assembleDebug :app:lintDebug` 通过 + `emulator-5554` 冒烟截图检查 |
+| **M5：快捷创建弹窗与完整创建/编辑页** | 快捷创建弹窗（方案 A：名称焦点→点时间切内置 0–9 数字键盘、全天开关、≤3 平铺日历 / >3 下拉、5 档定时 / 3 档全天持续时间、跨午夜提示、带草稿切完整模式）+ `FullEventEditor`（任意跨日/多日、跨日历移动、重复规则 v1、`EXDATE`/整系列删除） | `:core:test :app:testDebugUnitTest :app:assembleDebug :app:lintDebug` 通过 + `emulator-5554` 交互验证 |
+| **M6：2×2 & 2×3 Glance 挂件与链式提醒** | `CalWidget2x2Receiver`、`CalWidget2x3Receiver`、7 天去过去投影 + `+K`、`WidgetQuickCreateActivity` & `WidgetEventDetailActivity`（透明 Dialog）、`WidgetRerenderScheduler`、`ReminderAlarmScheduler` + 通知/Snooze/重启重排、`HyperOsPermissionCard` | `:core:test :app:testDebugUnitTest :app:assembleDebug :app:lintDebug` 通过 + `emulator-5554` 添加 2×2 / 2×3 挂件验证点击拉起弹窗、时间点隐藏与提醒触发 |
+| **M7：综合验收与 Release 打包** | 全量回归测试、`assembleRelease` R8 + 资源裁剪与统一密钥签名验证、真机 HyperOS 4 + 真实 Radicale 联动验证清单 | 单元测试/lint/Debug 与 Release 产物（`aapt2` 验证包名 `cn.vectory.calwidget`、仅 `arm64-v8a`）全部通过 |
+
+## 11. 实现决策记录（M0–M7 落地）
+
+以下为按本设计实现时做出的、设计正文未明确的决策，供后续维护参照：
+
+1. **本地新建定时事件以 UTC 写入**（`DTSTART/DTEND …Z`）；仅在事件原本为 floating 时保留 floating；其他客户端写入的 `TZID` 事件经 `TimezoneResolver` 读取，编辑时保持原 TZID 并在该时区重写墙上时间。
+2. **全天事件提醒**：`当天 09:00` → `TRIGGER;RELATED=START:PT9H`，`前一天 21:00` → `TRIGGER;RELATED=START:-PT3H`；编辑时 CalWidget 接管该 VEVENT 内全部 `ACTION:DISPLAY` VALARM（按草稿整体替换），`AUDIO`/`EMAIL` VALARM 原样保留。
+3. **每周预设写入 `WKST=MO`**；`UNTIL` 对全天事件用 `DATE` 值、对定时事件用 `…T235959Z`；预设之外的 RRULE 在 UI 中显示为「自定义（保留原规则）」，编辑时逐字保留。
+4. **日历发现时不写入 ctag / sync-token**（置空），保证首次拉取一定走全量；同步引擎仅在「ctag 未变且已有 sync-token」时走捷径。
+5. **`.debug` 构建通过 `network_security_config` 仅对 `10.0.2.2` 放行明文 HTTP**，用于模拟器对接本机 Radicale；release 保持禁止明文。
+6. **`android:allowBackup=false`**：CalDAV 凭据仅存于 `EncryptedSharedPreferences`，禁止随备份迁移。
+7. **挂件 / Worker / Receiver 通过 `AppGraph` 服务定位获取依赖**（不引入 `androidx.hilt:hilt-work`，未在依赖白名单内）；`AppGraph.widgetRerender` 在 CRUD / 日历显隐与配色变更 / 同步完成后统一触发挂件重绘与提醒重排。
+8. **WorkManager 不负责挂件重绘**：重绘由 `WidgetRerenderScheduler`（下一个定时结束 + 次日 00:00 的 `AlarmManager`）与前台操作触发；WorkManager 仅承担每小时同步。
+9. **通知 id 以「事件 + 实例开始时间」为键**：同一实例的准时提醒与稍后提醒共用一条通知，稍后提醒时立即清除旧通知。
