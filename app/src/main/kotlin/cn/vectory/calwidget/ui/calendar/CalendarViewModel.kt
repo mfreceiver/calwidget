@@ -62,14 +62,30 @@ data class CalendarUiState(
 
     fun weekStartDay(): DayOfWeek = weekStart.dayOfWeek()
 
-    /** 当前视图所覆盖的日期（时间线视图）。 */
-    fun timelineDates(): List<LocalDate> {
-        val start = when (mode) {
-            CalendarViewMode.WEEK -> anchorDate.with(TemporalAdjusters.previousOrSame(weekStartDay()))
-            else -> anchorDate
+    /** 当前视图所覆盖的日期（时间线视图）；月视图为当月 1 日。 */
+    fun timelineDates(): List<LocalDate> = datesFor(anchorDate, mode, weekStartDay())
+
+    /** 切换到 [mode]：新视图以选中日为锚点，首屏页包含选中日；选中日本身不变。 */
+    fun switchedTo(mode: CalendarViewMode): CalendarUiState =
+        copy(mode = mode, anchorDate = pageStartFor(mode, selectedDate, weekStartDay()))
+
+    /**
+     * 翻页落定在首日为 [pageStart] 的页面。月视图保留仍在新网格内的选中日，否则选中新月首日；
+     * 时间轴视图没有可见的选中态：页内有今天时选中今天，否则选中页首日。
+     */
+    fun settledOn(pageStart: LocalDate, today: LocalDate): CalendarUiState {
+        val selected = if (mode == CalendarViewMode.MONTH) {
+            val weeks = MonthGrid.cells(YearMonth.from(pageStart), weekStartDay())
+            selectedDate.takeIf { it in weeks.first().first()..weeks.last().last() } ?: pageStart
+        } else {
+            datesFor(pageStart, mode, weekStartDay()).firstOrNull { it == today } ?: pageStart
         }
-        return List(mode.days.coerceAtLeast(1)) { start.plusDays(it.toLong()) }
+        return copy(anchorDate = pageStart, selectedDate = selected)
     }
+
+    /** 定位到 [date] 并选中它：锚点取它所在页的首日（外部跳转、「今」等入口）。 */
+    fun showingDate(date: LocalDate): CalendarUiState =
+        copy(anchorDate = pageStartFor(mode, date, weekStartDay()), selectedDate = date)
 
     fun itemsOn(date: LocalDate, zone: ZoneId): List<EventSchedule.Scheduled> = items.filter { it.occurrence.covers(date, zone) }
 
@@ -145,29 +161,18 @@ class CalendarViewModel @Inject constructor(
         viewModelScope.launch { refreshSyncCounts() }
     }
 
+    /** 切换视图：以当前选中日为锚点，[mode] 与 [CalendarUiState.anchorDate] 同一次更新写入，首帧即落在含选中日的页。 */
     fun setMode(mode: CalendarViewMode) {
         if (_state.value.mode == mode) return
-        _state.update { it.copy(mode = mode) }
+        _state.update { it.switchedTo(mode) }
         reload()
     }
 
-    fun goToToday() {
-        val today = LocalDate.now(zone)
-        _state.update { it.copy(anchorDate = today, selectedDate = today) }
-        reload()
-    }
+    fun goToToday() = showDate(LocalDate.now(zone))
 
     /** 翻页落定：新的窗口首日。 */
     fun onPageSettled(date: LocalDate) {
-        _state.update { state ->
-            val selectedDate = if (state.mode == CalendarViewMode.MONTH) {
-                val weeks = MonthGrid.cells(YearMonth.from(date), state.weekStartDay())
-                state.selectedDate.takeIf { it in weeks.first().first()..weeks.last().last() } ?: date
-            } else {
-                date
-            }
-            state.copy(anchorDate = date, selectedDate = selectedDate)
-        }
+        _state.update { it.settledOn(date, LocalDate.now(zone)) }
         reload()
     }
 
@@ -177,7 +182,7 @@ class CalendarViewModel @Inject constructor(
 
     /** 跳转到指定日期（例如从「今天」或外部 deep link）。 */
     fun showDate(date: LocalDate) {
-        _state.update { it.copy(anchorDate = if (it.mode == CalendarViewMode.MONTH) date.withDayOfMonth(1) else date, selectedDate = date) }
+        _state.update { it.showingDate(date) }
         reload()
     }
 

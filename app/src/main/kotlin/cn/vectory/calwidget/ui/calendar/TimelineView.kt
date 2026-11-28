@@ -106,33 +106,19 @@ internal fun TimelinePager(
     modifier: Modifier = Modifier,
     showLunar: Boolean = state.showLunar,
 ) {
-    val pageDays = state.mode.days.coerceAtLeast(1)
     val weekStart = state.weekStartDay()
-    val epoch = remember(state.mode, weekStart) {
-        when (state.mode) {
-            CalendarViewMode.WEEK -> PagerEpoch.DATE.with(TemporalAdjusters.previousOrSame(weekStart))
-            CalendarViewMode.THREE_DAY -> {
-                val offset = ChronoUnit.DAYS.between(PagerEpoch.DATE, state.anchorDate)
-                PagerEpoch.DATE.plusDays(Math.floorMod(offset, pageDays.toLong()))
-            }
-            else -> PagerEpoch.DATE
-        }
-    }
-    val pageCount = (PagerEpoch.TIMELINE_PAGES + pageDays - 1) / pageDays
-    fun pageFor(date: LocalDate): Int =
-        Math.floorDiv(ChronoUnit.DAYS.between(epoch, date), pageDays.toLong())
-            .coerceIn(0L, pageCount.toLong() - 1)
-            .toInt()
-    fun dateFor(page: Int): LocalDate = epoch.plusDays(page.toLong() * pageDays)
+    // 分页边界只在重建 Pager（切换视图 / 改周首日）时按当时锚点确定；之后锚点随翻页更新但不改变边界。
+    val paging = remember(state.mode, weekStart) { TimelinePaging.of(state.mode, state.anchorDate, weekStart) }
+    val pageCount = paging.pageCount
 
-    val pagerState = rememberPagerState(initialPage = pageFor(state.anchorDate), pageCount = { pageCount })
+    val pagerState = rememberPagerState(initialPage = paging.pageFor(state.anchorDate), pageCount = { pageCount })
     LaunchedEffect(pagerState) {
-        snapshotFlow { pagerState.settledPage }.drop(1).collect { onSettled(dateFor(it)) }
+        snapshotFlow { pagerState.settledPage }.drop(1).collect { onSettled(paging.dateFor(it)) }
     }
     var hourRequest by remember { mutableStateOf<TodayHourRequest?>(null) }
     LaunchedEffect(jump) {
         val date = jump ?: return@LaunchedEffect
-        val page = pageFor(date)
+        val page = paging.pageFor(date)
         try {
             if (pagerState.currentPage != page || pagerState.currentPageOffsetFraction != 0f || pagerState.isScrollInProgress) {
                 pagerState.animateScrollToPage(page, animationSpec = tween(260, easing = FastOutSlowInEasing))
@@ -145,7 +131,7 @@ internal fun TimelinePager(
         }
     }
     HorizontalPager(state = pagerState, beyondViewportPageCount = 1, key = { it }, modifier = modifier) { page ->
-        val dates = datesFor(dateFor(page), state.mode, weekStart)
+        val dates = datesFor(paging.dateFor(page), state.mode, weekStart)
         val request = hourRequest?.takeIf { it.date in dates }
         TimelineView(
             dates = dates,

@@ -222,6 +222,42 @@ class CalendarInteractionsTest {
     }
 
     @Test
+    fun switchingViewsAnchorsOnTheSelectedDate() {
+        grantNotifications()
+        val today = LocalDate.now()
+        val weekStart = runBlocking { CalendarUiState(weekStart = AppGraph.settingsRepository.current().weekStart).weekStartDay() }
+        val thisWeek = datesFor(today, CalendarViewMode.WEEK, weekStart).first()
+        val nextWeek = thisWeek.plusWeeks(1)
+        ActivityScenario.launch(MainActivity::class.java).use {
+            // 周视图翻到别的周再点「今」回来：选中日是今天而不是周首日。
+            selectMode(CalendarViewMode.MONTH, CalendarViewMode.WEEK)
+            page(CalendarViewMode.WEEK, thisWeek).performTouchInput { swipeLeft() }
+            page(CalendarViewMode.WEEK, nextWeek).assertIsDisplayed()
+            returnButton(today).performClick()
+            page(CalendarViewMode.WEEK, thisWeek).assertIsDisplayed()
+            returnButton(today).assertDoesNotExist()
+
+            // 三日视图以今天为首日：今天在窗口内，「今」不再出现。
+            selectMode(CalendarViewMode.WEEK, CalendarViewMode.THREE_DAY)
+            page(CalendarViewMode.THREE_DAY, today).assertIsDisplayed()
+            val (title, subtitle) = topBarTitle(CalendarViewMode.THREE_DAY, datesFor(today, CalendarViewMode.THREE_DAY, weekStart))
+            compose.onNodeWithText(title).assertIsDisplayed()
+            compose.onNodeWithText(subtitle).assertIsDisplayed()
+            returnButton(today).assertDoesNotExist()
+
+            selectMode(CalendarViewMode.THREE_DAY, CalendarViewMode.DAY)
+            page(CalendarViewMode.DAY, today).assertIsDisplayed()
+            compose.onNodeWithText(EventText.fullDate(today)).assertIsDisplayed()
+            returnButton(today).assertDoesNotExist()
+
+            selectMode(CalendarViewMode.DAY, CalendarViewMode.MONTH)
+            page(CalendarViewMode.MONTH, today).assertIsDisplayed()
+            monthCell(today).assertIsSelected()
+            returnButton(today).assertDoesNotExist()
+        }
+    }
+
+    @Test
     fun farReturnCanBeInterruptedAndRetried() {
         grantNotifications()
         val today = LocalDate.now()
