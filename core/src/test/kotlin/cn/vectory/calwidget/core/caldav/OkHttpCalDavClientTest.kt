@@ -281,7 +281,8 @@ class OkHttpCalDavClientTest {
                 runBlocking { strictClient.propfind(secure.url("/cal/"), depth = 0, body = "<d:propfind/>") }
             }
 
-            assertTrue(e.message, e.message!!.startsWith("网络错误: "))
+            assertEquals("网络错误", e.message)
+            assertEquals(CalDavFailure.NETWORK, e.kind)
             assertTrue("cause 应为 SSLException，实际 ${e.cause}", e.cause is SSLException)
             assertEquals(0, secure.server.requestCount)
         }
@@ -351,7 +352,8 @@ class OkHttpCalDavClientTest {
             runBlocking { deadClient.propfind(deadUrl, depth = 0, body = "<d:propfind/>") }
         }
 
-        assertTrue(e.message, e.message!!.startsWith("网络错误: "))
+        assertEquals("网络错误", e.message)
+            assertEquals(CalDavFailure.NETWORK, e.kind)
         assertFalse(e.message!!.contains(password))
     }
 

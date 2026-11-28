@@ -1,7 +1,11 @@
 package cn.vectory.calwidget.core.sync
 
 import cn.vectory.calwidget.core.caldav.CalDavClient
-import cn.vectory.calwidget.core.caldav.CalDavException
+import cn.vectory.calwidget.core.caldav.DiscoveredCalendar
+import cn.vectory.calwidget.core.caldav.DiscoveryFailure
+import cn.vectory.calwidget.core.caldav.DiscoveryOutcome
+import cn.vectory.calwidget.core.caldav.RemoteCalendarPermission
+import cn.vectory.calwidget.core.caldav.discoverCalendars
 import cn.vectory.calwidget.core.caldav.DavResponse
 import cn.vectory.calwidget.core.caldav.EtagNormalizer
 import cn.vectory.calwidget.core.caldav.HrefNormalizer
@@ -18,7 +22,7 @@ import cn.vectory.calwidget.core.storage.CalendarRepository
 import cn.vectory.calwidget.core.storage.EventRepository
 import cn.vectory.calwidget.core.storage.OutboxRepository
 import cn.vectory.calwidget.core.storage.EventRepository.RemoteUpsertResult
-import java.net.URI
+import kotlinx.coroutines.CancellationException
 import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
@@ -55,67 +59,60 @@ class DefaultSyncEngine(
     override suspend fun sync(credentials: CalDavCredentials, forceFullPull: Boolean): SyncReport {
         val progress = Progress()
         val startedAt = clock()
-        try {
-            discoverCalendars(progress)
-        } catch (e: Exception) {
-            progress.errors += "日历发现: ${describe(e)}"
+        val discovery = discoverCalendars(client, credentials.serverUrl)
+        if (discovery is DiscoveryOutcome.Success) {
+            discovery.result.calendars.forEachIndexed { index, collection ->
+                try {
+                    upsertDiscoveredCalendar(collection, index, startedAt, progress)
+                } catch (e: Exception) {
+                    progress.issues += syncIssue(SyncPhase.DISCOVERY, e)
+                }
+            }
         }
-        pushOutbox(progress)
-        pullCalendars(forceFullPull, progress)
+        if (discovery is DiscoveryOutcome.Failure &&
+            (discovery.failure == DiscoveryFailure.AUTH || discovery.failure == DiscoveryFailure.TLS || discovery.unsafeRedirect)
+        ) {
+            progress.issues += discoveryIssue(discovery)
+        } else {
+            pushOutbox(progress)
+            pullCalendars(forceFullPull, progress)
+            if (discovery is DiscoveryOutcome.Failure) {
+                val issue = discoveryIssue(discovery)
+                val existingVerified = progress.pulls.isNotEmpty() && progress.pulls.all {
+                    it == PullResult.PULLED || it == PullResult.VERIFIED_UNCHANGED
+                }
+                val pathLimited = discovery.failure in setOf(DiscoveryFailure.PATH, DiscoveryFailure.NOT_FOUND, DiscoveryFailure.NO_CALENDARS)
+                if (existingVerified && pathLimited && progress.issues.isEmpty() &&
+                    progress.pushConflicts + progress.pulledConflicts + progress.pushErrors == 0
+                ) {
+                    progress.issues += issue.copy(severity = SyncSeverity.NOTICE, retryable = false)
+                } else if (progress.pulls.none { it != PullResult.INVALID_TARGET }) {
+                    // 发现路径耗尽 ⇒ 未发现日历；网络 / 解析失败时如实报告原因，不能误报成「没有日历」
+                    progress.issues += if (pathLimited) SyncIssue(SyncPhase.DISCOVERY, SyncIssueKind.NO_CALENDARS) else issue
+                } else {
+                    progress.issues += issue
+                }
+            }
+        }
         return progress.report(startedAt, clock())
     }
 
-    // ---------------------------------------------------------------------------------------------
-    // Phase A：日历发现
-    // ---------------------------------------------------------------------------------------------
-
-    private suspend fun discoverCalendars(p: Progress) {
-        val serverUrl = origin.trimEnd('/') + "/"
-        val principal: String? = run {
-            val resp = propfindFollowing(serverUrl + WELL_KNOWN, 0, PROPFIND_PRINCIPAL)
-            when {
-                resp.isSuccess -> SyncDavReader.readHrefOf(resp.body, "current-user-principal")
-                resp.code == 404 || resp.code == 405 -> null // 无 well-known：退回服务器地址本身
-                else -> {
-                    p.errors += "日历发现: HTTP ${resp.code}（$WELL_KNOWN）"
-                    return
-                }
-            }
-        }
-        var homeSet: String? = null
-        if (principal != null) {
-            val principalUrl = absolute(principal) ?: serverUrl
-            val resp = propfindFollowing(principalUrl, 0, PROPFIND_HOME_SET)
-            when {
-                resp.isSuccess -> homeSet = SyncDavReader.readHrefOf(resp.body, "calendar-home-set") ?: principal
-                resp.code == 404 || resp.code == 405 -> homeSet = principal
-                else -> {
-                    p.errors += "日历发现: HTTP ${resp.code}（calendar-home-set）"
-                    return
-                }
-            }
-        }
-        val homeUrl = absolute(homeSet ?: serverUrl) ?: run {
-            p.errors += "日历发现: calendar-home-set 与服务器不同源（$homeSet）"
-            return
-        }
-        val resp = propfindFollowing(homeUrl, 1, PROPFIND_COLLECTIONS)
-        if (!resp.isSuccess) {
-            p.errors += "日历发现: HTTP ${resp.code}（$homeSet）"
-            return
-        }
-        val collections = SyncDavReader.readHomeSetCollections(resp.body, origin).filter { it.isCalendar }
-        val now = clock()
-        collections.forEachIndexed { index, collection ->
-            try {
-                upsertDiscoveredCalendar(collection, index, now, p)
-            } catch (e: Exception) {
-                p.errors += "日历发现: ${collection.href}: ${describe(e)}"
-            }
+    private fun discoveryIssue(failure: DiscoveryOutcome.Failure): SyncIssue {
+        val phase = SyncPhase.DISCOVERY
+        if (failure.unsafeRedirect) return SyncIssue(phase, SyncIssueKind.UNSAFE_REDIRECT)
+        return when (failure.failure) {
+            DiscoveryFailure.AUTH -> SyncIssue(phase, SyncIssueKind.AUTH, httpStatus = failure.httpStatus)
+            DiscoveryFailure.TLS -> SyncIssue(phase, SyncIssueKind.CERTIFICATE)
+            DiscoveryFailure.NETWORK -> failure.httpStatus?.let { httpIssue(phase, it) } ?: SyncIssue(phase, SyncIssueKind.NETWORK)
+            DiscoveryFailure.PARSE -> SyncIssue(phase, SyncIssueKind.PROTOCOL, httpStatus = failure.httpStatus)
+            DiscoveryFailure.NO_CALENDARS -> SyncIssue(phase, SyncIssueKind.NO_CALENDARS)
+            DiscoveryFailure.NOT_FOUND, DiscoveryFailure.PATH ->
+                if (failure.httpStatus == 403) httpIssue(phase, 403)
+                else SyncIssue(phase, SyncIssueKind.DISCOVERY_PATH, httpStatus = failure.httpStatus)
         }
     }
 
-    private fun upsertDiscoveredCalendar(collection: SyncCollection, index: Int, now: Long, p: Progress) {
+    private fun upsertDiscoveredCalendar(collection: DiscoveredCalendar, index: Int, now: Long, p: Progress) {
         val existing = calendars.getByRemoteUrl(collection.href)
             ?: calendars.list().firstOrNull { canonical(it.remoteUrl)?.trimEnd('/') == collection.href.trimEnd('/') }
         if (existing == null) {
@@ -128,8 +125,8 @@ class DefaultSyncEngine(
                     remoteColor = collection.color,
                     localColor = null,
                     isVisible = true,
-                    isLocalReadonly = !collection.writable,
-                    remoteReadonly = !collection.writable,
+                    isLocalReadonly = collection.permission == RemoteCalendarPermission.READ_ONLY,
+                    remoteReadonly = !collection.remoteWritable,
                     supportsSyncToken = collection.syncToken != null,
                     ctag = null,
                     syncToken = null,
@@ -144,7 +141,11 @@ class DefaultSyncEngine(
                 id = existing.id,
                 displayName = collection.displayName ?: existing.displayName,
                 remoteColor = collection.color ?: existing.remoteColor,
-                remoteReadonly = !collection.writable,
+                remoteReadonly = when (collection.permission) {
+                    RemoteCalendarPermission.UNKNOWN -> existing.remoteReadonly
+                    RemoteCalendarPermission.READ_ONLY -> true
+                    RemoteCalendarPermission.WRITABLE -> false
+                },
                 supportsSyncToken = existing.supportsSyncToken,
                 ctag = existing.ctag,
                 syncToken = existing.syncToken,
@@ -156,31 +157,6 @@ class DefaultSyncEngine(
     private fun defaultName(href: String): String =
         href.trimEnd('/').substringAfterLast('/').takeIf { it.isNotBlank() } ?: "日历"
 
-    /** PROPFIND 并跟随同源重定向（最多 [MAX_REDIRECTS] 跳）；跨源重定向抛 [CalDavException]。 */
-    private suspend fun propfindFollowing(url: String, depth: Int, body: String): DavResponse {
-        var current = url
-        repeat(MAX_REDIRECTS) {
-            val resp = client.propfind(current, depth, body)
-            if (!resp.isRedirect) return resp
-            val location = resp.header("Location") ?: return resp
-            current = resolveSameOrigin(current, location) ?: throw CalDavException("重定向目标与服务器不同源: $location")
-        }
-        return DavResponse(310, emptyMap(), "")
-    }
-
-    private fun resolveSameOrigin(from: String, location: String): String? = runCatching {
-        val base = URI(from)
-        val target = base.resolve(location)
-        val server = URI(origin)
-        val sameOrigin = target.scheme.equals(server.scheme, ignoreCase = true) &&
-            target.host.equals(server.host, ignoreCase = true) &&
-            effectivePort(target) == effectivePort(server)
-        if (sameOrigin) target.toString() else null
-    }.getOrNull()
-
-    private fun effectivePort(uri: URI): Int =
-        if (uri.port == -1) (if (uri.scheme.equals("https", ignoreCase = true)) 443 else 80) else uri.port
-
     // ---------------------------------------------------------------------------------------------
     // Phase B：推送 outbox
     // ---------------------------------------------------------------------------------------------
@@ -189,17 +165,19 @@ class DefaultSyncEngine(
         val due = try {
             outbox.listDue(clock())
         } catch (e: Exception) {
-            p.errors += "读取待推送队列: ${describe(e)}"
+            p.issues += syncIssue(SyncPhase.PUSH, e)
             return
         }
         for (op in due) {
-            val event = events.get(op.eventId)
-            when {
-                event == null -> outbox.delete(op.eventId)
-                event.syncStatus == SyncStatus.ERROR -> Unit // 等待用户处理（编辑重试 / 放弃）
-                event.syncStatus == SyncStatus.CLEAN -> outbox.delete(op.eventId)
-                event.syncStatus == SyncStatus.CONFLICT -> Unit // 等待用户选择消解方式
-                else -> pushEntry(op, event, p)
+            try {
+                val event = events.get(op.eventId)
+                when (event?.syncStatus) {
+                    null, SyncStatus.CLEAN -> outbox.delete(op.eventId)
+                    SyncStatus.ERROR, SyncStatus.CONFLICT -> Unit
+                    else -> pushEntry(op, event, p)
+                }
+            } catch (e: Exception) {
+                p.issues += syncIssue(SyncPhase.PUSH, e)
             }
         }
     }
@@ -214,15 +192,13 @@ class DefaultSyncEngine(
             }
         } catch (e: Exception) {
             // 每条 outbox 相互隔离：网络异常等只退避本条，不中断队列
-            retry(op, "网络错误: ${describe(e)}")
-            p.pushRetrying++
-            p.errors += "上传 ${event.id}: ${describe(e)}"
+            retry(op, syncIssue(SyncPhase.PUSH, e), p)
         }
     }
 
     private suspend fun pushCreate(op: OutboxEntry, event: Event, p: Progress) {
         val path = targetPath(op, event) ?: return permanentError(event, "无法确定目标路径", p)
-        val url = absolute(path) ?: return permanentError(event, "目标路径不在服务器源内: $path", p)
+        val url = absolute(path) ?: return permanentError(event, "目标路径不在服务器源内", p)
         val resp = client.put(url, event.icalendarData, ifNoneMatchAny = true)
         when {
             resp.isSuccess -> {
@@ -236,8 +212,8 @@ class DefaultSyncEngine(
                     p.pushed++
                 }
             resp.code == HTTP_NOT_FOUND -> permanentError(event, "远端日历不存在（HTTP 404）", p)
-            resp.code in PERMANENT_CODES -> permanentError(event, "HTTP ${resp.code}", p)
-            else -> retry(op, "HTTP ${resp.code}").also { p.pushRetrying++ }
+            resp.code in PERMANENT_CODES -> permanentError(event, httpIssue(SyncPhase.PUSH, resp.code).message, p, httpIssue(SyncPhase.PUSH, resp.code))
+            else -> retry(op, httpIssue(SyncPhase.PUSH, resp.code), p)
         }
     }
 
@@ -245,7 +221,7 @@ class DefaultSyncEngine(
         // 规则 1：同日历更新必须使用已保存的远端 href，绝不重新拼 <uid>.ics
         val path = canonical(event.remoteHref) ?: canonical(op.targetHref) ?: defaultPath(event)
             ?: return permanentError(event, "无法确定远端路径", p)
-        val url = absolute(path) ?: return permanentError(event, "远端路径不在服务器源内: $path", p)
+        val url = absolute(path) ?: return permanentError(event, "远端路径不在服务器源内", p)
         val etag = event.etag ?: propfindEtag(url)
         val resp = client.put(url, event.icalendarData, ifMatchEtag = EtagNormalizer.normalize(etag))
         when {
@@ -254,8 +230,8 @@ class DefaultSyncEngine(
                 p.pushed++
             }
             resp.code == HTTP_PRECONDITION_FAILED -> onUpdateRejected(op, event, path, url, p)
-            resp.code in PERMANENT_CODES -> permanentError(event, "HTTP ${resp.code}", p)
-            else -> retry(op, "HTTP ${resp.code}").also { p.pushRetrying++ }
+            resp.code in PERMANENT_CODES -> permanentError(event, httpIssue(SyncPhase.PUSH, resp.code).message, p, httpIssue(SyncPhase.PUSH, resp.code))
+            else -> retry(op, httpIssue(SyncPhase.PUSH, resp.code), p)
         }
     }
 
@@ -271,7 +247,7 @@ class DefaultSyncEngine(
                     val result = events.upsertFromRemote(event.calendarId, event.uid, path, remote.etag, remote.body)
                     outbox.delete(event.id)
                     if (result !is RemoteUpsertResult.MarkedConflict) {
-                        p.errors += "事件 ${event.id}: 远端已修改，但本地状态为 ${result.javaClass.simpleName}，未记为冲突"
+                        p.issues += SyncIssue(SyncPhase.PUSH, SyncIssueKind.STORAGE)
                     }
                     p.pushConflicts++
                 }
@@ -283,8 +259,7 @@ class DefaultSyncEngine(
                 p.pushConflicts++
             }
             else -> {
-                retry(op, "HTTP ${remote.code}")
-                p.pushRetrying++
+                retry(op, httpIssue(SyncPhase.PUSH, remote.code), p)
             }
         }
     }
@@ -294,7 +269,7 @@ class DefaultSyncEngine(
         if (op.targetHref != null) {
             val path = canonical(op.targetHref) ?: defaultPath(event, calendars.get(op.targetCalendarId))
                 ?: return permanentError(event, "无法确定目标路径", p)
-            val url = absolute(path) ?: return permanentError(event, "目标路径不在服务器源内: $path", p)
+            val url = absolute(path) ?: return permanentError(event, "目标路径不在服务器源内", p)
             val resp = client.put(url, event.icalendarData, ifNoneMatchAny = true)
             when {
                 resp.isSuccess -> {
@@ -312,8 +287,8 @@ class DefaultSyncEngine(
                     }
                     if (!adopted) return
                 }
-                resp.code in PERMANENT_CODES -> return permanentError(event, "HTTP ${resp.code}", p)
-                else -> return retry(op, "HTTP ${resp.code}").also { p.pushRetrying++ }
+                resp.code in PERMANENT_CODES -> return permanentError(event, httpIssue(SyncPhase.PUSH, resp.code).message, p, httpIssue(SyncPhase.PUSH, resp.code))
+                else -> return retry(op, httpIssue(SyncPhase.PUSH, resp.code), p)
             }
         }
         val current = events.get(event.id) ?: return
@@ -321,21 +296,23 @@ class DefaultSyncEngine(
         val newEtag = current.etag ?: event.etag
         val oldPath = canonical(op.oldRemoteHref)
         if (oldPath != null && oldPath != newPath) {
-            val oldUrl = absolute(oldPath) ?: return permanentError(current, "原路径不在服务器源内: $oldPath", p)
+            val oldUrl = absolute(oldPath) ?: return permanentError(current, "原路径不在服务器源内", p)
             when (val step2 = deleteMovedSource(oldUrl, op.oldEtag, current)) {
                 is Step2.Done -> Unit
                 is Step2.Conflict -> {
                     events.markError(current.id, step2.message, step2.remoteIcs, step2.remoteEtag)
-                    if (step2.permanent) p.pushErrors++ else {
+                    if (step2.permanent) {
+                        p.pushErrors++
+                        p.issues += httpIssue(SyncPhase.PUSH, checkNotNull(step2.status)).copy(retryable = false)
+                    } else {
                         outbox.delete(current.id)
                         p.pushConflicts++
                     }
-                    return                }
+                    return
+                }
                 is Step2.Retry -> {
                     // 行已切换到新日历，outbox 为清理态：下轮只重做步骤 2
-                    retry(op, step2.message)
-                    retry(op, step2.message)
-                    p.pushRetrying++
+                    retry(op, httpIssue(SyncPhase.PUSH, step2.status), p)
                     return
                 }
             }
@@ -346,8 +323,8 @@ class DefaultSyncEngine(
 
     private sealed interface Step2 {
         object Done : Step2
-        class Conflict(val message: String, val remoteIcs: String?, val remoteEtag: String?, val permanent: Boolean) : Step2
-        class Retry(val message: String) : Step2
+        class Conflict(val message: String, val remoteIcs: String?, val remoteEtag: String?, val permanent: Boolean, val status: Int? = null) : Step2
+        class Retry(val status: Int) : Step2
     }
 
     /** MOVE 步骤 2：删除旧资源；412 时仅在远端与已移动内容语义相同时无 If-Match 重试一次。 */
@@ -360,10 +337,11 @@ class DefaultSyncEngine(
                 val forced = client.delete(oldUrl)
                 if (forced.isSuccess || forced.code == HTTP_NOT_FOUND || forced.code == HTTP_GONE) return Step2.Done
                 if (forced.code in PERMANENT_CODES) {
-                    return Step2.Conflict("原日历资源无法删除（HTTP ${forced.code}）", null, null, permanent = true)
+                    return Step2.Conflict("原日历资源无法删除（HTTP ${forced.code}）", null, null, permanent = true, status = forced.code)
                 }
-                return Step2.Retry("HTTP ${forced.code}")
+                return Step2.Retry(forced.code)
             }
+            if (!remote.isSuccess && remote.code !in setOf(HTTP_NOT_FOUND, HTTP_GONE)) return Step2.Retry(remote.code)
             return Step2.Conflict(
                 message = "原日历资源已被修改，请在冲突面板处理",
                 remoteIcs = remote.body.takeIf { remote.isSuccess },
@@ -372,9 +350,9 @@ class DefaultSyncEngine(
             )
         }
         if (del.code in PERMANENT_CODES) {
-            return Step2.Conflict("原日历资源无法删除（HTTP ${del.code}）", null, null, permanent = true)
+            return Step2.Conflict("原日历资源无法删除（HTTP ${del.code}）", null, null, permanent = true, status = del.code)
         }
-        return Step2.Retry("HTTP ${del.code}")
+        return Step2.Retry(del.code)
     }
 
     private suspend fun pushDelete(op: OutboxEntry, event: Event, p: Progress) {
@@ -399,12 +377,12 @@ class DefaultSyncEngine(
                             return
                         }
                         remote.code == HTTP_NOT_FOUND || remote.code == HTTP_GONE -> Unit
-                        remote.code in PERMANENT_CODES -> return permanentError(event, "HTTP ${remote.code}", p)
-                        else -> return retry(op, "HTTP ${remote.code}").also { p.pushRetrying++ }
+                        remote.code in PERMANENT_CODES -> return permanentError(event, httpIssue(SyncPhase.PUSH, remote.code).message, p, httpIssue(SyncPhase.PUSH, remote.code))
+                        else -> return retry(op, httpIssue(SyncPhase.PUSH, remote.code), p)
                     }
                 }
-                resp.code in PERMANENT_CODES -> return permanentError(event, "HTTP ${resp.code}", p)
-                else -> return retry(op, "HTTP ${resp.code}").also { p.pushRetrying++ }
+                resp.code in PERMANENT_CODES -> return permanentError(event, httpIssue(SyncPhase.PUSH, resp.code).message, p, httpIssue(SyncPhase.PUSH, resp.code))
+                else -> return retry(op, httpIssue(SyncPhase.PUSH, resp.code), p)
             }
         }
         removeLocalRow(event)
@@ -428,12 +406,14 @@ class DefaultSyncEngine(
         onAdopt: suspend (String?) -> Unit,
     ): Boolean {
         val remote = client.get(url)
+        if (!remote.isSuccess && remote.code !in setOf(HTTP_NOT_FOUND, HTTP_GONE)) throw SyncHttpException(remote.code)
         val remoteIcs = remote.body.takeIf { remote.isSuccess }
-        val sameUid = remoteIcs != null && runCatching { icsEditor.parse(remoteIcs).events.any { it.uid == event.uid } }.getOrDefault(false)
+        val sameUid = remoteIcs != null && runCatching { icsEditor.parse(remoteIcs).events.any { it.uid == event.uid } }.getOrElse { if (it is CancellationException) throw it else false }
         if (!sameUid) {
             events.markError(event.id, message, remoteIcs, remote.etag.takeIf { remote.isSuccess })
             outbox.delete(event.id)
             p.pushErrors++
+            p.issues += SyncIssue(SyncPhase.PUSH, SyncIssueKind.PROTOCOL)
             return false
         }
         onAdopt(resolveEtag(remote, url))
@@ -441,14 +421,27 @@ class DefaultSyncEngine(
     }
 
     /** 永久错误：置 ERROR（可读、可「编辑重试 / 放弃并恢复远端」）并移除 outbox。 */
-    private suspend fun permanentError(event: Event, message: String, p: Progress) {
+    private fun permanentError(
+        event: Event,
+        message: String,
+        p: Progress,
+        issue: SyncIssue = SyncIssue(SyncPhase.PUSH, SyncIssueKind.INVALID_TARGET),
+    ) {
         events.markError(event.id, message)
         outbox.delete(event.id)
         p.pushErrors++
+        p.issues += issue.copy(retryable = false)
     }
 
-    private fun retry(op: OutboxEntry, message: String) {
-        runCatching { outbox.recordFailure(op.eventId, message, op.attemptCount + 1, clock() + backoffMillis(op.attemptCount)) }
+    private fun retry(op: OutboxEntry, issue: SyncIssue, p: Progress) {
+        p.issues += issue
+        if (issue.retryable) p.pushRetrying++
+        try {
+            val next = if (issue.retryable) clock() + backoffMillis(op.attemptCount) else clock()
+            outbox.recordFailure(op.eventId, issue.message, op.attemptCount + 1, next)
+        } catch (e: Exception) {
+            p.issues += syncIssue(SyncPhase.PUSH, e)
+        }
     }
 
     /** outbox 目标路径（规范化）；CREATE 缺省回退 `<日历路径>/<uid>.ics`。 */
@@ -469,42 +462,49 @@ class DefaultSyncEngine(
         val list = try {
             calendars.list()
         } catch (e: Exception) {
-            p.errors += "读取日历列表: ${describe(e)}"
+            p.issues += syncIssue(SyncPhase.PULL, e)
             return
         }
         for (cal in list) {
-            if (cal.remoteUrl.isBlank()) continue
-            try {
+            p.pulls += try {
                 pullCalendar(cal, forceFullPull, p)
             } catch (e: Exception) {
-                p.errors += "拉取 ${cal.displayName}: ${describe(e)}"
+                p.issues += syncIssue(SyncPhase.PULL, e)
+                PullResult.FAILED
             }
         }
     }
 
-    private suspend fun pullCalendar(cal: Calendar, forceFullPull: Boolean, p: Progress) {
-        val collectionPath = canonical(cal.remoteUrl)?.let { if (it.endsWith("/")) it else "$it/" } ?: return
-        val url = HrefNormalizer.toUrl(origin, collectionPath) ?: return
+    private enum class PullResult { PULLED, VERIFIED_UNCHANGED, FAILED, INVALID_TARGET }
+
+    private suspend fun pullCalendar(cal: Calendar, forceFullPull: Boolean, p: Progress): PullResult {
+        val collectionPath = canonical(cal.remoteUrl)?.let { it.trimEnd('/') + "/" }
+        val url = collectionPath?.let { HrefNormalizer.toUrl(origin, it) }
+        if (collectionPath == null || url == null) {
+            p.issues += SyncIssue(SyncPhase.PULL, SyncIssueKind.INVALID_TARGET)
+            return PullResult.INVALID_TARGET
+        }
 
         // Depth 0 读取 ctag + sync-token：ctag 未变，且（支持 sync-token 时）token 也未变，才允许跳过；
         // 时间窗退回路径没有 token，只能依赖 ctag。
-        var remoteCtag: String? = null
-        var remoteToken: String? = null
         val meta = client.propfind(url, 0, PROPFIND_CTAG)
-        if (meta.isSuccess) {
-            remoteCtag = SyncDavReader.readCtag(meta.body)
-            remoteToken = SyncDavReader.readSyncToken(meta.body)
+        if (meta.code == 401 || meta.code == 407) throw SyncHttpException(meta.code)
+        val remote = meta.takeIf { it.isSuccess }?.let {
+            SyncDavReader.readMeta(it.body, it.finalUrl ?: url, collectionPath)
         }
+        val remoteCtag = remote?.ctag
+        val remoteToken = remote?.token
         val ctagUnchanged = remoteCtag != null && remoteCtag == cal.ctag
         val tokenUnchanged = !cal.supportsSyncToken || (remoteToken != null && remoteToken == cal.syncToken)
         if (!forceFullPull && ctagUnchanged && tokenUnchanged) {
             p.skippedByCtag++
-            return
+            return PullResult.VERIFIED_UNCHANGED
         }
 
         var syncSupported = cal.supportsSyncToken
         var outcome: PullOutcome? = null
         val owned = ownedHrefs(cal.id)
+        val previousIssues = p.issues.size
         if (cal.supportsSyncToken || forceFullPull) {
             try {
                 outcome = pullViaSyncCollection(cal, collectionPath, url, forceFullPull, owned, p)
@@ -514,8 +514,9 @@ class DefaultSyncEngine(
             }
         }
         if (outcome == null) outcome = pullViaCalendarQuery(cal, collectionPath, url, owned, p)
+        if (p.issues.size != previousIssues) return PullResult.FAILED
 
-        val fresh = calendars.get(cal.id) ?: return
+        val fresh = calendars.get(cal.id) ?: return PullResult.FAILED
         calendars.updateRemoteMeta(
             id = fresh.id,
             displayName = fresh.displayName,
@@ -527,6 +528,7 @@ class DefaultSyncEngine(
             syncToken = if (syncSupported) outcome.token ?: remoteToken ?: fresh.syncToken else null,
         )
         p.pulledCalendars++
+        return PullResult.PULLED
     }
 
     private class PullOutcome(val token: String?)
@@ -547,6 +549,7 @@ class DefaultSyncEngine(
         val seen = mutableSetOf<String>()
         var lastToken: String? = null
         var pages = 0
+        val previousIssues = p.issues.size
         while (true) {
             var resp = client.report(url, syncCollectionBody(token), 1)
             if (token != null && resp.code in SYNC_TOKEN_INVALID) {
@@ -557,15 +560,16 @@ class DefaultSyncEngine(
                 resp = client.report(url, syncCollectionBody(null), 1)
             }
             if (resp.code == HTTP_METHOD_NOT_ALLOWED || resp.code == HTTP_NOT_IMPLEMENTED) throw SyncCollectionUnsupported(resp.code)
-            if (!resp.isSuccess) throw CalDavException("HTTP ${resp.code}")
-            val more = processItems(cal, collectionPath, SyncDavReader.readItems(resp.body), seen, owned, p)
-            val pageToken = SyncDavReader.readSyncToken(resp.body)
+            if (!resp.isSuccess) throw SyncHttpException(resp.code)
+            val page = SyncDavReader.readReport(resp.body)
+            val more = processItems(cal, collectionPath, resp.finalUrl ?: url, page.items, seen, owned, p)
+            val pageToken = page.token
             if (pageToken != null) lastToken = pageToken
-            if (!more || pageToken == null || pageToken == token) break
+            if (!more) break
+            if (pageToken == null || pageToken == token || ++pages >= MAX_PAGES) throw SyncProtocolException()
             token = pageToken
-            if (++pages >= MAX_PAGES) break
         }
-        if (full) reconcile(cal, seen, null, p)
+        if (full && p.issues.size == previousIssues) reconcile(cal, seen + owned, null, p)
         return PullOutcome(lastToken)
     }
 
@@ -575,10 +579,13 @@ class DefaultSyncEngine(
         val windowStart = now - RANGE_PAST_DAYS * DAY_MS
         val windowEnd = now + RANGE_FUTURE_DAYS * DAY_MS
         val resp = client.report(url, calendarQueryBody(windowStart, windowEnd), 1)
-        if (!resp.isSuccess) throw CalDavException("HTTP ${resp.code}")
+        if (!resp.isSuccess) throw SyncHttpException(resp.code)
         val seen = mutableSetOf<String>()
-        processItems(cal, collectionPath, SyncDavReader.readItems(resp.body), seen, owned, p)
-        reconcile(cal, seen, windowStart..windowEnd, p)
+        val previousIssues = p.issues.size
+        if (processItems(cal, collectionPath, resp.finalUrl ?: url, SyncDavReader.readReport(resp.body).items, seen, owned, p)) {
+            throw SyncProtocolException()
+        }
+        if (p.issues.size == previousIssues) reconcile(cal, seen + owned, windowStart..windowEnd, p)
         return PullOutcome(null)
     }
 
@@ -586,6 +593,7 @@ class DefaultSyncEngine(
     private suspend fun processItems(
         cal: Calendar,
         collectionPath: String,
+        landingUrl: String,
         items: List<SyncDavItem>,
         seen: MutableSet<String>,
         owned: Set<String>,
@@ -593,22 +601,26 @@ class DefaultSyncEngine(
     ): Boolean {
         var more = false
         for (item in items) {
-            val href = canonical(item.href) ?: continue
-            if (isCollectionHref(href, collectionPath)) {
-                if ((item.statusCode ?: HTTP_OK) >= 500) more = true
-                continue
-            }
             try {
+                val href = HrefNormalizer.canonicalize(item.href, landingUrl) ?: throw SyncProtocolException()
+                if (isCollectionHref(href, collectionPath)) {
+                    if ((item.statusCode ?: HTTP_OK) >= 500) more = true
+                    else item.statusCode?.takeUnless { it in 200..299 }?.let { throw SyncHttpException(it) }
+                    continue
+                }
+                if (href in owned) {
+                    seen += href
+                    continue
+                }
                 if (item.statusCode == HTTP_NOT_FOUND || item.statusCode == HTTP_GONE) {
                     removeRemoteDeleted(cal, href, p)
                     continue
                 }
+                item.statusCode?.takeUnless { it in 200..299 }?.let { throw SyncHttpException(it) }
                 seen += href
-                // 有待推送操作的资源归 Phase B 收敛（可能是「PUT 已成功但响应丢失」，拉取阶段不得误判为冲突）
-                if (href in owned) continue
                 upsertRemoteItem(cal, href, item, p)
             } catch (e: Exception) {
-                p.errors += "拉取 ${cal.displayName}: $href: ${describe(e)}"
+                p.issues += syncIssue(SyncPhase.PULL, e)
             }
         }
         return more
@@ -621,9 +633,19 @@ class DefaultSyncEngine(
     private fun ownedHrefs(calendarId: String): Set<String> {
         val result = mutableSetOf<String>()
         for (entry in outbox.listAll()) {
-            if (entry.targetCalendarId != calendarId) continue
             val event = events.get(entry.eventId) ?: continue
-            listOf(entry.targetHref, entry.oldRemoteHref, event.remoteHref).mapNotNullTo(result) { canonical(it) }
+            if (entry.targetCalendarId == calendarId) {
+                // CREATE：预期的新资源路径；DELETE：MOVE 中途被删除时旧日历资源（target_href 为空，旧资源在 old_remote_href）
+                val expected = when {
+                    entry.targetHref != null -> entry.targetHref
+                    entry.opKind == OutboxOpKind.CREATE -> defaultPath(event, calendars.get(calendarId))
+                    entry.opKind == OutboxOpKind.DELETE -> entry.oldRemoteHref
+                    else -> null
+                }
+                canonical(expected)?.let(result::add)
+            }
+            if (entry.oldCalendarId == calendarId) canonical(entry.oldRemoteHref)?.let(result::add)
+            if (event.calendarId == calendarId) canonical(event.remoteHref)?.let(result::add)
         }
         return result
     }
@@ -643,14 +665,11 @@ class DefaultSyncEngine(
             // 服务器未内联 calendar-data：逐条 GET
             val url = absolute(href) ?: return
             val resp = client.get(url)
-            if (!resp.isSuccess) {
-                p.errors += "拉取 ${cal.displayName}: GET $href 失败（HTTP ${resp.code}）"
-                return
-            }
+            if (!resp.isSuccess) throw SyncHttpException(resp.code)
             ics = resp.body
             etag = resp.etag ?: etag
         }
-        val uid = mainUid(ics, href, cal, p) ?: return
+        val uid = mainUid(ics, href) ?: return
         when (events.upsertFromRemote(cal.id, uid, href, etag, ics)) {
             is RemoteUpsertResult.Inserted -> p.pulledInserted++
             is RemoteUpsertResult.UpdatedClean -> p.pulledUpdated++
@@ -660,12 +679,12 @@ class DefaultSyncEngine(
     }
 
     /** 主 VEVENT（无 RECURRENCE-ID）的 UID；解析失败记错误并返回 null，无 UID 时退回 href 末段。 */
-    private fun mainUid(ics: String, href: String, cal: Calendar, p: Progress): String? {
+    private fun mainUid(ics: String, href: String): String? {
         val parsed = try {
             icsEditor.parse(ics)
         } catch (e: Exception) {
-            p.errors += "拉取 ${cal.displayName}: $href 无法解析（${describe(e)}）"
-            return null
+            if (e is CancellationException) throw e
+            throw SyncProtocolException()
         }
         if (parsed.events.isEmpty()) return null // 非 VEVENT 资源（如 VTODO）
         return parsed.events.firstOrNull { it.recurrenceId == null }?.uid?.takeIf { it.isNotBlank() }
@@ -710,8 +729,6 @@ class DefaultSyncEngine(
 
     private fun absolute(href: String?): String? = canonical(href)?.let { HrefNormalizer.toUrl(origin, it) }
 
-    private fun describe(e: Throwable): String = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
-
     /** 同步过程中的计数与错误累积。 */
     private class Progress {
         var calendarsDiscovered = 0
@@ -726,25 +743,31 @@ class DefaultSyncEngine(
         var pulledUpdated = 0
         var pulledDeleted = 0
         var pulledConflicts = 0
-        val errors = mutableListOf<String>()
+        val issues = mutableListOf<SyncIssue>()
+        val pulls = mutableListOf<PullResult>()
 
-        fun report(startedAt: Long, finishedAt: Long) = SyncReport(
-            calendarsDiscovered = calendarsDiscovered,
-            calendarsAdded = calendarsAdded,
-            pushed = pushed,
-            pushRetrying = pushRetrying,
-            pushConflicts = pushConflicts,
-            pushErrors = pushErrors,
-            pulledCalendars = pulledCalendars,
-            skippedByCtag = skippedByCtag,
-            pulledInserted = pulledInserted,
-            pulledUpdated = pulledUpdated,
-            pulledDeleted = pulledDeleted,
-            pulledConflicts = pulledConflicts,
-            errors = errors.toList(),
-            startedAtMs = startedAt,
-            finishedAtMs = finishedAt,
-        )
+        fun report(startedAt: Long, finishedAt: Long): SyncReport {
+            if (pushConflicts > 0) issues += SyncIssue(SyncPhase.PUSH, SyncIssueKind.CONFLICT, count = pushConflicts)
+            if (pulledConflicts > 0) issues += SyncIssue(SyncPhase.PULL, SyncIssueKind.CONFLICT, count = pulledConflicts)
+            return SyncReport(
+                calendarsDiscovered = calendarsDiscovered,
+                calendarsAdded = calendarsAdded,
+                pushed = pushed,
+                pushRetrying = pushRetrying,
+                pushConflicts = pushConflicts,
+                pushErrors = pushErrors,
+                pulledCalendars = pulledCalendars,
+                skippedByCtag = skippedByCtag,
+                pulledInserted = pulledInserted,
+                pulledUpdated = pulledUpdated,
+                pulledDeleted = pulledDeleted,
+                pulledConflicts = pulledConflicts,
+                errors = issues.filter { it.severity == SyncSeverity.PROBLEM }.map { it.message },
+                startedAtMs = startedAt,
+                finishedAtMs = finishedAt,
+                issues = issues.toList(),
+            )
+        }
     }
 
     companion object {
@@ -761,24 +784,10 @@ class DefaultSyncEngine(
         private const val HTTP_GONE = 410
         private const val HTTP_NOT_IMPLEMENTED = 501
 
-        private const val MAX_REDIRECTS = 4
         private const val MAX_PAGES = 50
         private const val DAY_MS = 86_400_000L
         private const val RANGE_PAST_DAYS = 180L
         private const val RANGE_FUTURE_DAYS = 365L
-
-        private const val WELL_KNOWN = ".well-known/caldav"
-
-        private val PROPFIND_PRINCIPAL = """<?xml version="1.0" encoding="utf-8"?>
-<d:propfind xmlns:d="DAV:"><d:prop><d:current-user-principal/></d:prop></d:propfind>"""
-
-        private val PROPFIND_HOME_SET = """<?xml version="1.0" encoding="utf-8"?>
-<d:propfind xmlns:d="DAV:"><d:prop><d:calendar-home-set/></d:prop></d:propfind>"""
-
-        private val PROPFIND_COLLECTIONS = """<?xml version="1.0" encoding="utf-8"?>
-<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:cs="http://calendarserver.org/ns/">
-<d:prop><d:displayname/><d:resourcetype/><d:current-user-privilege-set/><c:calendar-color/><cs:getctag/><d:sync-token/></d:prop>
-</d:propfind>"""
 
         private val PROPFIND_CTAG = """<?xml version="1.0" encoding="utf-8"?>
 <d:propfind xmlns:d="DAV:" xmlns:cs="http://calendarserver.org/ns/">
@@ -800,7 +809,7 @@ class DefaultSyncEngine(
         }
 
         private fun syncCollectionBody(token: String?): String = """<?xml version="1.0" encoding="utf-8"?>
-<d:sync-collection xmlns:d="DAV:">${token?.let { "<d:sync-token>$it</d:sync-token>" } ?: ""}<d:sync-level>1</d:sync-level>
+<d:sync-collection xmlns:d="DAV:">${token?.let { "<d:sync-token>${it.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")}</d:sync-token>" } ?: ""}<d:sync-level>1</d:sync-level>
 <d:prop><d:getetag/><d:getlastmodified/><c:calendar-data xmlns:c="$NS_C"/></d:prop></d:sync-collection>"""
 
         private fun calendarQueryBody(windowStartMs: Long, windowEndMs: Long): String {

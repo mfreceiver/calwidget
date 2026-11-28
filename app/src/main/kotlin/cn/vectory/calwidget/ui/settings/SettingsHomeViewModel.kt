@@ -44,10 +44,9 @@ class SettingsHomeViewModel @Inject constructor(
 
     val ui: StateFlow<SettingsHomeUiState> = combine(
         local,
-        settingsRepository.lastSyncAtMs,
-        settingsRepository.lastSyncHadProblems,
-    ) { state, lastSyncAt, problems ->
-        state.copy(lastSyncAtMs = lastSyncAt, syncHadProblems = problems)
+        settingsRepository.syncDiagnostics,
+    ) { state, diagnostics ->
+        state.copy(lastSyncAtMs = diagnostics.successMs ?: diagnostics.attemptMs, syncHadProblems = diagnostics.hasProblems)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), SettingsHomeUiState())
 
     /** 从子页返回时刷新摘要（同步 SQLite / EncryptedSharedPreferences 访问，放到 IO）。 */

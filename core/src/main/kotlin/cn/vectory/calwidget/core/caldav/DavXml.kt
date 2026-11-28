@@ -33,7 +33,11 @@ data class DavResponseElement(
     fun prop(name: String): DavProp? = props[name.lowercase()]
 }
 
-class DavMultistatus(val responses: List<DavResponseElement>) {
+class DavMultistatus(
+    val responses: List<DavResponseElement>,
+    val valid: Boolean = true,
+    val syncToken: String? = null,
+) {
     /** 按 href 查找 response（先精确匹配，再忽略末尾 `/` 匹配）。 */
     fun first(href: String): DavResponseElement? =
         responses.firstOrNull { it.href == href }
@@ -101,12 +105,12 @@ object DavXml {
      * 空文档、非 XML、根元素不是 multistatus 等情况返回空列表，绝不抛异常。
      */
     fun parseMultistatus(xml: String): DavMultistatus {
-        val root = parseRootElement(xml) ?: return DavMultistatus(emptyList())
-        val responses = root.descendants()
-            .filter { it.davMatches(null, "response") }
-            .mapNotNull(::parseResponse)
-            .toList()
-        return DavMultistatus(responses)
+        val root = parseRootElement(xml)
+        if (root == null || !root.davMatches(NS_DAV, "multistatus")) return DavMultistatus(emptyList(), valid = false)
+        val elements = root.children().filter { it.davMatches(NS_DAV, "response") }
+        val responses = elements.mapNotNull(::parseResponse)
+        val token = root.firstChild(NS_DAV, "sync-token")?.let(::davTextOf)?.trim()?.ifBlank { null }
+        return DavMultistatus(responses, valid = responses.size == elements.size, syncToken = token)
     }
 
     /** 从 `HTTP/1.1 200 OK`（或裸 `200`）中取状态码；无法识别返回 null。 */
@@ -148,7 +152,9 @@ object DavXml {
     }
 
     private fun parseDocument(xml: String, namespaceAware: Boolean): Element? =
-        newParser(namespaceAware).newDocumentBuilder().parse(InputSource(StringReader(xml))).documentElement
+        newParser(namespaceAware).newDocumentBuilder().apply {
+            setErrorHandler(org.xml.sax.helpers.DefaultHandler())
+        }.parse(InputSource(StringReader(xml))).documentElement
 
     private fun newParser(namespaceAware: Boolean): DocumentBuilderFactory = DocumentBuilderFactory.newInstance().apply {
         isNamespaceAware = namespaceAware

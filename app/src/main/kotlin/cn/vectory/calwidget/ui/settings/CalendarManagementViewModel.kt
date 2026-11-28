@@ -47,7 +47,7 @@ data class CalendarManagementUiState(
     val addedCount: Int? = null,
     val message: String? = null,
 ) {
-    val failureText: String? get() = (outcome as? DiscoveryOutcome.Failure)?.let { DiscoveryMessages.describe(it.failure, it.detail) }
+    val failureText: String? get() = (outcome as? DiscoveryOutcome.Failure)?.let { DiscoveryMessages.describe(it) }
 }
 
 @HiltViewModel
@@ -95,7 +95,7 @@ class CalendarManagementViewModel @Inject constructor(
                 throw e
             } catch (e: Exception) {
                 val fresh = calendarRepository.list().map(Calendar::toItem)
-                _ui.update { it.copy(calendars = fresh, message = "保存失败：${e.message ?: e.javaClass.simpleName}") }
+                _ui.update { it.copy(calendars = fresh, message = "保存失败") }
             }
         }
     }

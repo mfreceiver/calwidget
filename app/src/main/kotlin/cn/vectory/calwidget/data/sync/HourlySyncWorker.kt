@@ -10,6 +10,10 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import cn.vectory.calwidget.di.AppGraph
+import cn.vectory.calwidget.core.sync.SyncSource
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.util.concurrent.TimeUnit
 
 /**
@@ -19,9 +23,15 @@ import java.util.concurrent.TimeUnit
 class HourlySyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
 
     override suspend fun doWork(): Result {
-        val credentials = AppGraph.credentialStore.get()?.toCalDav() ?: return Result.success()
+        val credentials = try {
+            withContext(Dispatchers.IO) { AppGraph.credentialStore.get()?.toCalDav() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return Result.failure()
+        } ?: return Result.success()
         // 结果记录与挂件/提醒刷新统一由 SyncCoordinator 的 onReport 回调（AppGraph.onSyncReport）完成
-        val report = AppGraph.syncCoordinator.syncNow(credentials)
+        val report = AppGraph.syncCoordinator.syncNow(credentials, source = SyncSource.HOURLY)
         return if (report.hasRetryableFailures) Result.retry() else Result.success()
     }
 

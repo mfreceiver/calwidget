@@ -15,6 +15,13 @@ import cn.vectory.calwidget.core.model.ReminderOptions
 import cn.vectory.calwidget.core.model.ReminderSpec
 import cn.vectory.calwidget.core.model.ThemeMode
 import cn.vectory.calwidget.core.model.WeekStart
+import cn.vectory.calwidget.core.sync.SyncIssue
+import cn.vectory.calwidget.core.sync.SyncIssueKind
+import cn.vectory.calwidget.core.sync.SyncPhase
+import cn.vectory.calwidget.core.sync.SyncReport
+import cn.vectory.calwidget.core.sync.SyncSeverity
+import cn.vectory.calwidget.core.sync.SyncSource
+import androidx.datastore.preferences.core.MutablePreferences
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -38,18 +45,45 @@ class SettingsRepository(context: Context) {
         context.settingsDataStore.edit { prefs -> SettingsCodec.encode(prefs, transform(SettingsCodec.decode(prefs))) }
     }
 
-    /** 最近一次同步成功时间（epoch ms），从未同步为 null。 */
-    val lastSyncAtMs: Flow<Long?> = context.settingsDataStore.data.map { it[SettingsCodec.KEY_LAST_SYNC_MS] }
+    val syncDiagnostics: Flow<SyncDiagnostics> = context.settingsDataStore.data.map(SettingsCodec::decodeSync)
 
-    /** 最近一次同步是否存在错误/冲突。 */
-    val lastSyncHadProblems: Flow<Boolean> = context.settingsDataStore.data.map { it[SettingsCodec.KEY_LAST_SYNC_PROBLEMS] ?: false }
-
-    suspend fun recordSyncResult(atMs: Long, hadProblems: Boolean) {
+    /**
+     * 记录一轮实际执行的同步。[reset] 为 true 表示本轮执行了重置：游标已在此之前清空，之后任何一轮同步都会按需全量拉取，
+     * 因此无论结果如何都解除待处理标记——冲突、单条推送失败等事件级问题不应让每次同步都重复重置。
+     * （离线等原因被跳过的轮次不会走到这里，标记保留到联网补做。）
+     */
+    suspend fun recordSyncResult(atMs: Long, source: SyncSource, report: SyncReport, reset: Boolean) {
         context.settingsDataStore.edit { prefs ->
-            prefs[SettingsCodec.KEY_LAST_SYNC_MS] = atMs
-            prefs[SettingsCodec.KEY_LAST_SYNC_PROBLEMS] = hadProblems
+            SettingsCodec.encodeSync(prefs, atMs, source, report)
+            if (reset) prefs.remove(SettingsCodec.KEY_RESET_PENDING)
         }
     }
+
+    suspend fun beginSyncReset() {
+        context.settingsDataStore.edit { prefs ->
+            SettingsCodec.clearSync(prefs, keepSuccess = true)
+            prefs[SettingsCodec.KEY_RESET_PENDING] = true
+        }
+    }
+
+    suspend fun clearSyncDiagnostics() {
+        context.settingsDataStore.edit { SettingsCodec.clearSync(it) }
+    }
+}
+
+enum class SyncOutcome { SUCCESS, RETRYABLE_FAILURE, ACTION_REQUIRED }
+
+data class SyncDiagnostics(
+    val attemptMs: Long? = null,
+    val successMs: Long? = null,
+    val outcome: SyncOutcome? = null,
+    val source: SyncSource? = null,
+    val issues: List<SyncIssue> = emptyList(),
+    val legacyFailure: Boolean = false,
+    val resetPending: Boolean = false,
+) {
+    val hasProblems: Boolean get() = legacyFailure || (outcome != null && outcome != SyncOutcome.SUCCESS)
+    val requiresCredentials: Boolean get() = issues.any { it.kind == SyncIssueKind.AUTH || it.kind == SyncIssueKind.CERTIFICATE }
 }
 
 /** [AppSettings] ↔ Preferences 的纯编解码。 */
@@ -65,6 +99,74 @@ object SettingsCodec {
     private val KEY_DYNAMIC_COLOR = booleanPreferencesKey("dynamic_color")
     val KEY_LAST_SYNC_MS = longPreferencesKey("last_sync_ms")
     val KEY_LAST_SYNC_PROBLEMS = booleanPreferencesKey("last_sync_problems")
+
+    internal val KEY_RESET_PENDING = booleanPreferencesKey("reset_pending")
+    private val KEY_LAST_ATTEMPT = longPreferencesKey("last_attempt_ms")
+    private val KEY_LAST_SUCCESS = longPreferencesKey("last_success_ms")
+    private val KEY_LAST_OUTCOME = stringPreferencesKey("last_outcome")
+    private val KEY_LAST_SOURCE = stringPreferencesKey("last_source")
+    private val KEY_LAST_ISSUES = stringPreferencesKey("last_issues_v1")
+
+    fun decodeSync(prefs: Preferences): SyncDiagnostics {
+        val outcome = enumValue<SyncOutcome>(prefs[KEY_LAST_OUTCOME])
+        val legacyFailure = outcome == null && prefs[KEY_LAST_SYNC_PROBLEMS] == true
+        return SyncDiagnostics(
+            attemptMs = prefs[KEY_LAST_ATTEMPT] ?: prefs[KEY_LAST_SYNC_MS],
+            successMs = prefs[KEY_LAST_SUCCESS] ?: prefs[KEY_LAST_SYNC_MS]?.takeIf { outcome == null && !legacyFailure },
+            outcome = outcome,
+            source = enumValue<SyncSource>(prefs[KEY_LAST_SOURCE]),
+            issues = prefs[KEY_LAST_ISSUES].orEmpty().split('|').mapNotNull(::decodeIssue).take(5),
+            legacyFailure = legacyFailure,
+            resetPending = prefs[KEY_RESET_PENDING] == true,
+        )
+    }
+
+    fun encodeSync(prefs: MutablePreferences, atMs: Long, source: SyncSource, report: SyncReport) {
+        val outcome = when {
+            !report.hasProblems -> SyncOutcome.SUCCESS
+            report.issues.any { it.kind == SyncIssueKind.AUTH || it.kind == SyncIssueKind.CERTIFICATE } -> SyncOutcome.ACTION_REQUIRED
+            report.hasRetryableFailures -> SyncOutcome.RETRYABLE_FAILURE
+            else -> SyncOutcome.ACTION_REQUIRED
+        }
+        if (outcome == SyncOutcome.SUCCESS) prefs[KEY_LAST_SUCCESS] = report.finishedAtMs.takeIf { it >= atMs } ?: atMs
+        else decodeSync(prefs).successMs?.let { prefs[KEY_LAST_SUCCESS] = it }
+        prefs[KEY_LAST_ATTEMPT] = atMs
+        prefs[KEY_LAST_OUTCOME] = outcome.name
+        prefs[KEY_LAST_SOURCE] = source.name
+        val issueGroups = report.issues.groupBy { it.copy(count = 1, httpStatus = it.httpStatus?.takeIf { status -> status in 100..599 }) }
+        prefs[KEY_LAST_ISSUES] = issueGroups.entries
+            .sortedWith(compareByDescending<Map.Entry<SyncIssue, List<SyncIssue>>> { it.key.severity }
+                .thenByDescending { it.key.kind == SyncIssueKind.AUTH || it.key.kind == SyncIssueKind.CERTIFICATE })
+            .take(5)
+            .joinToString("|") { (issue, group) ->
+                val count = group.sumOf { it.count.coerceAtLeast(1).toLong() }.coerceAtMost(Int.MAX_VALUE.toLong())
+                "${issue.phase.name},${issue.kind.name},${issue.severity.name},${if (issue.retryable) 1 else 0},${issue.httpStatus ?: ""},$count"
+            }
+        prefs[KEY_LAST_SYNC_MS] = atMs
+        prefs[KEY_LAST_SYNC_PROBLEMS] = report.hasProblems
+    }
+
+    fun clearSync(prefs: MutablePreferences, keepSuccess: Boolean = false) {
+        val success = decodeSync(prefs).successMs
+        listOf(KEY_LAST_ATTEMPT, KEY_LAST_SUCCESS, KEY_LAST_OUTCOME, KEY_LAST_SOURCE, KEY_LAST_ISSUES,
+            KEY_LAST_SYNC_MS, KEY_LAST_SYNC_PROBLEMS, KEY_RESET_PENDING).forEach { prefs.remove(it) }
+        if (keepSuccess && success != null) prefs[KEY_LAST_SUCCESS] = success
+    }
+
+    private fun decodeIssue(encoded: String): SyncIssue? {
+        val parts = encoded.split(',')
+        if (parts.size != 6) return null
+        return SyncIssue(
+            enumValue<SyncPhase>(parts[0]) ?: return null,
+            enumValue<SyncIssueKind>(parts[1]) ?: return null,
+            enumValue<SyncSeverity>(parts[2]) ?: return null,
+            when (parts[3]) { "1" -> true; "0" -> false; else -> return null },
+            parts[4].toIntOrNull()?.takeIf { it in 100..599 },
+            parts[5].toIntOrNull()?.takeIf { it > 0 } ?: return null,
+        )
+    }
+
+    private inline fun <reified T : Enum<T>> enumValue(value: String?): T? = enumValues<T>().firstOrNull { it.name == value }
 
     fun decode(prefs: Preferences): AppSettings {
         val calendarId = prefs[KEY_DEFAULT_CALENDAR]?.takeIf { it.isNotBlank() }

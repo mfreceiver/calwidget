@@ -8,6 +8,8 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.lifecycle.ViewModelProvider
 import androidx.compose.ui.Modifier
 import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavHostController
@@ -19,7 +21,8 @@ import cn.vectory.calwidget.ui.calendar.CalendarActions
 import cn.vectory.calwidget.ui.calendar.CalendarScreen
 import cn.vectory.calwidget.ui.detail.EventDetailScreen
 import cn.vectory.calwidget.ui.editor.FullEditorScreen
-import cn.vectory.calwidget.ui.quickcreate.QuickCreateScreen
+import cn.vectory.calwidget.ui.quickcreate.QuickCreateHost
+import cn.vectory.calwidget.ui.quickcreate.QuickCreateRequest
 import cn.vectory.calwidget.ui.settings.AccountSettingsScreen
 import cn.vectory.calwidget.ui.settings.CalendarManagementScreen
 import cn.vectory.calwidget.ui.settings.DefaultsSettingsScreen
@@ -38,7 +41,9 @@ fun CalWidgetNavHost(navController: NavHostController, modifier: Modifier = Modi
             CalendarScreen(
                 CalendarActions(
                     onOpenSettings = { navController.navigate(Routes.SETTINGS) },
-                    onOpenQuickCreate = { date, time -> navController.navigate(Routes.quickCreate(date?.toString(), time?.toString(), null)) },
+                    onOpenAccount = { navController.navigate(Routes.SETTINGS_ACCOUNT) },
+                    onOpenSyncSettings = { navController.navigate(Routes.SETTINGS_SYNC) },
+                    onOpenFullEditor = { navController.navigate(Routes.editor(Routes.NEW_EVENT_ID)) },
                     onOpenDetail = { id, conflict -> navController.navigate(Routes.detail(id, conflict)) },
                     onOpenEditor = { id -> navController.navigate(Routes.editor(id)) },
                 ),
@@ -66,19 +71,14 @@ fun CalWidgetNavHost(navController: NavHostController, modifier: Modifier = Modi
             route = Routes.QUICK_CREATE,
             arguments = Routes.optionalQueryArguments(),
         ) { entry ->
-            QuickCreateScreen(
-                date = entry.optionalString(Routes.ARG_DATE),
-                time = entry.optionalString(Routes.ARG_TIME),
-                calendarId = entry.optionalString(Routes.ARG_CALENDAR_ID),
-                // 草稿交接由 QuickCreateViewModel.switchToFullMode() 写入 DraftHandoff（含当前标题 / 日期 / 时刻），这里只负责导航。
-                onOpenFullEditor = { _, _ ->
-                    navController.navigate(Routes.editor(Routes.NEW_EVENT_ID)) {
-                        popUpTo(Routes.QUICK_CREATE) { inclusive = true }
-                    }
-                },
-                onSaved = { navController.popBackStack() },
-                onCancelled = { navController.popBackStack() },
-            )
+            LaunchedEffect(entry) {
+                val calendar = navController.getBackStackEntry(Routes.CALENDAR)
+                ViewModelProvider(calendar)[QuickCreateHost::class.java].open(
+                    QuickCreateRequest(entry.optionalString(Routes.ARG_DATE), entry.optionalString(Routes.ARG_TIME),
+                        entry.optionalString(Routes.ARG_CALENDAR_ID)),
+                )
+                navController.popBackStack(Routes.CALENDAR, inclusive = false)
+            }
         }
 
         composable(

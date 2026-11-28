@@ -160,6 +160,55 @@ class DefaultCalendarDiscoveryTest {
     }
 
     @Test
+    fun `子路径 403 和 405 都继续尝试源根发现`() = runBlocking {
+        router.on("PROPFIND", "/.well-known/caldav", depth = 0) {
+            mockXml(body = davMultistatus(davResponse("/principal/", "<d:current-user-principal><d:href>/principal/</d:href></d:current-user-principal>")))
+        }
+        router.on("PROPFIND", "/principal/", depth = 0, bodyContains = "<c:calendar-home-set/>") {
+            mockXml(body = davMultistatus(davResponse("/principal/", "<c:calendar-home-set><d:href>/home/</d:href></c:calendar-home-set>")))
+        }
+        router.on("PROPFIND", "/home/", depth = 1) {
+            mockXml(body = davMultistatus(davCalendar("/home/main/", "主日历")))
+        }
+        for (status in listOf(403, 405)) {
+            router.on("PROPFIND", "/edge-$status/.well-known/caldav") { MockResponse().setResponseCode(status) }
+            val result = successOf(discovery.discover(server.url("/edge-$status/").toString(), username, password))
+            assertEquals(listOf("/home/main/"), result.calendars.map { it.href })
+        }
+    }
+
+    @Test
+    fun `同源跳转后的相对 href 以落地地址为基准`() = runBlocking {
+        router.on("PROPFIND", "/.well-known/caldav", depth = 0) {
+            MockResponse().setResponseCode(302).setHeader("Location", "/landing/")
+        }
+        router.on("PROPFIND", "/landing/", depth = 0) {
+            mockXml(body = davMultistatus(davResponse("./", "<d:current-user-principal><d:href>principal/</d:href></d:current-user-principal>")))
+        }
+        router.on("PROPFIND", "/landing/principal/", depth = 0) {
+            mockXml(body = davMultistatus(davResponse("./", "<c:calendar-home-set><d:href>../home/</d:href></c:calendar-home-set>")))
+        }
+        router.on("PROPFIND", "/landing/home/", depth = 1) {
+            mockXml(body = davMultistatus(davCalendar("main/", "主日历")))
+        }
+        val result = successOf(discovery.discover(base, username, password))
+        assertEquals("/landing/principal/", result.principalUrl)
+        assertEquals("/landing/home/", result.homeSetUrl)
+        assertEquals("/landing/home/main/", result.calendars.single().href)
+    }
+
+    @Test
+    fun `407 立即终止鉴权且诊断不包含服务端内容`() = runBlocking {
+        val secret = "Authorization: Basic fictional-test-secret"
+        router.on("PROPFIND", "/edge/.well-known/caldav") { MockResponse().setResponseCode(407).setBody(secret) }
+        val result = failureOf(discovery.discover(server.url("/edge/").toString(), username, password))
+        assertEquals(DiscoveryFailure.AUTH, result.failure)
+        assertEquals(407, result.httpStatus)
+        assertFalse(result.detail.contains(secret))
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
     fun `well-known 不存在时回退到用户地址 Depth 1`() = runBlocking {
         router.on("PROPFIND", "/", depth = 1) {
             mockXml(body = davMultistatus(davCollection("/", "mar"), davCalendar("/work/", "工作"), davCalendar("/home/", "家庭")))
@@ -274,21 +323,21 @@ class DefaultCalendarDiscoveryTest {
 
         assertEquals(DiscoveryFailure.AUTH, failure.failure)
         assertTrue(failure.detail, failure.detail.contains("HTTP 401"))
-        assertTrue(failure.detail, failure.detail.contains("/.well-known/caldav"))
+        assertFalse(failure.detail, failure.detail.contains("/.well-known/caldav"))
         assertEquals(1, server.requestCount)
     }
 
     @Test
-    fun `所有位置都 404 返回 NOT_FOUND 并列出尝试过的路径`() = runBlocking {
+    fun `所有位置都 404 且诊断隐藏请求路径`() = runBlocking {
         val base = server.url("/dav/").toString()
 
         val failure = failureOf(discovery.discover(base, username, password))
 
         assertEquals(DiscoveryFailure.NOT_FOUND, failure.failure)
         assertTrue(failure.detail, failure.detail.contains("HTTP 404"))
-        assertTrue(failure.detail, failure.detail.contains("/dav/.well-known/caldav"))
-        assertTrue(failure.detail, failure.detail.contains("/.well-known/caldav"))
-        assertEquals(listOf("/dav/.well-known/caldav", "/.well-known/caldav", "/dav/"), recordedRequests().map { it.path })
+        assertFalse(failure.detail, failure.detail.contains("/dav/.well-known/caldav"))
+        assertFalse(failure.detail, failure.detail.contains("/.well-known/caldav"))
+        assertEquals(listOf("/dav/.well-known/caldav", "/.well-known/caldav", "/dav/", "/dav/"), recordedRequests().map { it.path })
     }
 
     @Test
@@ -305,8 +354,8 @@ class DefaultCalendarDiscoveryTest {
         val failure = failureOf(discovery.discover(base, username, password))
 
         assertEquals(DiscoveryFailure.NO_CALENDARS, failure.failure)
-        assertTrue(failure.detail, failure.detail.contains("未发现日历"))
-        assertEquals(listOf("/.well-known/caldav", "/user/", "/user/calendars/", "/"), recordedRequests().map { it.path })
+        assertTrue(failure.detail, failure.detail.contains("未发现可同步日历"))
+        assertEquals(listOf("/.well-known/caldav", "/user/", "/user/calendars/", "/", "/"), recordedRequests().map { it.path })
     }
 
     @Test
@@ -336,7 +385,7 @@ class DefaultCalendarDiscoveryTest {
         SecureMockWebServer.start().use { secure ->
             val failure = failureOf(discovery.discover(secure.url("/"), username, password))
             assertEquals(DiscoveryFailure.TLS, failure.failure)
-            assertTrue(failure.detail, failure.detail.contains("TLS"))
+            assertTrue(failure.detail, failure.detail.contains("证书"))
             assertEquals(0, secure.server.requestCount)
         }
     }
@@ -351,7 +400,7 @@ class DefaultCalendarDiscoveryTest {
         val failure = failureOf(discovery.discover(deadBase, username, password))
 
         assertEquals(DiscoveryFailure.NETWORK, failure.failure)
-        assertTrue(failure.detail, failure.detail.contains("网络错误"))
+        assertTrue(failure.detail, failure.detail.contains("无法连接"))
     }
 
     @Test

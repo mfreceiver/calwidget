@@ -28,6 +28,7 @@ import androidx.navigation.compose.rememberNavController
 import cn.vectory.calwidget.core.model.AppSettings
 import cn.vectory.calwidget.core.model.ThemeMode
 import cn.vectory.calwidget.data.settings.SettingsRepository
+import cn.vectory.calwidget.di.AppGraph
 import cn.vectory.calwidget.ui.navigation.CalWidgetNavHost
 import cn.vectory.calwidget.ui.navigation.DeepLink
 import cn.vectory.calwidget.ui.navigation.Routes
@@ -60,7 +61,7 @@ class MainActivity : AppCompatActivity() {
         installSplashScreen()
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        pendingRoute = deepLinkRoute(intent)
+        pendingRoute = if (savedInstanceState == null) consumeDeepLink(intent) else savedInstanceState.getString(DeepLink.EXTRA_ROUTE)
         if (savedInstanceState == null &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
@@ -116,16 +117,28 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         // 打开应用即刷新挂件（REQUIREMENTS §5：打开应用时立即刷新）
         WidgetUpdater.update(this)
+        AppGraph.setForeground(true)
+    }
+
+    override fun onPause() {
+        AppGraph.setForeground(false)
+        super.onPause()
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        pendingRoute = deepLinkRoute(intent)
+        pendingRoute = consumeDeepLink(intent)
     }
 
-    private fun deepLinkRoute(intent: Intent?): String? =
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString(DeepLink.EXTRA_ROUTE, pendingRoute)
+    }
+
+    private fun consumeDeepLink(intent: Intent?): String? =
         intent?.getStringExtra(DeepLink.EXTRA_ROUTE)?.takeIf { it.isNotBlank() }
+            ?.also { intent.removeExtra(DeepLink.EXTRA_ROUTE) }
 }
 
 /** 外部路由：回到日历页时清掉其上的页面栈，其它页面直接叠加。 */

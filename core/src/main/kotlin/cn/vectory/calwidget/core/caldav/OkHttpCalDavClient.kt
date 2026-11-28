@@ -1,13 +1,11 @@
 package cn.vectory.calwidget.core.caldav
 
 import java.io.IOException
-import java.net.ConnectException
-import java.net.SocketTimeoutException
-import java.net.UnknownHostException
+import java.net.ProtocolException
 import java.util.concurrent.TimeUnit
-import javax.net.ssl.SSLException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.Authenticator
 import okhttp3.Credentials
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -40,7 +38,7 @@ fun davCalendarRequestBody(ics: String, contentType: String = OkHttpCalDavClient
  * - 重定向规则：PROPFIND/REPORT 在 301/302/303/307/308 保留方法与请求体重放；PUT/DELETE 仅允许 307/308
  *   （301/302/303 抛 [CalDavException]）；OPTIONS/GET 以 GET 跟随；最多 [OkHttpCalDavClient.MAX_REDIRECTS] 跳；
  *   跨源或 HTTPS→HTTP 降级一律拒绝；
- * - `IOException` 统一包装为 [CalDavException]（`网络错误: …`，保留 cause 以便上层识别 TLS 失败）；HTTP 状态码不抛异常。
+ * - `IOException` 统一包装为 [CalDavException]（固定文案，保留 cause 供上层判断证书与协议问题）；HTTP 状态码不抛异常。
  */
 class OkHttpCalDavClient(
     override val serverUrl: String,
@@ -52,6 +50,20 @@ class OkHttpCalDavClient(
     private val http: OkHttpClient = httpClient.newBuilder()
         .followRedirects(false)
         .followSslRedirects(false)
+        .authenticator(Authenticator.NONE)
+        .proxyAuthenticator { _, response ->
+            if (response.header("Proxy-Authenticate") == "OkHttp-Preemptive") null
+            else throw ProxyAuthenticationRequired()
+        }
+        .addNetworkInterceptor { chain ->
+            val response = chain.proceed(chain.request())
+            // OkHttp 会把源服务器返回的 407 转成 ProtocolException，先保留其状态语义。
+            if (response.code == 407) {
+                response.close()
+                throw ProxyAuthenticationRequired()
+            }
+            response
+        }
         .build()
 
     /** 允许附带凭据的源（`scheme://host:port`）；[serverUrl] 无法解析时为 null，此时绝不发送 Authorization。 */
@@ -99,39 +111,45 @@ class OkHttpCalDavClient(
                 Result.success(followRedirects(method, url, body, headers))
             } catch (e: CalDavException) {
                 Result.failure(e)
+            } catch (e: IOException) {
+                Result.failure(CalDavException("网络错误", e, CalDavFailure.NETWORK))
             }
         }.getOrThrow()
 
     private fun followRedirects(method: String, url: String, body: RequestBody?, headers: Map<String, String>): DavResponse {
-        val requestOrigin = OkHttpCalDavClient.originOf(url) ?: throw CalDavException("非法 URL: ${displayUrl(url)}")
-        var current: HttpUrl = url.toHttpUrl()
+        val requestOrigin = OkHttpCalDavClient.originOf(url) ?: throw CalDavException("服务器地址不正确")
+        var current: HttpUrl = url.toHttpUrl().newBuilder().username("").password("").build()
         var currentMethod = method
         var currentBody = body
         var hops = 0
         while (true) {
-            val response = call(buildRequest(currentMethod, current, currentBody, headers))
+            val response = try {
+                call(buildRequest(currentMethod, current, currentBody, headers))
+            } catch (_: ProxyAuthenticationRequired) {
+                return DavResponse(407, emptyMap(), "", current.toString())
+            }
             val location = response.header("Location")
             if (response.code !in REDIRECT_CODES || location.isNullOrBlank()) return response.toDavResponse()
 
             val target = current.resolve(location)
             if (target == null) {
                 response.close()
-                throw CalDavException("非法重定向地址: $location")
+                throw CalDavException("非法重定向地址")
             }
             if (hops >= OkHttpCalDavClient.MAX_REDIRECTS) {
                 response.close()
-                throw CalDavException("重定向次数过多（超过 ${OkHttpCalDavClient.MAX_REDIRECTS} 次）: ${target.redact()}")
+                throw CalDavException("重定向次数过多（超过 ${OkHttpCalDavClient.MAX_REDIRECTS} 次）")
             }
             val downgrade = requestOrigin.startsWith("https://") && target.scheme == "http"
             if (OkHttpCalDavClient.originOf(target) != requestOrigin || downgrade) {
                 response.close()
-                throw CalDavException("跨源/降级重定向被拒绝: ${target.redact()}")
+                throw CalDavException("跨源/降级重定向被拒绝", kind = CalDavFailure.REDIRECT)
             }
             when (method) {
                 "PROPFIND", "REPORT" -> Unit // 保留原方法与请求体重放
                 "PUT", "DELETE" -> if (response.code != 307 && response.code != 308) {
                     response.close()
-                    throw CalDavException("$method 不允许跟随 HTTP ${response.code} 重定向: ${target.redact()}")
+                    throw CalDavException("$method 不允许跟随 HTTP ${response.code} 重定向")
                 }
                 else -> {
                     currentMethod = "GET"
@@ -140,7 +158,7 @@ class OkHttpCalDavClient(
             }
             response.close()
             hops++
-            current = target
+            current = target.newBuilder().username("").password("").build()
         }
     }
 
@@ -153,21 +171,27 @@ class OkHttpCalDavClient(
                 builder.header("Authorization", authorization)
             }
         } catch (e: IllegalArgumentException) {
-            throw CalDavException("非法请求头: ${e.message}", e)
+            throw CalDavException("非法请求头", e)
         }
         return builder.build()
     }
 
     private fun call(request: Request): Response = try {
         http.newCall(request).execute()
+    } catch (e: ProxyAuthenticationRequired) {
+        throw e
+    } catch (e: ProtocolException) {
+        throw CalDavException("HTTP 协议错误", e, CalDavFailure.PROTOCOL)
     } catch (e: IOException) {
-        throw CalDavException("网络错误: ${describeNetworkError(e)}", e)
+        throw CalDavException("网络错误", e, CalDavFailure.NETWORK)
     }
+
+    private class ProxyAuthenticationRequired : ProtocolException()
 
     private fun Response.toDavResponse(): DavResponse = use { response ->
         val flattened = LinkedHashMap<String, String>()
         for (name in response.headers.names()) flattened[name] = response.headers.values(name).joinToString(", ")
-        DavResponse(response.code, flattened, response.body?.string().orEmpty())
+        DavResponse(response.code, flattened, response.body?.string().orEmpty(), response.request.url.toString())
     }
 
     companion object {
@@ -197,17 +221,3 @@ class OkHttpCalDavClient(
         fun originOf(url: HttpUrl): String = "${url.scheme}://${url.host}:${url.port}"
     }
 }
-
-private fun describeNetworkError(e: IOException): String {
-    val raw = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
-    return when (e) {
-        is SocketTimeoutException -> "连接或读取超时（$raw）"
-        is UnknownHostException -> "无法解析服务器域名（$raw）"
-        is ConnectException -> "无法连接到服务器（$raw）"
-        is SSLException -> "TLS 握手失败（$raw）"
-        else -> raw
-    }
-}
-
-/** 仅供错误信息展示：去掉 userinfo 与查询串，绝不泄露凭据。 */
-private fun displayUrl(url: String): String = url.substringBefore('?').let { if (it.contains('@')) it.substringAfter('@') else it }

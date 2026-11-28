@@ -8,14 +8,12 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -23,9 +21,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import cn.vectory.calwidget.core.sync.SyncRunState
+import java.time.ZoneId
 
 /**
- * 同步页（docs/REQUIREMENTS.md §7「同步与冲突」）：状态卡片 + 「立即同步」/「全量重同步」（二次确认）。
+ * 同步页（docs/REQUIREMENTS.md §7「同步与冲突」）：状态卡片 + 「立即同步」/「重置同步状态」（二次确认）。
  * 每次进入页面刷新一次计数，之后由 ViewModel 轮询协调器状态并在同步结束时刷新。
  */
 @Composable
@@ -37,45 +37,32 @@ fun SyncSettingsScreen(
     viewModel: SyncSettingsViewModel = hiltViewModel(),
 ) {
     val state by viewModel.ui.collectAsStateWithLifecycle()
-    val snackbarHostState = remember { SnackbarHostState() }
     var confirmFullResync by rememberSaveable { mutableStateOf(false) }
 
     LaunchedEffect(Unit) { viewModel.refresh() }
-    LaunchedEffect(state.message) {
-        val message = state.message ?: return@LaunchedEffect
-        snackbarHostState.showSnackbar(message)
-        viewModel.messageShown()
-    }
-
-    SettingsScaffold(title = "同步", onBack = onBack, modifier = modifier, snackbarHostState = snackbarHostState) {
+    SettingsScaffold(title = "同步", onBack = onBack, modifier = modifier) {
         SyncStatusCard(state = state, onOpenConflicts = onOpenConflicts)
-        state.latestReport?.let { report ->
-            SettingsCardGroup(contentPadding = PaddingValues(vertical = 8.dp)) {
-                SettingsSectionHeader("最近一次手动同步")
-                SettingsHint(
-                    text = SyncReportSummary.format(report),
-                    color = if (report.hasProblems) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
         SettingsCardGroup(contentPadding = PaddingValues(bottom = 8.dp)) {
             SettingsSectionHeader("同步操作")
             if (state.isSyncing) {
                 SettingsProgress(visible = true)
-                SettingsHint("正在同步…")
+                SettingsHint(if (state.runState == SyncRunState.RESETTING) "正在核对远端日历…" else "正在同步…")
+            }
+            if (state.diagnostics.resetPending && !state.isSyncing && state.diagnostics.attemptMs == null) {
+                SettingsHint("重置已准备，等待联网")
             }
             if (!state.hasAccount) {
                 SettingsHint("请先配置账户")
                 SettingsButtonRow { Button(onClick = onOpenAccount) { Text("前往账户设置") } }
             }
             SettingsButtonRow {
-                Button(onClick = { viewModel.syncNow(forceFullPull = false) }, enabled = state.hasAccount && !state.isSyncing) {
+                Button(onClick = { viewModel.syncNow(reset = false) }, enabled = state.hasAccount && !state.isSyncing) {
                     Text("立即同步")
                 }
                 OutlinedButton(
                     onClick = { confirmFullResync = true },
                     enabled = state.hasAccount && !state.isSyncing,
-                ) { Text("全量重同步") }
+                ) { Text("重置同步状态") }
             }
             SettingsHint("同步每小时在后台自动进行一次，也可以在这里手动触发。")
         }
@@ -84,22 +71,13 @@ fun SyncSettingsScreen(
     if (confirmFullResync) {
         AlertDialog(
             onDismissRequest = { confirmFullResync = false },
-            title = { Text("全量重同步") },
-            text = {
-                Text(
-                    if (state.pendingCount > 0) {
-                        "将重新拉取服务器上所有日历的全部事件，耗时较长。当前有 ${state.pendingCount} 项待上传的本地变更，" +
-                            "若服务器上同一事件已被修改，可能产生冲突。是否继续？"
-                    } else {
-                        "将重新拉取服务器上所有日历的全部事件，耗时较长。是否继续？"
-                    },
-                )
-            },
+            title = { Text("重置同步状态") },
+            text = { Text("将重新核对远端日历。保留本地日程、待上传的 ${state.pendingCount} 项修改和冲突记录。") },
             confirmButton = {
                 TextButton(
                     onClick = {
                         confirmFullResync = false
-                        viewModel.syncNow(forceFullPull = true)
+                        viewModel.syncNow(reset = true)
                     },
                 ) { Text("继续") }
             },
@@ -112,15 +90,22 @@ fun SyncSettingsScreen(
 @Composable
 private fun SyncStatusCard(state: SyncUiState, onOpenConflicts: (eventId: String) -> Unit) {
     SettingsCardGroup(contentPadding = PaddingValues(vertical = 8.dp)) {
-        SettingsSectionHeader(
-            state.lastSyncAtMs?.let { "上次同步：${SyncReportSummary.formatSyncTime(it, zone = java.time.ZoneId.systemDefault())}" }
-                ?: "尚未同步",
+        SettingsSectionHeader("最近一次同步")
+        if (state.readFailed) SettingsHint("无法读取本地同步状态", color = MaterialTheme.colorScheme.error)
+        val diagnostics = state.diagnostics
+        val zone = ZoneId.systemDefault()
+        SettingsHint(
+            when {
+                diagnostics.resetPending && diagnostics.attemptMs == null -> "同步状态已重置，等待联网后重新核对"
+                else -> diagnostics.attemptMs?.let { "上次尝试 ${SyncReportSummary.formatSyncTime(it, zone)}" } ?: "尚未同步"
+            },
         )
-        if (state.lastSyncHadProblems) {
-            SettingsHint("上次同步存在问题", color = MaterialTheme.colorScheme.error)
+        SettingsHint(diagnostics.successMs?.let { "上次成功 ${SyncReportSummary.formatSyncTime(it, zone)}" } ?: "尚无成功记录")
+        SyncReportSummary.reasons(diagnostics).forEach { reason ->
+            SettingsHint(reason, color = if (diagnostics.hasProblems) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
         }
         SettingsHint("待上传 ${state.pendingCount} 项")
-        if (state.conflicts.isEmpty()) SettingsHint("没有冲突")
+        if (state.conflictCount == 0) SettingsHint("没有冲突")
     }
     val conflictId = state.firstConflictId ?: return
     SettingsCardGroup(
@@ -132,7 +117,7 @@ private fun SyncStatusCard(state: SyncUiState, onOpenConflicts: (eventId: String
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = "${state.conflicts.size} 个冲突",
+                text = "${state.conflictCount} 个冲突",
                 style = MaterialTheme.typography.titleMedium,
                 color = MaterialTheme.colorScheme.onErrorContainer,
                 modifier = Modifier.weight(1f),

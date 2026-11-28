@@ -11,6 +11,11 @@ import cn.vectory.calwidget.core.storage.CalendarRepository
 import cn.vectory.calwidget.core.storage.EventRepository
 import cn.vectory.calwidget.core.storage.OutboxRepository
 import cn.vectory.calwidget.core.sync.SyncCoordinator
+import cn.vectory.calwidget.core.sync.SyncRunState
+import cn.vectory.calwidget.core.sync.SyncSource
+import cn.vectory.calwidget.data.settings.SyncDiagnostics
+import cn.vectory.calwidget.di.AppGraph
+import kotlinx.coroutines.Job
 import cn.vectory.calwidget.data.settings.SettingsRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
@@ -18,7 +23,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -78,6 +82,8 @@ data class SyncStatusUi(
     val conflictCount: Int = 0,
     val firstConflictId: String? = null,
     val hasAccount: Boolean = false,
+    val diagnostics: SyncDiagnostics = SyncDiagnostics(),
+    val resetting: Boolean = false,
 ) {
     val showConflictDot: Boolean get() = conflictCount > 0
 }
@@ -115,19 +121,26 @@ class CalendarViewModel @Inject constructor(
                 if (first) refreshSyncCounts()
             }
         }
-        // 同步完成（上次同步时间变化）后刷新数据与角标
         viewModelScope.launch {
-            settings.lastSyncAtMs.collect { reload(); refreshSyncCounts() }
+            settings.syncDiagnostics.collect { diagnostics ->
+                _syncStatus.update {
+                    it.copy(diagnostics = diagnostics, lastSyncAtMs = diagnostics.successMs, lastSyncHadProblems = diagnostics.hasProblems)
+                }
+                loadCalendars()
+                refreshSyncCounts()
+            }
         }
         viewModelScope.launch {
-            settings.lastSyncHadProblems.collect { had -> _syncStatus.update { it.copy(lastSyncHadProblems = had) } }
+            syncCoordinator.state.collect { run ->
+                _syncStatus.update { it.copy(isSyncing = run != SyncRunState.IDLE, resetting = run == SyncRunState.RESETTING) }
+                if (run == SyncRunState.IDLE) refreshSyncCounts()
+            }
         }
-        viewModelScope.launch { refreshSyncCounts() }
     }
 
-    /** 页面回到前台 / 返回到日历页时调用。 */
     fun refresh() {
         dataVersion.update { it + 1 }
+        viewModelScope.launch { refreshSyncCounts() }
     }
 
     fun setMode(mode: CalendarViewMode) {
@@ -158,51 +171,48 @@ class CalendarViewModel @Inject constructor(
         reload()
     }
 
-    fun requestSync(forceFullPull: Boolean = false) {
-        viewModelScope.launch(Dispatchers.IO) {
-            val creds = credentialStore.get()?.toCalDav() ?: return@launch
-            syncCoordinator.requestSync(creds, forceFullPull)
-            refreshSyncCounts()
-        }
+    fun requestSync() = AppGraph.requestSyncIfConfigured(SyncSource.MANUAL)
+
+    suspend fun refreshAfterQuickCreate() {
+        var reload = reload()
+        do {
+            reload.join()
+            val latest = reloadJob
+            if (latest == null || latest === reload) break
+            reload = latest
+        } while (true)
+        refreshSyncCounts()
     }
 
-    /** 由页面在 RESUMED 期间周期调用：同步中的状态 + 角标计数。 */
-    fun pollSyncStatus() {
-        val running = syncCoordinator.isRunning
-        _syncStatus.update { it.copy(isSyncing = running) }
-        if (!running) refreshSyncCounts()
-    }
-
-    fun refreshSyncCounts() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val pending = outbox.listAll().size
-            val conflicts = events.listConflicts()
-            val hasAccount = credentialStore.isAvailable
-            val lastSync = settings.lastSyncAtMs.first()
-            _syncStatus.update {
-                it.copy(
-                    pendingCount = pending,
-                    conflictCount = conflicts.size,
-                    firstConflictId = conflicts.firstOrNull()?.id,
-                    hasAccount = hasAccount,
-                    lastSyncAtMs = lastSync,
-                )
-            }
+    private suspend fun refreshSyncCounts() = withContext(Dispatchers.IO) {
+        val pending = outbox.listAll().size
+        val conflicts = events.listConflicts()
+        val hasAccount = credentialStore.isAvailable
+        _syncStatus.update {
+            it.copy(
+                pendingCount = pending,
+                conflictCount = conflicts.size,
+                firstConflictId = conflicts.firstOrNull()?.id,
+                hasAccount = hasAccount,
+            )
         }
     }
 
     private fun loadCalendars() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val list = calendars.list()
+        viewModelScope.launch {
+            val list = withContext(Dispatchers.IO) { calendars.list() }
             _state.update { it.copy(calendars = list) }
             reload()
         }
     }
 
-    private fun reload() {
+    private var reloadJob: Job? = null
+
+    private fun reload(): Job {
         val s = _state.value
         val (start, end) = windowFor(s.mode, s.anchorDate, s.weekStart)
-        viewModelScope.launch(Dispatchers.IO) {
+        reloadJob?.cancel()
+        return viewModelScope.launch(Dispatchers.IO) {
             _state.update { it.copy(loading = true) }
             val visibleIds = _state.value.visibleCalendars.map { it.id }
             val rows = if (visibleIds.isEmpty()) emptyList() else {
@@ -214,7 +224,7 @@ class CalendarViewModel @Inject constructor(
             withContext(Dispatchers.Main.immediate) {
                 _state.update { it.copy(items = items, windowStart = start, windowEnd = end, loading = false) }
             }
-        }
+        }.also { reloadJob = it }
     }
 
     private fun windowFor(mode: CalendarViewMode, anchor: LocalDate, weekStart: WeekStart): Pair<LocalDate, LocalDate> = when (mode) {

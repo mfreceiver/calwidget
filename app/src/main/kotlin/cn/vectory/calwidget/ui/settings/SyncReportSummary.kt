@@ -1,6 +1,7 @@
 package cn.vectory.calwidget.ui.settings
 
 import cn.vectory.calwidget.core.sync.SyncReport
+import cn.vectory.calwidget.data.settings.SyncDiagnostics
 import java.time.Instant
 import java.time.ZoneId
 
@@ -15,6 +16,15 @@ object SyncReportSummary {
         val hhmm = "${time.hour.toString().padStart(2, '0')}:${time.minute.toString().padStart(2, '0')}"
         val sameDay = time.toLocalDate() == Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate()
         return if (sameDay) hhmm else "${time.monthValue}月${time.dayOfMonth}日 $hhmm"
+    }
+
+    fun reasons(diagnostics: SyncDiagnostics): List<String> = when {
+        diagnostics.legacyFailure -> listOf("上次同步未完成，重试后可查看原因")
+        diagnostics.issues.isEmpty() && diagnostics.hasProblems -> listOf("上次同步未完成")
+        else -> diagnostics.issues.map { issue ->
+            val count = if (issue.count > 1) "（${issue.count} 项）" else ""
+            "${issue.phase.label} · ${issue.message}$count"
+        }
     }
 
     /** 摘要一行：无变化时为「同步完成，没有变化」。 */

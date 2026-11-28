@@ -16,14 +16,10 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 object HrefNormalizer {
     fun canonicalize(href: String?, serverUrl: String): String? {
         if (href.isNullOrBlank()) return null
-        val base = serverUrl.toHttpUrlOrNull() ?: return null
-        val trimmed = href.trim()
-        val resolved: HttpUrl = if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
-            base.resolve(trimmed) ?: return null
-        } else {
-            base.resolve(trimmed) ?: return null
-        }
+        val base = cleanBase(serverUrl) ?: return null
+        val resolved = base.resolve(href.trim()) ?: return null
         if (resolved.scheme != base.scheme || resolved.host != base.host || resolved.port != base.port) return null
+        if (resolved.encodedUsername.isNotEmpty() || resolved.encodedPassword.isNotEmpty()) return null
         if (resolved.encodedQuery != null || resolved.encodedFragment != null) return null
         return resolved.encodedPath
     }
@@ -34,10 +30,13 @@ object HrefNormalizer {
 
     /** 把规范化路径拼成完整请求 URL。 */
     fun toUrl(serverUrl: String, canonicalPath: String): String? {
-        val base = serverUrl.toHttpUrlOrNull() ?: return null
+        val base = cleanBase(serverUrl) ?: return null
         val url = base.resolve(canonicalPath) ?: return null
         return url.toString()
     }
+
+    private fun cleanBase(serverUrl: String): HttpUrl? =
+        serverUrl.toHttpUrlOrNull()?.newBuilder()?.username("")?.password("")?.query(null)?.fragment(null)?.build()
 
     fun same(a: String?, b: String?): Boolean = a != null && b != null && a == b
 }

@@ -1,5 +1,7 @@
 package cn.vectory.calwidget.core.caldav
 
+enum class RemoteCalendarPermission { WRITABLE, READ_ONLY, UNKNOWN }
+
 /** 日历发现结果中的一个远端日历集合。 */
 data class DiscoveredCalendar(
     /** 规范化 origin-relative 路径（如 `/user/cal/work/`）。 */
@@ -11,6 +13,7 @@ data class DiscoveredCalendar(
     val syncToken: String?,
     /** 远端是否可写（current-user-privilege-set 含 write/write-content）。 */
     val remoteWritable: Boolean,
+    val permission: RemoteCalendarPermission = if (remoteWritable) RemoteCalendarPermission.WRITABLE else RemoteCalendarPermission.READ_ONLY,
 )
 
 data class DiscoveryResult(
@@ -36,7 +39,12 @@ enum class DiscoveryFailure {
 
 sealed interface DiscoveryOutcome {
     data class Success(val result: DiscoveryResult) : DiscoveryOutcome
-    data class Failure(val failure: DiscoveryFailure, val detail: String) : DiscoveryOutcome
+    data class Failure(
+        val failure: DiscoveryFailure,
+        val detail: String,
+        val httpStatus: Int? = null,
+        val unsafeRedirect: Boolean = false,
+    ) : DiscoveryOutcome
 }
 
 /** 日历发现（兼容 Radicale 多路径形态）。 */

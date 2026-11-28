@@ -1,17 +1,18 @@
 package cn.vectory.calwidget.ui.quickcreate
 
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Backspace
+import androidx.compose.material.icons.outlined.Clear
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -30,6 +31,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.dp
 import cn.vectory.calwidget.core.domain.QuickTimeInputParser
 import cn.vectory.calwidget.ui.theme.CalWidgetColors
@@ -42,11 +46,12 @@ fun EmbeddedTimeKeypad(
     parser: QuickTimeInputParser,
     onChange: (QuickTimeInputParser) -> Unit,
     modifier: Modifier = Modifier,
+    compact: Boolean = false,
 ) {
     val haptics = LocalHapticFeedback.current
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         keypadRows.forEach { row ->
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 8.dp)) {
                 row.forEach { key ->
                     Surface(
                         onClick = {
@@ -61,13 +66,20 @@ fun EmbeddedTimeKeypad(
                         },
                         shape = RoundedCornerShape(14.dp),
                         color = if (key.isDigit()) CalWidgetColors.controlContainer else MaterialTheme.colorScheme.surfaceContainer,
-                        modifier = Modifier.weight(1f).height(48.dp),
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
+                        BoxWithConstraints(contentAlignment = Alignment.Center) {
                             when (key) {
-                                'C' -> Text("清空", style = MaterialTheme.typography.labelLarge)
+                                'C' -> {
+                                    val style = MaterialTheme.typography.labelLarge
+                                    val textWidth = with(LocalDensity.current) {
+                                        rememberTextMeasurer().measure("清空", style, maxLines = 1).size.width.toDp()
+                                    }
+                                    if (compact && textWidth > maxWidth - 4.dp) Icon(Icons.Outlined.Clear, contentDescription = "清空")
+                                    else Text("清空", style = style, softWrap = false)
+                                }
                                 '⌫' -> Icon(Icons.AutoMirrored.Outlined.Backspace, contentDescription = "退格")
-                                else -> Text(key.toString(), style = MaterialTheme.typography.titleLarge)
+                                else -> Text(key.toString(), style = MaterialTheme.typography.titleLarge, fontSize = 22.sp)
                             }
                         }
                     }

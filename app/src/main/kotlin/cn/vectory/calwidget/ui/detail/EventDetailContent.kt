@@ -57,6 +57,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import cn.vectory.calwidget.core.model.SyncStatus
 import cn.vectory.calwidget.ui.common.CalendarColors
+import cn.vectory.calwidget.core.sync.safeStoredPushError
 import cn.vectory.calwidget.ui.common.EventText
 import cn.vectory.calwidget.ui.theme.CalSectionCard
 import kotlinx.coroutines.launch
@@ -274,7 +275,7 @@ private fun ErrorSection(state: EventDetailUiState, actions: EventDetailActions,
     val outlinedBorder = BorderStroke(1.dp, colors.onErrorContainer.copy(alpha = 0.5f))
     val textColors = ButtonDefaults.textButtonColors(contentColor = colors.onErrorContainer)
     DetailErrorPanel("同步出错") {
-        Text(event.lastError ?: "未知错误", style = MaterialTheme.typography.bodyMedium)
+        Text(safeStoredPushError(event.lastError), style = MaterialTheme.typography.bodyMedium)
         if (state.isDeletedPending) {
             if (state.canRestoreRemote) {
                 Button(onClick = { viewModel.resolveConflict(ConflictChoice.KEEP_LOCAL) }, colors = primaryColors, modifier = Modifier.fillMaxWidth()) {

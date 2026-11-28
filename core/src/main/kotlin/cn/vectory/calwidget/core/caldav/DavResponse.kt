@@ -5,6 +5,7 @@ data class DavResponse(
     val code: Int,
     val headers: Map<String, String>,
     val body: String,
+    val finalUrl: String? = null,
 ) {
     private val lower: Map<String, String> = headers.entries.associate { it.key.lowercase() to it.value }
 

@@ -28,7 +28,7 @@ class CalWidgetApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        AppGraph.install(credentialStore, settingsRepository, syncCoordinator, events, calendars, outbox, calDavClient)
+        AppGraph.install(this, credentialStore, settingsRepository, syncCoordinator, events, calendars, outbox, calDavClient)
         SyncScheduler.ensurePeriodic(this)
         // 本地数据变化后的统一回传入口：挂件重绘 + 提醒链重算 + 定时重绘
         AppGraph.widgetRerender = {

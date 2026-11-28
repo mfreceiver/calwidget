@@ -7,6 +7,7 @@ import cn.vectory.calwidget.core.ical.ParsedValarm
 import cn.vectory.calwidget.core.ical.RruleSummaryFormatter
 import cn.vectory.calwidget.core.model.Event
 import cn.vectory.calwidget.core.model.SyncStatus
+import cn.vectory.calwidget.core.sync.safeStoredPushError
 import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
@@ -142,7 +143,7 @@ object EventText {
         SyncStatus.MODIFIED_LOCAL -> "待上传（已修改）"
         SyncStatus.DELETED_LOCAL -> "待删除"
         SyncStatus.CONFLICT -> if (event.conflictRemoteDeleted) "冲突（远端已删除）" else "冲突（远端已修改）"
-        SyncStatus.ERROR -> "错误" + (event.lastError?.let { "：$it" } ?: "")
+        SyncStatus.ERROR -> "错误：${safeStoredPushError(event.lastError)}"
     }
 
     fun pendingCountText(pending: Int): String = when {

@@ -116,5 +116,5 @@ object AppModule {
     @Provides
     @Singleton
     fun provideSyncCoordinator(engine: SyncEngine, @ApplicationScope scope: CoroutineScope): SyncCoordinator =
-        SyncCoordinator(engine, scope) { report -> AppGraph.onSyncReport(report) }
+        SyncCoordinator(engine, scope, prepare = AppGraph::prepareSync, onRunReport = AppGraph::onSyncReport)
 }

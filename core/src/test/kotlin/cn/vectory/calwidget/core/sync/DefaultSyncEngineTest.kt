@@ -198,11 +198,13 @@ class DefaultSyncEngineTest {
             val uid = created.uid
             val oldHref = "/user/a/$uid.ics"
             events.move(created.id, b.id)
-            fake.beforeResponse = { req -> if (req.method == "DELETE") MockResponse().setResponseCode(503) else null }
+            fake.beforeProcessing = { req -> if (req.method == "DELETE") MockResponse().setResponseCode(503) else null }
             fake.clearLog()
 
-            val failed = sync()
+            val failed = sync(forceFullPull = true)
 
+            assertNotNull(fake.resource("/user/a/", "$uid.ics"))
+            assertNull(byUid(a.id, uid))
             assertEquals(0, failed.pushed)
             assertEquals(1, failed.pushRetrying)
             val row = events.get(created.id)!!
@@ -216,7 +218,7 @@ class DefaultSyncEngineTest {
             assertEquals(1, entry.attemptCount)
             assertTrue(entry.nextAttemptAtMs!! > clock.now())
 
-            fake.beforeResponse = null
+            fake.beforeProcessing = null
             fake.clearLog()
             clock.current += 31_000
             val retried = sync()
@@ -229,6 +231,42 @@ class DefaultSyncEngineTest {
             assertEquals(SyncStatus.CLEAN, done.syncStatus)
             assertEquals(b.id, done.calendarId)
             assertTrue(outbox.listAll().isEmpty())
+        }
+    }
+
+    /** 移动第二步失败后用户又删除了事件：删除推送失败期间，源日历全量拉取不能把旧资源当作新事件复活。 */
+    @Test
+    fun `移动第二步失败后被删除且删除推送失败时旧资源不被复活`() {
+        runBlocking {
+            val a = seedCalendar("a", "/user/a/", "A")
+            val b = seedCalendar("b", "/user/b/", "B")
+            sync()
+            val created = events.create(a.id, draft("会议"))
+            sync()
+            val uid = created.uid
+            events.move(created.id, b.id)
+            fake.beforeProcessing = { req -> if (req.method == "DELETE") MockResponse().setResponseCode(503) else null }
+            assertEquals(1, sync(forceFullPull = true).pushRetrying)
+
+            events.delete(created.id)
+            fake.clearLog()
+            val failed = sync(forceFullPull = true)
+
+            assertEquals(OutboxOpKind.DELETE, outbox.get(created.id)!!.opKind)
+            assertEquals(1, failed.pushRetrying)
+            assertEquals(failed.errors.toString(), 0, failed.pulledInserted)
+            assertNull(byUid(a.id, uid))
+            assertNotNull(fake.resource("/user/a/", "$uid.ics"))
+            assertNotNull(fake.resource("/user/b/", "$uid.ics"))
+
+            fake.beforeProcessing = null
+            clock.current += 31_000
+            val done = sync()
+
+            assertTrue(done.errors.toString(), done.errors.isEmpty())
+            assertTrue(outbox.listAll().isEmpty())
+            assertNull(fake.resource("/user/a/", "$uid.ics"))
+            assertNull(fake.resource("/user/b/", "$uid.ics"))
         }
     }
 
@@ -534,11 +572,91 @@ class DefaultSyncEngineTest {
             val report = sync()
 
             assertEquals(report.errors.toString(), 1, report.errors.size)
-            assertTrue(report.errors[0], report.errors[0].startsWith("拉取 A"))
+            assertEquals(SyncIssue(SyncPhase.PULL, SyncIssueKind.SERVER, httpStatus = 503), report.issues.single())
             assertEquals(1, report.pulledInserted)
             assertEquals(1, report.pulledCalendars)
             assertNotNull(byUid("b", "b1@calwidget"))
         }
+    }
+
+    @Test
+    fun `发现路径受限且已有日历未变只记录提示`() = runBlocking {
+        seedCalendar("a", "/user/a/", "A")
+        assertFalse(sync().hasProblems)
+        fake.beforeProcessing = { req ->
+            if (req.path in setOf(FakeRadicale.WELL_KNOWN, "/")) MockResponse().setResponseCode(403) else null
+        }
+        val report = sync()
+        assertEquals(1, report.skippedByCtag)
+        assertFalse(report.hasProblems)
+        assertFalse(report.hasRetryableFailures)
+        assertEquals(SyncSeverity.NOTICE, report.issues.single().severity)
+    }
+
+    @Test
+    fun `无日历且发现耗尽给出明确诊断`() = runBlocking {
+        val report = sync()
+        assertTrue(report.hasProblems)
+        assertFalse(report.hasRetryableFailures)
+        assertEquals(SyncIssueKind.NO_CALENDARS, report.issues.single().kind)
+    }
+
+    /** 没有本地日历且发现失败时，必须如实报告发现失败的真实原因（如登录页），不能误报成「未发现日历」。 */
+    @Test
+    fun `无日历且服务器返回非 DAV 响应时报告真实原因而非未发现日历`() = runBlocking {
+        fake.beforeProcessing = { MockResponse().setResponseCode(200).setBody("<html><body>请登录</body></html>") }
+        val report = sync()
+        assertTrue(report.issues.toString(), report.hasProblems)
+        assertFalse(report.issues.toString(), report.hasRetryableFailures)
+        assertEquals(SyncIssueKind.PROTOCOL, report.issues.single().kind)
+    }
+
+    @Test
+    fun `非法目标不能把路径失败降级为提示`() = runBlocking {
+        val local = seedCalendar("a", "/user/a/", "A")
+        calendars.upsert(local.copy(remoteUrl = "https://other.invalid/cal/"))
+        fake.beforeProcessing = { MockResponse().setResponseCode(403) }
+        val report = sync()
+        assertTrue(report.hasProblems)
+        assertEquals(setOf(SyncIssueKind.NO_CALENDARS, SyncIssueKind.INVALID_TARGET), report.issues.map { it.kind }.toSet())
+    }
+
+    @Test
+    fun `缺失权限保留已有日历状态并保守处理新日历`() = runBlocking {
+        seedCalendar("a", "/user/a/", "A")
+        seedCalendar("b", "/user/b/", "B").let { calendars.upsert(it.copy(remoteReadonly = true, isLocalReadonly = true)) }
+        fake.addCalendar("/user/new/", "新日历")
+        fake.omitPrivileges = true
+        assertFalse(sync().hasProblems)
+        assertFalse(calendars.get("a")!!.remoteReadonly)
+        assertTrue(calendars.get("b")!!.remoteReadonly)
+        assertTrue(calendars.getByRemoteUrl("/user/new/")!!.remoteReadonly)
+
+        fake.omitPrivileges = false
+        fake.addCalendar("/user/a/", "A", writable = false)
+        assertFalse(sync().hasProblems)
+        assertTrue(calendars.get("a")!!.remoteReadonly)
+        assertFalse(calendars.get("b")!!.remoteReadonly)
+        assertTrue(calendars.get("b")!!.isReadonly)
+        assertTrue(calendars.getByRemoteUrl("/user/new/")!!.isEditable)
+    }
+
+    @Test
+    fun `HTTP 鉴权拒绝保留本地操作且不会退避重试或回显服务器内容`() = runBlocking {
+        seedCalendar("a", "/user/a/", "日历私密名")
+        val event = events.create("a", draft("事件私密名"))
+        fake.beforeProcessing = { req ->
+            if (req.method == "PUT") MockResponse().setResponseCode(401)
+                .setHeader("X-Private", "private-test-header").setBody("内容私密名")
+            else null
+        }
+        val report = sync()
+        assertTrue(report.hasProblems)
+        assertFalse(report.hasRetryableFailures)
+        assertEquals(SyncIssue(SyncPhase.PUSH, SyncIssueKind.AUTH, httpStatus = 401), report.issues.single())
+        assertEquals("服务器拒绝验证账户（HTTP 401）", outbox.get(event.id)!!.lastError)
+        assertFalse(report.errors.joinToString().contains("私密名"))
+        assertFalse(report.errors.joinToString().contains("private-test-header"))
     }
 
     // ----------------------------------------------------------------------------------------- 删除

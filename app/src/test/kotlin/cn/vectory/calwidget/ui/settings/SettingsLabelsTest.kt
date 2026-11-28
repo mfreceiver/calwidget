@@ -66,7 +66,7 @@ class SettingsLabelsTest {
         assertNull(SyncUiState().firstConflictId)
         assertEquals(
             "e1",
-            SyncUiState(conflicts = listOf(ConflictBrief("e1", "会议"), ConflictBrief("e2", "聚餐"))).firstConflictId,
+            SyncUiState(conflictCount = 2, firstConflictId = "e1").firstConflictId,
         )
     }
 

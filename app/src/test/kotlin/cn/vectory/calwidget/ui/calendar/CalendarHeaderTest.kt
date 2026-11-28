@@ -76,4 +76,12 @@ class CalendarHeaderTest {
         assertFalse(shouldShowReturnToToday(CalendarViewMode.WEEK, week.first(), today, week, today))
         assertTrue(shouldShowReturnToToday(CalendarViewMode.WEEK, week.first().plusWeeks(1), today, week.map { it.plusWeeks(1) }, today))
     }
+
+    @Test
+    fun layoutUsesMeasuredWidthsToDegradeAndStacksOnlyWhenIconWouldNotFit() {
+        assertEquals(TopBarFit(false, SyncLabelFit.FULL), chooseTopBarFit(340f, 100f, 116f, 102f, 68f))
+        assertEquals(TopBarFit(false, SyncLabelFit.SHORT), chooseTopBarFit(290f, 100f, 116f, 102f, 68f))
+        assertEquals(TopBarFit(false, SyncLabelFit.ICON), chooseTopBarFit(264f, 100f, 116f, 102f, 68f))
+        assertEquals(TopBarFit(true, SyncLabelFit.FULL), chooseTopBarFit(336f, 206f, 130f, 144f, 92f))
+    }
 }

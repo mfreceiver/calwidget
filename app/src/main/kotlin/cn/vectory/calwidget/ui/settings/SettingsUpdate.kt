@@ -14,6 +14,6 @@ internal suspend fun SettingsRepository.updateReporting(
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        onError("保存失败：${e.message ?: e.javaClass.simpleName}")
+        onError("保存失败")
     }
 }

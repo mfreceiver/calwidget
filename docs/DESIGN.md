@@ -15,7 +15,7 @@
 | **2** | **有损 iCalendar 序列化与缺失的字段/提醒**<br>`QuickAddViewModel.cs:364` 写入 Windows 非 IANA 时区 ID（如 `China Standard Time`）且缺 `VTIMEZONE`；`IcalMapper.BuildICalendar` 未写 `PRODID` 且**根本不写 `VALARM`**（`QuickAddViewModel.cs:384-388` 只改了全局默认提醒设置，未写入事件本身）；`EditInPlace` 写入 `DTEND` 时未清除原有 `DURATION`（违反 RFC 5545 §3.6.1）。 | 跨端（Radicale / 手机 / macOS）时区解析错误、提醒丢失；带 `DURATION` 的远端事件编辑回传后被严格服务端拒绝（400/403）；历史 CQ-001/CQ-004 还会销毁复杂 `RRULE` 与同资源 `RECURRENCE-ID`。 | 自研**行保留式（line-preserving）RFC 5545 `IcsDocument` 外科编辑引擎**：仅定点增删改受影响属性；写入 `DTEND` 时必移除 `DURATION`；一律使用标准 IANA `TZID`（如 `Asia/Shanghai`）并附带 `VTIMEZONE`（或 UTC `Z`）；完整读写 `VALARM`；每次修改更新 `DTSTAMP`、`LAST-MODIFIED` 并递增 `SEQUENCE`；未修改的 `X-*`、`ATTENDEE`、复杂 `RRULE` 与 `RECURRENCE-ID` 组件逐字原样保留。 |
 | **3** | **死胡同式 `Conflict`/`Error` 状态机与零恢复 UI**<br>`SyncEngine.cs:518-532` 遇到 `412` 直接删除 `sync_operations` 并标记 `Conflict`，`CalDesk.App` 中只有一条状态计数文案而**无任何冲突解决界面**；`CREATE` 遇网络超时实际已写上服务器时，重试带 `If-None-Match: *` 也会吃 `412` 永久锁死。 | 一旦出现 412 或服务端拒收，事件从此处于死态，无法重试也无法恢复，用户只能在困惑中放弃操作。 | ① `CREATE` 遇 412 先 `GET` 目标 href：若远端 UID 一致且主体等价（上次超时已落盘），自动采纳远端 `ETag` 收敛为 `CLEAN`。<br>② `UPDATE`/`DELETE` 遇 412 先 `GET` 最新远端版本：若远端已 404/410（删除场景直接完成；编辑场景记为远端已删冲突）；若 200 先做**语义等价比对**，一致则自愈为 `CLEAN`，确实分叉才保存 `conflict_remote_ics` + `conflict_remote_etag` 置 `CONFLICT`，提供**一等冲突解决弹窗**（「保留本地覆盖远端」「采用远端覆盖本地」「另存为副本」）。<br>③ 瞬态错误保留队列指数退避；永久 4xx 保留可读错误并提供「编辑后重试 / 放弃本地修改还原远端」。 |
 | **4** | **ETag 解析脆弱、PUT 无返回 ETag 留脏值、Href 未归一化**<br>`CalDavClient.cs:189` 直接 `new EntityTagHeaderValue(ifMatchEtag)`（弱/未加引号 ETag 抛 `FormatException`）；`PUT` 响应若不含 `ETag` 头（`204 No Content` 常见）则本地 `ETag` 维持 null/旧值；`SyncEngine.cs:307` 仅做原始字符串比对 `remote_href`。 | 未加引号 ETag 直接导致推送崩溃；无 ETag 响应使下一次编辑必然失败；URL 编码差异（`%40` vs `@`）引发重复条目。 | 宽容解析并规范化强/弱/无引号 ETag（保留精确比对 token 并按 HTTP 语法输出 `If-Match`）；若 `PUT` 返回 2xx 但缺少 ETag 或为弱 ETag，立即补发 `PROPFIND Depth:0 (getetag)`（再兜底 `GET`）取回权威 ETag 后落库；所有 `remote_href` 统一规范化为 decoded/canonical origin-relative 路径，按 `remote_href` 优先 + `(calendar_id, uid)` 兜底去重合并。 |
-| **5** | **Pull 先于 Push 与触发丢失**<br>`SyncEngine.cs:41-71` 先 Pull 后 Push；`SyncRunner.cs:148` 在同步进行中遇到新触发直接 `return` 丢弃。 | 本地新建/修改在同步窗口内无法立即触发补传，状态在先拉后推中反复闪烁。 | `SyncCoordinator` 使用 `Mutex` + `pendingResync` 合并标志：同步中收到触发绝不丢弃，当前轮结束后自动补跑一轮；`SyncEngine` 固定**先 Push Outbox，再逐日历 Pull**（单日历错误隔离，互不连坐）。 |
+| **5** | **Pull 先于 Push 与触发丢失**<br>`SyncEngine.cs:41-71` 先 Pull 后 Push；`SyncRunner.cs:148` 在同步进行中遇到新触发直接 `return` 丢弃。 | 本地新建/修改在同步窗口内无法立即触发补传，状态在先拉后推中反复闪烁。 | `SyncCoordinator` 在同一临界区合并排队请求：同步中收到触发绝不丢弃，当前轮结束后自动补跑一轮；`SyncEngine` 固定**先 Push Outbox，再逐日历 Pull**（单日历错误隔离，互不连坐）。 |
 | **6** | **本地写操作未同步更新 `icalendar_data`**<br>`EventService` 与 `QuickAddViewModel` 修改字段后 `ICalendarData` 为空或仍保留旧 ICS 原文。 | 推送前本地重复展开、提醒 `VALARM` 读取与二次编辑均基于过期或空 ICS 运作。 | 本地写入事务中**即时调用 `IcsEditor`** 生成/修补最新完整的 `icalendar_data` 随行落库，保证本地展示、提醒调度、二次编辑与待上传报文 100% 同源一致。 |
 
 ---
@@ -220,13 +220,18 @@ CREATE UNIQUE INDEX uniq_events_cal_href ON events(calendar_id, remote_href) WHE
 
 ### 6.2 同步主流程（`SyncCoordinator` + `SyncEngine`）
 
-`SyncCoordinator` 持有协程 `Mutex` 与 `pendingResync: AtomicBoolean` 合并标志：任何来源（周期后台、前台恢复、手动刷新、本地增删改）发起同步时，若已有运行中的同步，置 `pendingResync = true` 并在当前轮结束后立即续跑一轮，绝不丢失触发。
+`SyncCoordinator` 在同一临界区排队、合并强制拉取和重置标志、提交空闲状态，并以排他锁保护整轮同步及账户更换。它通过 `StateFlow` 发布空闲、同步中和重置中。调用 `syncNow` 可等待自己所加入轮次的报告。账户更换或清除会使旧账户轮次失效并清空诊断。
+
+`AppGraph` 在每轮内依序写入尝试时间、成功时间、结果、来源和结构化问题。一次 DataStore 编辑同时维护旧版摘要。问题按阶段、原因、级别、可重试性和 HTTP 状态合并，至多保存 5 组。鉴权、证书及冲突使用独立分类。前台恢复依据成功时间（15 分钟）、瞬时失败时间（60 秒）和进程内单调时钟节流，需要用户处理的失败不自动重试（仅剩冲突时按 15 分钟例行刷新），待处理重置只受 3 秒防抖。Worker 仅对可重试结果退避。
+
+重置先持久化 `reset_pending` 并清理旧失败摘要，再以 SQLite 单事务清空账户的 `ctag` 和 `sync_token`。联网后按原顺序处理到期 outbox，再强制拉取。重置轮次实际执行后，无论结果如何都原子更新诊断并删除重置标记：游标已清空，之后任何一轮同步都会按需全量拉取，冲突等事件级问题不应让每次同步重复重置。轮次因离线或进程退出而未执行时标记保留，续跑仍按重置处理。事件、ETag、outbox（含 MOVE 中间态）、墓碑、冲突及本地日历设置不受清游标操作影响。
 
 单轮 `SyncEngine.sync()` 固定按以下顺序执行：
 
 1. **阶段 A：日历集合元信息刷新与自动发现**
-   - 重新枚举远端日历，新增远端日历自动入库（继承 `remote_color`、`remote_readonly`）；
-   - 已存在日历保留本地 `is_visible`、`is_local_readonly`、`local_color`，仅刷新 `display_name`、`ctag`、`remote_readonly` 等远端属性。
+   - 向导与同步共用发现实现，包括两级 well-known、同源落地 URL 和 Depth 1 / Depth 0 兜底。401 / 407 停止探测；路径失败但兜底成功时本轮无需记录问题。
+   - 发现时仅更新远端名称、颜色及已知的远端权限。UNKNOWN 保留已有权限，新日历暂按只读处理。游标由拉取阶段提交。
+   - 发现耗尽后，若各已有目标均已实际拉取或验证未变且上传无异常，则路径受限仅作提示；已无有效目标时报告「未发现可同步日历」。
 2. **阶段 B：先 Push（处理 `sync_outbox` 到期队列）**
    - **`CREATE`**：对 `op.target_href` 发 `PUT` + `If-None-Match: *`。
      - 若返回 **2xx**：取得 ETag（响应头缺失则立即 `PROPFIND Depth:0 getetag`，再兜底 `GET`），更新为 `CLEAN` 并删除 outbox。
@@ -237,11 +242,11 @@ CREATE UNIQUE INDEX uniq_events_cal_href ON events(calendar_id, remote_href) WHE
    - **`MOVE`（跨日历移动）**：
      - Step 1：向目标日历 `op.target_href` 发 `PUT` + `If-None-Match: *`；
      - Step 2：确认目标 2xx 并取回新 ETag 后，向原 `op.old_remote_href` 发 `DELETE`（带 `If-Match: old_etag`，若返回 404/410 视为已清理）；
-     - 若 Step 1 成功但 Step 2 因网络失败，本地事务把该事件主键切换为目标位置，并将 outbox 原子降级为一条仅清理 `old_remote_href` 的补偿清理任务，避免下次重试重复 `PUT` 到目标。
+     - 若 Step 1 成功但 Step 2 因网络失败，本地事务把该事件主键切换为目标位置，并将 outbox 原子降级为一条仅清理 `old_remote_href` 的补偿清理任务，避免下次重试重复 `PUT` 到目标。拉取时按源、目标所属日历保护对应 href，防止重新导入待删的源资源。
    - **`DELETE`**：对 `remote_href` 发 `DELETE`（带 `If-Match` 若有 ETag；404/410 视为已删除成功），成功后物理删除本地行（级联删除 outbox）；若 412 则 `GET` 远端版本让用户在冲突面板决定「强制删除远端」或「放弃删除并恢复本地事件」。
-   - **错误处理**：网络/超时/429/5xx 使用指数退避（30s → 2m → 5m → 15m）保留队列；4xx 标记 `ERROR` + `last_error` 提示用户，可编辑修正后重试或放弃修改还原服务器版。
+   - **错误处理**：网络/超时/429/5xx 使用指数退避（30s → 2m → 5m → 15m）保留队列；鉴权或证书错误保留本地操作等待处理；永久资源错误标记 `ERROR`。队列错误使用固定文案，避免把服务器返回和异常原文写入数据或展示。
 3. **阶段 C：后 Pull（逐日历独立隔离）**
-   - 对每个日历：先通过 `ctag` 快速比对（支持且 `ctag` 未变且本地无强制全量标志时可跳过 `REPORT`，但当本地事件数异常或用户触发「全量重同步」时强制跳过 `ctag` 短路）；
+   - 对每个日历：先通过 `ctag` 快速比对（支持且 `ctag` 未变且本地无强制全量标志时可跳过 `REPORT`，但当本地事件数异常或用户触发「重置同步状态」时强制跳过 `ctag` 短路）；
    - 优先使用 `REPORT sync-collection`：
      - 携带 `sync-token` 增量拉取；若服务器返回 `403`/`409`/`412(valid-sync-token)`，清零 token 并在本轮立即执行空 token 全量拉取；
      - 对空 token 全量结果执行成员对账（仅清扫 `CLEAN` 且已知 `remote_href` 但本次未出现且未解析失败的本地行）；
@@ -255,7 +260,7 @@ CREATE UNIQUE INDEX uniq_events_cal_href ON events(calendar_id, remote_href) WHE
 
 ### 7.1 Material 3 设计体系与四视图排布
 - **全局 M3 视觉系统**：冷灰蓝多级 Surface 色阶（浅色 `#F6F8FC` 画布 + `#FFFFFF` 分组圆角卡片，深色 `#0F131A` + `#151A24`）、`CalSectionCard`（18dp 圆角 + 0.5dp 描边）、等宽数字排版（`fontFeatureSettings = "tnum"`）、Edge-to-Edge 状态栏/导航栏适配，以及可选 Android 14+ 动态取色（`AppSettings.dynamicColor`）。顶栏与行级动作统一使用图标按钮，表单主提交与对话确认保持文字按钮。
-- **单行顶栏与按需圆形「今」悬浮按钮**：`CalendarTopBar` 收敛为单行 `TopAppBar`：周/三日标题展示 `YYYY年M月` + ISO 全年周数 `第W周`，单日展示完整日期 + 星期与完整农历月日（`Lunar.monthDayLabel`）；右侧仅保留极简同步图标/胶囊、单按钮视图下拉菜单（`日 / 3日 / 周 / 月`）与设置入口图标。右下角提供圆形 `+` 主 `FloatingActionButton`，仅当今日不在当前视图或月视图未选中今日时，在其正上方显示圆形「今」`SmallFloatingActionButton`。
+- **顶栏**：`CalendarTopBar` 测量实际标题、副标题与状态标签宽度，以完整标签、短标签、图标顺序适配。图标态仍挤压标题时，把操作放在下一行右侧。视图与同步共享等高胶囊组件，使用 14sp Medium / 20sp 行高、16dp 图标、8dp 水平内边距和 4dp 内部间距。状态点击由账户、冲突与同步结果决定。圆形「今」仍按当前日期是否可见或已选中决定是否显示。
 - **统一日历卡片与悬浮冻结全天条**：月视图与单日/三天/周时间轴视图均承载在 `CalSectionCard` 圆角卡片内，共享选中日高亮胶囊与 `CalInsetDivider`。月视图顶部卡片内选中日期采用整格圆角矩形填充（`RoundedCornerShape(10.dp)`，选中今日为主色实心、其余选中日为主色容器填充+描边）；三天视图采用圆角胶囊表头（公历日 + 完整星期 + 可选完整农历月日，`Lunar.isFirstDay` 轻强调初一）；周视图采用两行圆角胶囊表头（单字星期 + 公历日）；单日视图省略重复表头。时间轴存在全天/跨日事件时，使用 `FloatingAllDayOverlay` 独立悬浮冻结在 24h 网格顶部（与日期表头及时间列像素级对齐，时间轴顶部通过 `onSizeChanged` 动态预留 `topClearanceDp` 净空防止零点事件被遮挡，超过 3 行支持点击展开/收起）。
 - **农历副标题**：`Lunar` 基于 Android 内置 `android.icu.util.ChineseCalendar`（`API 24+` 原生可用，无需第三方农历库或年份查表），`LunarLabels` 置于 `:core` 负责可单测文本规则：
   - `dayLabel`：月视图格内各月「初一」显示农历月名（如 `腊月`、`闰二月`），其余日期显示农历日名（`初二`…`三十`）；
@@ -263,11 +268,8 @@ CREATE UNIQUE INDEX uniq_events_cal_href ON events(calendar_id, remote_href) WHE
   - 单日/三天/月视图受设置项「显示农历」控制，周视图保持两行紧凑。
 
 ### 7.2 快捷创建（Calvetica 风格内嵌拨盘）与完整编辑
-- **载体**：主应用内为标准 M3 `Scaffold` + `TopAppBar`；桌面挂件 `+` 与空态均拉起 `WidgetQuickCreateActivity`（`Theme.Translucent.NoTitleBar` + 底部 28dp 圆角卡片，`onNewIntent` 刷新入口参数，继承应用主题与动态取色设置，操作后直接 `finish()`）。
-- **智能焦点与底部常驻手触拨盘（无二级遮罩弹窗）**：
-  - 从 FAB / 挂件 `+` 打开（无预设 `timeArg`）：`initialFocusTitle = false`，底部热区**直接显示 `EmbeddedTimeKeypad`**（4×3 圆角键帽 `1..9 / 清空 0 ⌫`），无「确定/收起」冗余行；
-  - 从时间轴空白格进入（带预设 `timeArg`）：`initialFocusTitle = true`，自动聚焦标题框唤起系统 IME；按下输入法 Next/Done、点击时间主视觉区或系统手势收起 IME 时，自动清理焦点并露出底部拨盘；
-  - 实时联动与保存：每次拨盘输入实时更新 `QuickTimeInputParser`，有效 4 位结果即时刷新上方大号起始时间与结束预览；底部通栏「保存日程」直接提交（若输一半 `< 4` 位则内联提示补全）。
+- **载体与会话**：主日历在 Scaffold 同级展示 `QuickCreateSheet`，挂件 Activity 复用同一 `ModalBottomSheet`。导航深链由日历宿主消费。宿主持有会话键和独立 `ViewModelStore`，草稿标量写入 `SavedStateHandle`，关闭或切换完整模式时清理。保存进行中不允许关闭或重入。
+- **工作区**：标题与起止时间预览在拨盘上方。展开时右侧 62% 为 `EmbeddedTimeKeypad`，左侧 38% 为全天、日期与时长。日期和时长用菜单；1–3 本日历胶囊无法放入左侧时提升至上方通栏换行。标题聚焦或进入全天时改为通栏流式选项。系统键盘出现和消失由 IME 状态跟踪，正文统一滚动，保存按钮固定在底部。完整编辑器继续使用原有拨盘弹层与草稿交接。
 - **数字键盘输入解析器（`QuickTimeInputParser`，纯 `:core` 可单测）**：
   - 维护缓冲区 `digits: String`（最多 4 位）与是否正在编辑态：
     - 初始展示已有预填时间（如 `14:30`）；进入键盘后首次按下数字键即清掉旧时间并开始新录入；

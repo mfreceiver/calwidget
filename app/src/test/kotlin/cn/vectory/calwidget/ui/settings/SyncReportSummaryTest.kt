@@ -1,6 +1,10 @@
 package cn.vectory.calwidget.ui.settings
 
+import cn.vectory.calwidget.core.sync.SyncIssue
+import cn.vectory.calwidget.core.sync.SyncIssueKind
+import cn.vectory.calwidget.core.sync.SyncPhase
 import cn.vectory.calwidget.core.sync.SyncReport
+import cn.vectory.calwidget.data.settings.SyncDiagnostics
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import java.time.LocalDateTime
@@ -54,5 +58,13 @@ class SyncReportSummaryTest {
     fun `仅拉取且无变化时仍显示拉取部分`() {
         val text = SyncReportSummary.format(SyncReport(pulledCalendars = 1))
         assertEquals("同步完成：拉取 1 个日历（新增 0、更新 0、删除 0）", text)
+    }
+
+    @Test
+    fun `最近一次同步从结构化状态生成安全中文`() {
+        assertEquals(listOf("上次同步未完成，重试后可查看原因"), SyncReportSummary.reasons(SyncDiagnostics(legacyFailure = true)))
+        val issue = SyncIssue(SyncPhase.PULL, SyncIssueKind.AUTH, httpStatus = 401, count = 2)
+        assertEquals(listOf("拉取日历 · 服务器拒绝验证账户（HTTP 401）（2 项）"),
+            SyncReportSummary.reasons(SyncDiagnostics(issues = listOf(issue))))
     }
 }

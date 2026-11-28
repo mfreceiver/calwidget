@@ -27,4 +27,10 @@ interface CalDavClient {
 }
 
 /** 网络/协议层不可恢复错误（超时、连接失败、跨源重定向、非法 URL）。 */
-class CalDavException(message: String, cause: Throwable? = null) : Exception(message, cause)
+enum class CalDavFailure { NETWORK, REDIRECT, PROTOCOL }
+
+class CalDavException(
+    message: String,
+    cause: Throwable? = null,
+    val kind: CalDavFailure = CalDavFailure.PROTOCOL,
+) : Exception(message, cause)

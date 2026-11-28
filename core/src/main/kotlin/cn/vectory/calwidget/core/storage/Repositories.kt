@@ -117,6 +117,12 @@ class CalendarRepository(
         }
     }
 
+    fun clearSyncCursors(accountId: String) {
+        db.transaction { tx ->
+            tx.exec("UPDATE calendars SET ctag = NULL, sync_token = NULL WHERE account_id = ?", accountId)
+        }
+    }
+
     fun clearSyncToken(id: String) {
         db.transaction { tx -> tx.exec("UPDATE calendars SET sync_token = NULL, updated_at_ms = ? WHERE id = ?", clock(), id) }
     }

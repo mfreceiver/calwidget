@@ -1,6 +1,7 @@
 package cn.vectory.calwidget.ui.settings
 
 import cn.vectory.calwidget.core.caldav.DiscoveredCalendar
+import cn.vectory.calwidget.core.caldav.RemoteCalendarPermission
 import cn.vectory.calwidget.core.model.Account
 import cn.vectory.calwidget.core.model.Calendar
 import cn.vectory.calwidget.core.storage.CalendarRepository
@@ -23,7 +24,7 @@ object CalendarImport {
         remoteColor = discovered.color,
         localColor = null,
         isVisible = true,
-        isLocalReadonly = !discovered.remoteWritable,
+        isLocalReadonly = discovered.permission == RemoteCalendarPermission.READ_ONLY,
         remoteReadonly = !discovered.remoteWritable,
         supportsSyncToken = discovered.syncToken != null,
         // 不带入发现时的 ctag / sync-token：本地尚无任何数据，首次同步必须完整拉取（引擎以「token 已存在且未变」为跳过条件）

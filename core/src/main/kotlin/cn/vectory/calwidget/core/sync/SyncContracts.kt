@@ -1,10 +1,14 @@
 package cn.vectory.calwidget.core.sync
 
 import java.time.Duration
-import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /** 账户凭据（仅内存传递，禁止落日志）。 */
 data class CalDavCredentials(
@@ -34,85 +38,149 @@ data class SyncReport(
     val errors: List<String> = emptyList(),
     val startedAtMs: Long = 0,
     val finishedAtMs: Long = 0,
+    val issues: List<SyncIssue> = emptyList(),
 ) {
     val duration: Duration get() = Duration.ofMillis((finishedAtMs - startedAtMs).coerceAtLeast(0))
     val hasConflicts: Boolean get() = pushConflicts + pulledConflicts > 0
 
     /** 存在处于退避重试中的条目或整体性错误（网络不可达等），下一轮应继续尝试。 */
-    val hasRetryableFailures: Boolean get() = pushRetrying > 0 || errors.isNotEmpty()
+    val hasRetryableFailures: Boolean get() =
+        if (issues.isEmpty()) pushRetrying > 0 || errors.isNotEmpty() else issues.any { it.retryable }
 
     /** 需要用户关注（冲突/永久错误/重试中）。 */
-    val hasProblems: Boolean get() = hasConflicts || pushErrors > 0 || hasRetryableFailures
+    val hasProblems: Boolean get() =
+        hasConflicts || pushErrors > 0 ||
+            (if (issues.isEmpty()) hasRetryableFailures else issues.any { it.severity == SyncSeverity.PROBLEM })
 }
 
 /** 单轮同步引擎：阶段 A 刷新/发现日历 → 阶段 B 推送 outbox → 阶段 C 逐日历拉取。 */
 interface SyncEngine {
     /**
-     * 执行一轮同步。[forceFullPull] 为 true 时忽略 ctag 短路并清空 sync-token 做全量对账（用户触发「全量重同步」）。
-     * 单个日历/事件的错误不得中断其它日历；网络不可达等全局失败以 [errors] 返回，不抛异常。
+     * 执行一轮同步。[forceFullPull] 为 true 时跳过 ctag 与现有 sync-token，以便全量核对。
+     * 单个日历或事件的失败以 [SyncReport.issues] 返回。
      */
     suspend fun sync(credentials: CalDavCredentials, forceFullPull: Boolean = false): SyncReport
 }
 
-/**
- * 同步协调器：协程 [Mutex] + [pendingResync] 合并标志。任何来源触发同步时若已有运行中的同步，
- * 仅置 `pendingResync = true`，当前轮结束后立即续跑一轮，绝不丢失触发；绝不并发运行两轮。
- */
+enum class SyncRunState { IDLE, SYNCING, RESETTING }
+enum class SyncSource { MANUAL, FOREGROUND, HOURLY, LOCAL_CHANGE, RESET }
+
+data class SyncRequest(
+    val credentials: CalDavCredentials,
+    val forceFullPull: Boolean = false,
+    val reset: Boolean = false,
+    val source: SyncSource = SyncSource.LOCAL_CHANGE,
+)
+
+/** 同一临界区管理排队、升级与退出；排他锁同时保护账户切换和每轮同步。 */
 class SyncCoordinator(
     private val engine: SyncEngine,
     private val scope: CoroutineScope,
+    private val prepare: suspend (SyncRequest) -> SyncRequest? = { it },
+    private val onRunReport: suspend (SyncRequest, SyncReport) -> Unit = { _, _ -> },
     private val onReport: (SyncReport) -> Unit = {},
 ) {
-    val pendingResync = AtomicBoolean(false)
-    private val pendingForceFull = AtomicBoolean(false)
-    private val mutex = Mutex()
+    private class Batch(var request: SyncRequest, val generation: Long, val result: CompletableDeferred<SyncReport> = CompletableDeferred())
 
-    /** 是否有同步正在运行。 */
-    val isRunning: Boolean get() = mutex.isLocked
+    private val guard = Any()
+    private val exclusive = Mutex()
+    private val queue = ArrayDeque<Batch>()
+    private var accountGeneration = 0L
+    private val _state = MutableStateFlow(SyncRunState.IDLE)
+    val state = _state.asStateFlow()
+    val isRunning: Boolean get() = state.value != SyncRunState.IDLE
 
-    /**
-     * 执行一次同步并等待其结束（供 WorkManager / 前台「立即同步」使用）。若已有同步在运行则等待其结束后续跑一轮；
-     * 等待期间到达的 [requestSync] 触发同样被合并。绝不并发运行两轮。
-     */
-    suspend fun syncNow(credentials: CalDavCredentials, forceFullPull: Boolean = false): SyncReport {
-        pendingForceFull.set(pendingForceFull.get() || forceFullPull)
-        mutex.lock()
-        try {
-            var last: SyncReport? = null
-            do {
-                val full = pendingForceFull.getAndSet(false)
-                pendingResync.set(false)
-                val report = runCatching { engine.sync(credentials, forceFullPull = full) }
-                    .getOrElse { e -> SyncReport(errors = listOf("同步失败: ${e.message ?: e.javaClass.simpleName}")) }
-                onReport(report)
-                last = report
-            } while (pendingResync.getAndSet(false))
-            return checkNotNull(last)
-        } finally {
-            mutex.unlock()
-        }
+    suspend fun changeAccount(block: suspend () -> Unit) = exclusive.withLock {
+        synchronized(guard) { accountGeneration++ }
+        block()
     }
 
-    /** 触发一次同步（非阻塞）。[forceFullPull] 会被合并到续跑的一轮。 */
-    fun requestSync(credentials: CalDavCredentials, forceFullPull: Boolean = false) {
-        pendingForceFull.set(pendingForceFull.get() || forceFullPull)
-        if (!mutex.tryLock()) {
-            pendingResync.set(true)
-            return
+    suspend fun syncNow(
+        credentials: CalDavCredentials,
+        forceFullPull: Boolean = false,
+        source: SyncSource = SyncSource.MANUAL,
+        reset: Boolean = false,
+    ): SyncReport = enqueue(SyncRequest(credentials, forceFullPull, reset, source)).await()
+
+    fun requestSync(
+        credentials: CalDavCredentials,
+        forceFullPull: Boolean = false,
+        source: SyncSource = SyncSource.LOCAL_CHANGE,
+        reset: Boolean = false,
+        onlyIfIdle: Boolean = false,
+    ) {
+        enqueue(SyncRequest(credentials, forceFullPull, reset, source), onlyIfIdle)
+    }
+
+    private fun enqueue(request: SyncRequest, onlyIfIdle: Boolean = false): CompletableDeferred<SyncReport> {
+        val (batch, start) = synchronized(guard) {
+            if (onlyIfIdle && isRunning) return CompletableDeferred(SyncReport())
+            val existing = queue.lastOrNull()?.takeIf { it.generation == accountGeneration && it.request.credentials == request.credentials }
+            if (existing != null) {
+                val previous = existing.request
+                existing.request = request.copy(
+                    forceFullPull = previous.forceFullPull || request.forceFullPull,
+                    reset = previous.reset || request.reset,
+                    source = when {
+                        previous.reset || request.reset -> SyncSource.RESET
+                        previous.source == SyncSource.MANUAL -> SyncSource.MANUAL
+                        else -> request.source
+                    },
+                )
+                return existing.result
+            }
+            val next = Batch(request, accountGeneration)
+            queue.addLast(next)
+            val idle = !isRunning
+            if (idle) _state.value = if (request.reset) SyncRunState.RESETTING else SyncRunState.SYNCING
+            next to idle
         }
-        scope.launch {
+        if (start) {
+            scope.launch { drain() }.invokeOnCompletion { cause ->
+                if (cause != null) synchronized(guard) {
+                    while (queue.isNotEmpty()) queue.removeFirst().result.completeExceptionally(cause)
+                    _state.value = SyncRunState.IDLE
+                }
+            }
+        }
+        return batch.result
+    }
+
+    private suspend fun drain() {
+        while (true) {
+            val batch = synchronized(guard) {
+                queue.removeFirstOrNull()?.also {
+                    _state.value = if (it.request.reset) SyncRunState.RESETTING else SyncRunState.SYNCING
+                } ?: run {
+                    _state.value = SyncRunState.IDLE
+                    return
+                }
+            }
             try {
-                do {
-                    val full = pendingForceFull.getAndSet(false)
-                    pendingResync.set(false)
-                    val report = runCatching { engine.sync(credentials, forceFullPull = full) }
-                        .getOrElse { e ->
-                            SyncReport(errors = listOf("同步失败: ${e.message ?: e.javaClass.simpleName}"))
-                        }
+                val result = exclusive.withLock {
+                    // 被跳过的轮次（账户已更换、prepare 返回 null）直接返回空报告，不走 onRunReport / onReport：
+                    // 否则空报告会被记成一次成功，覆盖真实的失败状态。
+                    if (synchronized(guard) { batch.generation != accountGeneration }) return@withLock SyncReport()
+                    var request = batch.request
+                    val report = try {
+                        request = prepare(request) ?: return@withLock SyncReport()
+                        if (request.reset) _state.value = SyncRunState.RESETTING
+                        engine.sync(request.credentials, request.forceFullPull || request.reset)
+                    } catch (e: Exception) {
+                        val issue = syncIssue(SyncPhase.SYNC, e)
+                        SyncReport(errors = listOf(issue.message), issues = listOf(issue))
+                    }
+                    onRunReport(request, report)
                     onReport(report)
-                } while (pendingResync.getAndSet(false))
-            } finally {
-                mutex.unlock()
+                    report
+                }
+                batch.result.complete(result)
+            } catch (e: CancellationException) {
+                batch.result.cancel(e)
+                throw e
+            } catch (e: Exception) {
+                val issue = syncIssue(SyncPhase.SYNC, e)
+                batch.result.complete(SyncReport(errors = listOf(issue.message), issues = listOf(issue)))
             }
         }
     }

@@ -8,21 +8,25 @@ import kotlinx.coroutines.CancellationException
 
 /**
  * 「测试连接并发现日历」结果 → 中文诊断文案（docs/REQUIREMENTS.md §2：连通 / 鉴权 / 证书 / 路径四类诊断）。
- * 纯 Kotlin；[detail] 由 core 产生，不含凭据。
+ * 诊断只使用失败类别及结构化的 HTTP 状态码。
  */
 object DiscoveryMessages {
-    fun describe(failure: DiscoveryFailure, detail: String): String = when (failure) {
-        DiscoveryFailure.NETWORK -> "无法连接服务器：$detail"
-        DiscoveryFailure.TLS -> "证书或 TLS 握手失败：$detail"
-        DiscoveryFailure.AUTH -> "用户名或密码错误（HTTP 401/403）"
-        DiscoveryFailure.NOT_FOUND -> "路径不存在：请检查服务器地址" + detail.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
-        DiscoveryFailure.PATH -> "服务器上未找到 CalDAV 日历集合：$detail"
-        DiscoveryFailure.PARSE -> "服务器响应无法解析：$detail"
+    fun describe(failure: DiscoveryFailure, @Suppress("UNUSED_PARAMETER") detail: String): String = when (failure) {
+        DiscoveryFailure.NETWORK -> "无法连接服务器"
+        DiscoveryFailure.TLS -> "证书或 TLS 握手失败"
+        DiscoveryFailure.AUTH -> "服务器拒绝验证账户"
+        DiscoveryFailure.NOT_FOUND -> "路径不存在，请检查服务器地址"
+        DiscoveryFailure.PATH -> "服务器上未找到 CalDAV 日历集合"
+        DiscoveryFailure.PARSE -> "服务器响应无法解析"
         DiscoveryFailure.NO_CALENDARS -> "账户下没有可用的日历"
     }
 
+    fun describe(failure: DiscoveryOutcome.Failure): String =
+        if (failure.unsafeRedirect) "服务器的跨源或降级重定向已被拒绝"
+        else describe(failure.failure, "") + (failure.httpStatus?.takeIf { it in 100..599 }?.let { "（HTTP $it）" } ?: "")
+
     fun describe(outcome: DiscoveryOutcome): String = when (outcome) {
-        is DiscoveryOutcome.Failure -> describe(outcome.failure, outcome.detail)
+        is DiscoveryOutcome.Failure -> describe(outcome)
         is DiscoveryOutcome.Success -> "连接成功，发现 ${outcome.result.calendars.size} 个日历"
     }
 }
@@ -36,5 +40,5 @@ internal suspend fun CalendarDiscovery.discoverSafely(serverUrl: String, usernam
 } catch (e: CancellationException) {
     throw e
 } catch (e: Exception) {
-    DiscoveryOutcome.Failure(DiscoveryFailure.PATH, "发现日历时发生内部错误：${e.message ?: e.javaClass.simpleName}")
+    DiscoveryOutcome.Failure(DiscoveryFailure.PATH, "发现日历时发生内部错误")
 }

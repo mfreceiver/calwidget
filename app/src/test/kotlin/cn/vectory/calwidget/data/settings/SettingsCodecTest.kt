@@ -7,6 +7,14 @@ import cn.vectory.calwidget.core.model.AppSettings
 import cn.vectory.calwidget.core.model.ReminderSpec
 import cn.vectory.calwidget.core.model.ThemeMode
 import cn.vectory.calwidget.core.model.WeekStart
+import cn.vectory.calwidget.core.sync.SyncIssue
+import cn.vectory.calwidget.core.sync.SyncIssueKind
+import cn.vectory.calwidget.core.sync.SyncPhase
+import cn.vectory.calwidget.core.sync.SyncReport
+import cn.vectory.calwidget.core.sync.SyncSeverity
+import cn.vectory.calwidget.core.sync.SyncSource
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -55,5 +63,47 @@ class SettingsCodecTest {
         assertNull(SettingsCodec.decodeAllDayReminder("custom:x:y"))
         assertEquals(ThemeMode.SYSTEM, ThemeMode.fromStorageKey("nope"))
         assertEquals(WeekStart.MONDAY, WeekStart.fromStorageKey(null))
+    }
+
+    @Test
+    fun `诊断编码合并和限制条数且忽略敏感错误文本`() {
+        val prefs = mutablePreferencesOf()
+        val secret = "password=private Authorization: Basic test https://user:pass@host.invalid/?token=abc SUMMARY:事件"
+        val repeated = SyncIssue(SyncPhase.PULL, SyncIssueKind.SERVER, httpStatus = 503)
+        val report = SyncReport(
+            errors = listOf(secret),
+            issues = listOf(repeated, repeated.copy(count = 3)) +
+                SyncIssueKind.entries.map { SyncIssue(SyncPhase.PUSH, it) },
+        )
+        SettingsCodec.encodeSync(prefs, 1000, SyncSource.HOURLY, report)
+        val diag = SettingsCodec.decodeSync(prefs)
+        assertEquals(1000L, diag.attemptMs)
+        assertNull(diag.successMs)
+        assertEquals(SyncSource.HOURLY, diag.source)
+        assertEquals(5, diag.issues.size)
+        assertTrue(diag.requiresCredentials)
+        assertEquals(repeated.copy(count = 4), diag.issues.first { it.kind == SyncIssueKind.SERVER && it.phase == SyncPhase.PULL })
+        assertFalse(prefs.asMap().values.joinToString().contains("token="))
+        assertTrue(prefs[SettingsCodec.KEY_LAST_SYNC_PROBLEMS] == true)
+    }
+
+    @Test
+    fun `旧结果兼容与成功覆盖失败`() {
+        val prefs = mutablePreferencesOf(SettingsCodec.KEY_LAST_SYNC_MS to 100L, SettingsCodec.KEY_LAST_SYNC_PROBLEMS to true)
+        assertTrue(SettingsCodec.decodeSync(prefs).legacyFailure)
+        assertNull(SettingsCodec.decodeSync(prefs).successMs)
+        val notice = SyncIssue(SyncPhase.DISCOVERY, SyncIssueKind.DISCOVERY_PATH, SyncSeverity.NOTICE)
+        SettingsCodec.encodeSync(prefs, 200L, SyncSource.FOREGROUND, SyncReport(issues = listOf(notice)))
+        val success = SettingsCodec.decodeSync(prefs)
+        assertEquals(200L, success.successMs)
+        assertEquals(listOf(notice), success.issues)
+        assertFalse(success.hasProblems)
+        assertFalse(success.legacyFailure)
+        SettingsCodec.clearSync(prefs, keepSuccess = true)
+        assertEquals(200L, SettingsCodec.decodeSync(prefs).successMs)
+        assertNull(SettingsCodec.decodeSync(prefs).attemptMs)
+        assertTrue(SettingsCodec.decodeSync(prefs).issues.isEmpty())
+        SettingsCodec.clearSync(prefs)
+        assertEquals(SyncDiagnostics(), SettingsCodec.decodeSync(prefs))
     }
 }

@@ -1,6 +1,10 @@
 package cn.vectory.calwidget.core.sync
 
 import cn.vectory.calwidget.core.caldav.EtagNormalizer
+import cn.vectory.calwidget.core.caldav.DavXml
+import java.io.StringReader
+import javax.xml.parsers.DocumentBuilderFactory
+import org.xml.sax.InputSource
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -13,7 +17,7 @@ import java.util.concurrent.atomic.AtomicLong
 /**
  * 内存版 Radicale 风格 CalDAV 服务器（基于 MockWebServer `Dispatcher`），仅供同步引擎测试使用。
  *
- * - 发现链：`/.well-known/caldav`（可 301 到 `/user/`）→ `current-user-principal` → `calendar-home-set`（`/user/`）→ Depth 1 集合列表；
+ * - 发现链：`/.well-known/caldav`（可 301 到 `/user/`）→ `current-user-principal`（`/principals/user/`）→ `calendar-home-set`（`/user/`）→ Depth 1 集合列表；
  * - 每个日历维护资源表与墓碑表，所有写操作推进一个全局计数器；`sync-collection` 按 token（计数器值）增量返回，
  *  带未知 token 或被 [rejectSyncTokenStatus] 拒绝时返回 `valid-sync-token` 错误；
  * - `getctag` 由资源与墓碑的最新变更号计算（[freezeCtag] 为 true 时固定不变）；
@@ -38,6 +42,7 @@ class FakeRadicale {
     val calendars = linkedMapOf<String, FakeCalendar>()
 
     var redirectWellKnown = true
+    var omitPrivileges = false
 
     /** PUT 成功时不返回 ETag，模拟必须 PROPFIND Depth 0 回查的服务器。 */
     var omitEtagOnPut = false
@@ -55,6 +60,8 @@ class FakeRadicale {
     var freezeCtag = false
 
     /** 故障注入钩子：返回非 null 的响应将覆盖正常响应（请求已按正常流程处理完毕）。 */
+    var beforeProcessing: ((RecordedRequest) -> MockResponse?)? = null
+
     var beforeResponse: ((RecordedRequest) -> MockResponse?)? = null
 
     /** 收到的全部请求（线程安全）。 */
@@ -119,7 +126,8 @@ class FakeRadicale {
     private inner class Handler : Dispatcher() {
         override fun dispatch(request: RecordedRequest): MockResponse {
             requestLog += request
-            val response = try { handle(request) } catch (e: Exception) { System.err.println("FakeRadicale 内部错误: ${e.message}"); MockResponse().setResponseCode(500) }
+            beforeProcessing?.invoke(request)?.let { return it }
+            val response = handle(request)
             return beforeResponse?.invoke(request) ?: response
         }
     }
@@ -141,16 +149,16 @@ class FakeRadicale {
 
     private fun propfind(path: String, depth: String?, body: String): MockResponse = when {
         path == WELL_KNOWN ->
-            if (redirectWellKnown) MockResponse().setResponseCode(301).setHeader("Location", "/user/")
+            if (redirectWellKnown) MockResponse().setResponseCode(301).setHeader("Location", PRINCIPAL)
             else xml(200, multistatus(response(PRINCIPAL, "<d:current-user-principal><d:href>$PRINCIPAL</d:href></d:current-user-principal>")))
 
-        path == PRINCIPAL && body.contains("calendar-home-set") ->
-            xml(200, multistatus(response(PRINCIPAL, "<d:calendar-home-set><d:href>$PRINCIPAL</d:href></d:calendar-home-set>")))
+        path == PRINCIPAL && asksFor(body, DavXml.NS_CALDAV, "calendar-home-set") ->
+            xml(200, multistatus(response(PRINCIPAL, "<c:calendar-home-set><d:href>$HOME_SET</d:href></c:calendar-home-set>")))
 
-        path == PRINCIPAL && body.contains("current-user-principal") ->
+        path == PRINCIPAL && asksFor(body, DavXml.NS_DAV, "current-user-principal") ->
             xml(200, multistatus(response(PRINCIPAL, "<d:current-user-principal><d:href>$PRINCIPAL</d:href></d:current-user-principal>")))
 
-        path == PRINCIPAL && depth == "1" -> xml(207, multistatus(homeSetResponse(), *calendars.values.map { calendarResponse(it, full = true) }.toTypedArray()))
+        path == HOME_SET && depth == "1" -> xml(207, multistatus(homeSetResponse(), *calendars.values.map { calendarResponse(it, full = true) }.toTypedArray()))
 
         calendars[path] != null && depth == "0" -> calendarMeta(path, body)
 
@@ -158,6 +166,15 @@ class FakeRadicale {
             xml(207, multistatus(response(path, "<d:getetag>\"${resourceAt(path)!!.etag}\"</d:getetag>")))
 
         else -> MockResponse().setResponseCode(404)
+    }
+
+    private fun asksFor(body: String, namespace: String, name: String): Boolean {
+        if (body.isBlank()) return false
+        val builder = DocumentBuilderFactory.newInstance().apply {
+            isNamespaceAware = true
+            setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+        }.newDocumentBuilder()
+        return builder.parse(InputSource(StringReader(body))).getElementsByTagNameNS(namespace, name).length > 0
     }
 
     /** 任意日历下位于 [path] 的资源。 */
@@ -242,7 +259,7 @@ class FakeRadicale {
         return "ctag-$latest"
     }
 
-    private fun homeSetResponse() = response(PRINCIPAL, "<d:resourcetype><d:collection/></d:resourcetype>")
+    private fun homeSetResponse() = response(HOME_SET, "<d:resourcetype><d:collection/></d:resourcetype>")
 
     private fun calendarResponse(cal: FakeCalendar, full: Boolean): String {
         val privileges = if (cal.writable) "<d:privilege><d:write/></d:privilege>" else "<d:privilege><d:read/></d:privilege>"
@@ -250,7 +267,7 @@ class FakeRadicale {
             append("<d:resourcetype><d:collection/><c:calendar/></d:resourcetype>")
             append("<d:displayname>${escape(cal.displayName)}</d:displayname>")
             if (full) {
-                append("<d:current-user-privilege-set>$privileges</d:current-user-privilege-set>")
+                if (!omitPrivileges) append("<d:current-user-privilege-set>$privileges</d:current-user-privilege-set>")
                 cal.color?.let { append("<c:calendar-color>$it</c:calendar-color>") }
             }
             append("<cs:getctag>${ctag(cal)}</cs:getctag>")
@@ -285,7 +302,8 @@ class FakeRadicale {
 
     companion object {
         const val WELL_KNOWN = "/.well-known/caldav"
-        const val PRINCIPAL = "/user/"
+        const val PRINCIPAL = "/principals/user/"
+        const val HOME_SET = "/user/"
 
         private val SYNC_TOKEN = Regex("""<d:sync-token>(.*?)</d:sync-token>""")
         private val TIME_RANGE_START = Regex("""time-range\s+start="(\d{8})""")

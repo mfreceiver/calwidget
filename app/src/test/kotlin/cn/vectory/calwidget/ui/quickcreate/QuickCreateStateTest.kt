@@ -6,6 +6,8 @@ import cn.vectory.calwidget.core.domain.QuickTimeInputParser
 import cn.vectory.calwidget.ui.editor.DraftHandoff
 import java.time.LocalDate
 import java.time.LocalTime
+import java.time.ZoneId
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -86,6 +88,31 @@ class QuickCreateStateTest {
         assertEquals(LocalTime.of(23, 30), pending.time)
         assertEquals(date.plusDays(1), pending.endDate)
         assertEquals(LocalTime.of(1, 0), pending.endTime)
+    }
+
+    @Test
+    fun explicitTodayAfter2330DefaultsToTomorrowAtNine() {
+        val now = date.atTime(23, 45).atZone(ZoneId.of("Asia/Taipei"))
+        assertEquals(date.plusDays(1).atTime(9, 0).atZone(now.zone), quickCreateStart(now, date, null))
+        assertEquals(date.atTime(23, 30).atZone(now.zone), quickCreateStart(now, date, LocalTime.of(23, 30)))
+        assertEquals(date.plusDays(3).atTime(9, 0).atZone(now.zone), quickCreateStart(now, date.plusDays(3), null))
+    }
+
+    @Test
+    fun repeatedArgumentsCreateDifferentSessions() {
+        val first = QuickCreateRequest(date.toString(), "14:30", "work")
+        val second = QuickCreateRequest(date.toString(), "14:30", "work")
+        assertNotEquals(first.sessionId, second.sessionId)
+    }
+
+    @Test
+    fun allDayRoundTripKeepsTimedDurationAndPartialInput() {
+        val initial = QuickCreateUiState.initial(null, date, prefilled).copy(duration = QuickDurationOption.MIN_45)
+        val partial = initial.withKeypadInput(initial.timeParser.onDigit(9).onDigit(3))
+        val timed = partial.copy(allDay = true, allDayDuration = AllDayDurationOption.DAY_2).copy(allDay = false)
+        assertEquals(QuickDurationOption.MIN_45, timed.duration)
+        assertEquals("093", timed.timeParser.buffer)
+        assertEquals(AllDayDurationOption.DAY_2, timed.allDayDuration)
     }
 
     private fun transfer(state: QuickCreateUiState): DraftHandoff.Pending {

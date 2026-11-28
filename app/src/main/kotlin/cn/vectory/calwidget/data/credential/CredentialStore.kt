@@ -6,6 +6,10 @@ import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.core.content.edit
 import androidx.security.crypto.MasterKey
 import cn.vectory.calwidget.core.sync.CalDavCredentials
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+
+internal fun safeServerUrl(url: String): String? =
+    url.trim().toHttpUrlOrNull()?.newBuilder()?.username("")?.password("")?.query(null)?.fragment(null)?.build()?.toString()
 
 /** 设备本地保存的 CalDAV 账号凭据。密码仅存在于加密存储中。 */
 data class StoredCredentials(
@@ -43,7 +47,7 @@ class EncryptedCredentialStore(context: Context) : CredentialStore {
 
     override fun get(): StoredCredentials? {
         val p = prefs
-        val url = p.getString(KEY_URL, null) ?: return null
+        val url = p.getString(KEY_URL, null)?.let(::safeServerUrl) ?: return null
         val user = p.getString(KEY_USER, null) ?: return null
         val pass = p.getString(KEY_PASS, null) ?: return null
         return StoredCredentials(serverUrl = url, username = user, password = pass)
@@ -51,7 +55,7 @@ class EncryptedCredentialStore(context: Context) : CredentialStore {
 
     override fun save(credentials: StoredCredentials) {
         prefs.edit {
-            putString(KEY_URL, credentials.serverUrl.trim())
+            putString(KEY_URL, requireNotNull(safeServerUrl(credentials.serverUrl)))
             putString(KEY_USER, credentials.username.trim())
             putString(KEY_PASS, credentials.password)
         }

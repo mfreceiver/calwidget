@@ -84,6 +84,39 @@ class RepositoriesTest {
     }
 
     @Test
+    fun clearSyncCursorsPreservesCalendarOverridesEventsAndOutbox() {
+        val t = TestDb()
+        val draft = timed("修改", instant("2026-01-05T02:00:00Z"))
+        val moved = t.remoteEvent(uid = "move")
+        t.events.move(moved.id, CAL_B)
+        t.events.acknowledgeMoveStep1(moved.id, "target-etag", "/cal/b/moved.ics")
+        t.outbox.recordFailure(moved.id, "远端服务暂时不可用", 2, t.now + 60_000)
+        val deleted = t.remoteEvent(uid = "deleted")
+        t.events.delete(deleted.id)
+        val conflict = t.remoteEvent(uid = "conflict")
+        t.events.update(conflict.id, draft)
+        t.events.markDeletedRemote(CAL_A, conflict.remoteHref!!, conflict.uid)
+        t.calendars.updateLocalFlags(CAL_R, isVisible = false, isLocalReadonly = true, localColor = "#112233")
+        val before = t.calendars.list().map {
+            t.calendars.upsert(it.copy(ctag = "ctag-${it.id}", syncToken = "token-${it.id}"))
+        }
+        val events = before.associate { it.id to t.events.listByCalendar(it.id, includeDeleted = true) }
+        val outbox = t.outbox.listAll()
+        assertTrue(events.getValue(CAL_A).any { it.conflictRemoteDeleted })
+        assertTrue(events.getValue(CAL_A).any { it.deletedAtMs != null })
+        assertTrue(outbox.any { it.oldCalendarId == CAL_A && it.targetHref == null })
+
+        t.calendars.clearSyncCursors("other")
+        assertEquals(before, t.calendars.list())
+        t.tick(1000)
+        t.calendars.clearSyncCursors(SINGLE_ACCOUNT_ID)
+
+        assertEquals(before.map { it.copy(ctag = null, syncToken = null) }, t.calendars.list())
+        events.forEach { (id, rows) -> assertEquals(rows, t.events.listByCalendar(id, includeDeleted = true)) }
+        assertEquals(outbox, t.outbox.listAll())
+    }
+
+    @Test
     fun calendarUpsertRejectsMissingAccountAndRemovesCascade() {
         val t = TestDb()
         try {

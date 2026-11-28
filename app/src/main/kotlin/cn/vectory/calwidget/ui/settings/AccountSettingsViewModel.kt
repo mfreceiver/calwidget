@@ -10,6 +10,7 @@ import cn.vectory.calwidget.core.storage.CalendarRepository
 import cn.vectory.calwidget.data.credential.CredentialStore
 import cn.vectory.calwidget.di.AppGraph
 import cn.vectory.calwidget.data.credential.StoredCredentials
+import cn.vectory.calwidget.data.credential.safeServerUrl
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -45,7 +46,7 @@ data class AccountUiState(
     val form: AccountForm get() = AccountForm(serverUrl, username, password)
     val canTest: Boolean get() = loaded && form.isCompleteAllowingSavedPassword(hasSavedAccount) && !isTesting && !isSaving
     val canSave: Boolean get() = form.isVerifiedAllowingSavedPassword(verifiedFingerprint, hasSavedAccount) && outcome is DiscoveryOutcome.Success && !isSaving
-    val failureText: String? get() = (outcome as? DiscoveryOutcome.Failure)?.let { DiscoveryMessages.describe(it.failure, it.detail) }
+    val failureText: String? get() = (outcome as? DiscoveryOutcome.Failure)?.let { DiscoveryMessages.describe(it) }
     val discovered get() = (outcome as? DiscoveryOutcome.Success)?.result?.calendars.orEmpty()
 }
 
@@ -171,8 +172,8 @@ class AccountSettingsViewModel @Inject constructor(
                 } else {
                     trimmed.password
                 }
-                val resolved = trimmed.copy(password = effectivePassword)
-                persist(resolved, result)
+                val resolved = trimmed.copy(serverUrl = requireNotNull(safeServerUrl(trimmed.serverUrl)), password = effectivePassword)
+                AppGraph.changeAccount { persist(resolved, result) }
                 // 保存后立即做一次同步（首拉），日历页随之显示远端日程
                 AppGraph.requestSyncIfConfigured()
                 _ui.update {
@@ -188,7 +189,7 @@ class AccountSettingsViewModel @Inject constructor(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _ui.update { it.copy(isSaving = false, message = "保存失败：${e.message ?: e.javaClass.simpleName}") }
+                _ui.update { it.copy(isSaving = false, message = "无法保存账户") }
             }
         }
     }
@@ -214,9 +215,17 @@ class AccountSettingsViewModel @Inject constructor(
     /** 「清除账户」：凭据 + 账户行（calendars / events / outbox 由外键级联删除）。 */
     fun clearAccount() {
         viewModelScope.launch(Dispatchers.IO) {
-            credentialStore.clear()
-            accountRepository.delete()
-            _ui.update { AccountUiState(loaded = true, message = "已清除账户") }
+            try {
+                AppGraph.changeAccount {
+                    credentialStore.clear()
+                    accountRepository.delete()
+                }
+                _ui.update { AccountUiState(loaded = true, message = "已清除账户") }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _ui.update { it.copy(message = "无法清除账户") }
+            }
         }
     }
 

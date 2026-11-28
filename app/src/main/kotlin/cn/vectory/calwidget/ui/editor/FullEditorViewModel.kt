@@ -21,6 +21,7 @@ import cn.vectory.calwidget.data.settings.SettingsRepository
 import cn.vectory.calwidget.di.AppGraph
 import cn.vectory.calwidget.ui.navigation.Routes
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -317,7 +318,10 @@ class FullEditorViewModel @Inject constructor(
                 AppGraph.requestSyncIfConfigured()
                 _state.update { it.copy(saving = false, deleted = false) }
                 savedFlow.value = event.id
-            }.onFailure { e -> _state.update { it.copy(saving = false, error = e.message ?: "保存失败") } }
+            }.onFailure { e ->
+                if (e is CancellationException) throw e
+                _state.update { it.copy(saving = false, error = "保存失败") }
+            }
         }
     }
 
@@ -334,7 +338,10 @@ class FullEditorViewModel @Inject constructor(
                     AppGraph.requestSyncIfConfigured()
                     _state.update { it.copy(deleting = false, showDeleteDialog = false, deleted = true) }
                 }
-                .onFailure { e -> _state.update { it.copy(deleting = false, showDeleteDialog = false, error = e.message ?: "删除失败") } }
+                .onFailure { e ->
+                    if (e is CancellationException) throw e
+                    _state.update { it.copy(deleting = false, showDeleteDialog = false, error = "删除失败") }
+                }
         }
     }
 }

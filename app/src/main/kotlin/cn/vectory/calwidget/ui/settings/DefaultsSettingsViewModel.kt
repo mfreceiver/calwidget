@@ -57,7 +57,7 @@ class DefaultsSettingsViewModel @Inject constructor(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                message.update { "读取日历失败：${e.message ?: e.javaClass.simpleName}" }
+                message.update { "读取日历失败" }
             }
         }
     }

@@ -185,7 +185,7 @@ private fun DiscoveryResultPanel(state: AccountUiState) {
             contentPadding = PaddingValues(16.dp),
         ) {
             Text(
-                text = DiscoveryMessages.describe(outcome.failure, outcome.detail),
+                text = DiscoveryMessages.describe(outcome),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onErrorContainer,
             )
