@@ -6,6 +6,8 @@
     <!-- 依赖版本由 AGENTS.md §2 白名单钉死（对齐 dshdroid），升级需用户确认，因此关闭“有更新版本”类提示 -->
     <issue id="GradleDependency" severity="ignore" />
     <issue id="NewerVersionAvailable" severity="ignore" />
+    <!-- Gradle 9.8.2 同属 AGENTS.md §2 钉死的工具链；AGP 9.4.1 新增的“Gradle 有更新版本”检查同样需用户确认后才升级 -->
+    <issue id="AndroidGradlePluginVersion" severity="ignore" />
 
     <!-- targetSdk = 34 是产品基线（HyperOS 4 / Android 14），不是遗漏 -->
     <issue id="OldTargetApi" severity="ignore" />
