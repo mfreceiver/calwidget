@@ -187,14 +187,16 @@ data class CalendarUiState(
 
     /**
      * 翻页落定在首日为 [pageStart] 的页面。月视图保留仍在新网格内的选中日，否则选中新月首日；[landing] 是「今」点击时记下的
-     * 目标日期，落页正是它所在的月份时选中它（跨页动画正常落到今天所在月，或已有滚动恰好停在今天所在月；动画 / 滚动被手势带到
-     * 别的月份——即使那个月的网格溢出格里也有今天——都按普通翻页处理）；时间轴视图没有可见的选中态：页内有今天时选中今天，否则选中页首日。
+     * 目标日期，落页正是「今」要翻到的那一页（`PagerEpoch.pageForMonth(目标)`，末页网格能容纳下一年初的今天）且网格内有它时选中它
+     * （跨页动画正常落到今天所在月，或已有滚动恰好停在今天所在月；动画 / 滚动被手势带到别的月份——即使那个月的网格溢出格里也有今天——
+     * 都按普通翻页处理）；时间轴视图没有可见的选中态：页内有今天时选中今天，否则选中页首日。
      */
     fun settledOn(pageStart: LocalDate, today: LocalDate, landing: LocalDate? = null): CalendarUiState {
         val selected = if (mode == CalendarViewMode.MONTH) {
             val weeks = MonthGrid.cells(YearMonth.from(pageStart), weekStartDay())
             val grid = weeks.first().first()..weeks.last().last()
-            landing?.takeIf { YearMonth.from(it) == YearMonth.from(pageStart) } ?: selectedDate.takeIf { it in grid } ?: pageStart
+            landing?.takeIf { it in grid && PagerEpoch.pageForMonth(it) == PagerEpoch.pageForMonth(pageStart) }
+                ?: selectedDate.takeIf { it in grid } ?: pageStart
         } else {
             datesFor(pageStart, mode, weekStartDay()).firstOrNull { it == today } ?: pageStart
         }

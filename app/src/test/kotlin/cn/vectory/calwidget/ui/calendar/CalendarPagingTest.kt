@@ -464,6 +464,13 @@ class CalendarPagingTest {
         assertReturnToToday(carried, shown = false, todayDate = june)
         // 滚动被带到别的月份：即使那个月的溢出格里有目标日期，也按普通翻页处理（12 月周一起的网格首格是 11-30）。
         assertEquals(LocalDate.of(2026, 12, 1), month(selected = LocalDate.of(2026, 10, 15)).settledOn(LocalDate.of(2026, 12, 1), today, landing = LocalDate.of(2026, 11, 30)).selectedDate)
+        // 末页：今天在下一年初（2064-01-03），「今」只能翻到 2063-12 的网格，落页不是今天所在的月份但正是目标页，且网格内有今天 → 选中今天。
+        val newYear = LocalDate.of(2064, 1, 3)
+        val lastPage = month(selected = LocalDate.of(2063, 11, 15), displayed = YearMonth.of(2063, 11))
+            .settledOn(LocalDate.of(2063, 12, 1), today = newYear, landing = newYear)
+        assertEquals(newYear, lastPage.selectedDate)
+        assertEquals(LocalDate.of(2063, 12, 1), lastPage.anchorDate)
+        assertReturnToToday(lastPage, shown = false, todayDate = newYear)
     }
 
     @Test
