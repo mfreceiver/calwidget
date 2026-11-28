@@ -6,6 +6,7 @@ import cn.vectory.calwidget.ui.calendar.CalendarViewMode.DAY
 import cn.vectory.calwidget.ui.calendar.CalendarViewMode.MONTH
 import cn.vectory.calwidget.ui.calendar.CalendarViewMode.THREE_DAY
 import cn.vectory.calwidget.ui.calendar.CalendarViewMode.WEEK
+import cn.vectory.calwidget.ui.calendar.PagerIdentity
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
@@ -208,8 +209,13 @@ class CalendarPagingTest {
         val modes = listOf(DAY, THREE_DAY, WEEK, MONTH)
         for (from in modes) {
             for (to in modes) {
-                val onToday = CalendarUiState(mode = from, anchorDate = today, selectedDate = today, weekStart = WeekStart.SUNDAY)
-                    .switchedTo(to)
+                val base = CalendarUiState(mode = from, anchorDate = today, selectedDate = today, weekStart = WeekStart.SUNDAY)
+                if (to == from) {
+                    // 重选当前视图不重新定位：状态原样返回，也不换 Pager 代次。
+                    assertSame(base, base.switchedTo(to))
+                    continue
+                }
+                val onToday = base.switchedTo(to)
                 onToday.assertAnchoredOnSelected()
                 assertReturnToToday(onToday, shown = false)
 
@@ -321,12 +327,13 @@ class CalendarPagingTest {
         assertEquals(today, back.selectedDate)
         back.assertAnchoredOnSelected()
         assertReturnToToday(back, shown = false)
-        assertEquals(state, back.withWeekStart(monday))
+        assertEquals(state, back.withWeekStart(monday).copy(pagerGeneration = state.pagerGeneration))
         val unchanged = week(nextMonday, nextMonday)
         assertSame(unchanged, unchanged.withWeekStart(monday))
 
         // 三日页 [11-26, 11-28] 选中的是页末的今天：分页与周首日无关，页不动。
-        assertEquals(threeDay(today.minusDays(2), today), threeDay(today.minusDays(2), today).withWeekStart(sunday).copy(weekStart = monday))
+        val threeDayPage = threeDay(today.minusDays(2), today)
+        assertEquals(threeDayPage, threeDayPage.withWeekStart(sunday).copy(weekStart = monday, pagerGeneration = threeDayPage.pagerGeneration))
         // 不含今天的周页（选中页首 11-30）改周日开周：停到它所在的 11-29 周，「今」仍显示。
         val away = week(nextMonday, nextMonday).withWeekStart(sunday)
         assertEquals(nextMonday.minusDays(1), away.anchorDate)
@@ -399,5 +406,34 @@ class CalendarPagingTest {
         // 周视图：分页边界对齐周首日，与锚点无关。
         val sundayWeek = TimelinePaging.of(WEEK, today, DayOfWeek.SUNDAY)
         assertEquals(thisMonday.minusDays(1), sundayWeek.startOf(today))
+    }
+
+    @Test
+    fun reselectingTheCurrentViewKeepsThePage() {
+        val state = month(selected = LocalDate.of(2026, 12, 6), displayed = YearMonth.of(2026, 11))
+        assertSame(state, state.switchedTo(MONTH))
+        assertEquals(0, state.pagerGeneration)
+        assertSame(state, state.withWeekStart(WeekStart.MONDAY))
+    }
+
+    @Test
+    fun switchingTheViewOrTheWeekStartRetiresTheOldPagerCallbacks() {
+        val month = month()
+        val current = PagerIdentity(MONTH, WeekStart.MONDAY, month.pagerGeneration)
+        assertTrue(month.acceptsCallbacksFrom(current))
+
+        val week = month.switchedTo(WEEK)
+        assertFalse(week.acceptsCallbacksFrom(current))
+        assertTrue(week.acceptsCallbacksFrom(PagerIdentity(WEEK, WeekStart.MONDAY, week.pagerGeneration)))
+        // 落页与翻页不改代次：挂载中的 Pager 回调始终有效。
+        assertTrue(week.settledOn(week.anchorDate, today).acceptsCallbacksFrom(PagerIdentity(WEEK, WeekStart.MONDAY, week.pagerGeneration)))
+
+        // 同一帧内把周首日改过去又改回：键里的模式与周首日都没变，靠代次区分新旧 Pager。
+        val back = week.withWeekStart(WeekStart.SUNDAY).withWeekStart(WeekStart.MONDAY)
+        assertEquals(WeekStart.MONDAY, back.weekStart)
+        assertEquals(week.pagerGeneration + 2, back.pagerGeneration)
+        assertFalse(back.acceptsCallbacksFrom(current))
+        assertFalse(back.acceptsCallbacksFrom(PagerIdentity(WEEK, WeekStart.MONDAY, week.pagerGeneration)))
+        assertTrue(back.acceptsCallbacksFrom(PagerIdentity(WEEK, WeekStart.MONDAY, back.pagerGeneration)))
     }
 }

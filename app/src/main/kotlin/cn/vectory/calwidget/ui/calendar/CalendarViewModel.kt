@@ -42,8 +42,11 @@ enum class CalendarViewMode(val label: String, val days: Int) {
     MONTH("月", 0),
 }
 
-/** 发出翻页落定回调的 Pager 的身份：建立时的视图与周首日。 */
-internal data class PagerIdentity(val mode: CalendarViewMode, val weekStart: WeekStart)
+/**
+ * 发出翻页 / 选中回调的 Pager 的身份：建立时的视图、周首日与代次。ViewModel 在同一临界区内核对，
+ * 切换视图、改周首日（含同帧内改回原值）后旧 Pager 仍可能到达的回调一律丢弃。
+ */
+internal data class PagerIdentity(val mode: CalendarViewMode, val weekStart: WeekStart, val generation: Int)
 
 /** 日历页数据状态。[window] 为当前已加载的日期区间（含翻页余量），[items] 为该区间内的实例。 */
 data class CalendarUiState(
@@ -52,6 +55,8 @@ data class CalendarUiState(
     val anchorDate: LocalDate = LocalDate.now(),
     val selectedDate: LocalDate = LocalDate.now(),
     val weekStart: WeekStart = WeekStart.MONDAY,
+    /** Pager 代次：每次实际切换视图或改周首日加一。参与 Pager 的组合键与回调校验。 */
+    val pagerGeneration: Int = 0,
     val showLunar: Boolean = true,
     val calendars: List<Calendar> = emptyList(),
     val items: List<EventSchedule.Scheduled> = emptyList(),
@@ -64,6 +69,10 @@ data class CalendarUiState(
     fun calendarById(id: String): Calendar? = calendars.firstOrNull { it.id == id }
 
     fun weekStartDay(): DayOfWeek = weekStart.dayOfWeek()
+
+    /** 回调是否来自当前组合中的那一代 Pager。 */
+    internal fun acceptsCallbacksFrom(page: PagerIdentity): Boolean =
+        page.mode == mode && page.weekStart == weekStart && page.generation == pagerGeneration
 
     /** 当前视图所覆盖的日期（时间线视图）；月视图为当月 1 日。 */
     fun timelineDates(): List<LocalDate> = datesFor(anchorDate, mode, weekStartDay())
@@ -86,7 +95,9 @@ data class CalendarUiState(
      * 切换到 [mode]：新视图以选中日为锚点，首屏页包含选中日；
      * 选中日超出 [mode] 的可翻页范围时夹到范围内最近的日期，保证标题与首屏一致。
      */
-    fun switchedTo(mode: CalendarViewMode): CalendarUiState = anchoredOn(mode, selectedDate)
+    /** 切换到 [mode]：以选中日为锚点落到包含它的页面。模式不变时不动（重选当前视图不重新定位）。 */
+    fun switchedTo(mode: CalendarViewMode): CalendarUiState =
+        if (mode == this.mode) this else anchoredOn(mode, selectedDate).copy(pagerGeneration = pagerGeneration + 1)
 
     /** 定位到 [date] 并选中它（外部跳转入口）：锚点取它所在页的首日，超出可翻页范围时同样夹到范围内最近的日期。 */
     fun showingDate(date: LocalDate): CalendarUiState = anchoredOn(mode, date)
@@ -113,7 +124,7 @@ data class CalendarUiState(
      */
     fun withWeekStart(weekStart: WeekStart): CalendarUiState {
         if (weekStart == this.weekStart) return this
-        val next = copy(weekStart = weekStart)
+        val next = copy(weekStart = weekStart, pagerGeneration = pagerGeneration + 1)
         val page = if (mode == CalendarViewMode.MONTH) {
             val weeks = MonthGrid.cells(YearMonth.from(anchorDate), next.weekStartDay())
             listOf(weeks.first().first(), weeks.last().last())
@@ -123,7 +134,7 @@ data class CalendarUiState(
             datesFor(paging.dateFor(paging.pageFor(anchorDate)), mode, next.weekStartDay())
         }
         return when {
-            selectedDate !in page.first()..page.last() -> next.switchedTo(mode)
+            selectedDate !in page.first()..page.last() -> next.anchoredOn(mode, next.selectedDate)
             mode == CalendarViewMode.MONTH -> next
             else -> next.copy(anchorDate = page.first())
         }
@@ -226,11 +237,11 @@ class CalendarViewModel @Inject constructor(
 
     fun goToToday() = showDate(LocalDate.now(zone))
 
-    /** 翻页落定：新的窗口首日。[page] 是发出回调的 Pager 建立时的身份；切换视图 / 改周首日的同一帧内仍可能到达的过期回调丢弃。 */
+    /** 翻页落定：新的窗口首日。[page] 是发出回调的 Pager 建立时的身份；切换视图 / 改周首日（含同帧内改回原值）后旧 Pager 的过期回调丢弃。 */
     internal fun onPageSettled(page: PagerIdentity, date: LocalDate) {
         var applied = false
         _state.update {
-            if (it.mode == page.mode && it.weekStart == page.weekStart) {
+            if (it.acceptsCallbacksFrom(page)) {
                 applied = true
                 it.settledOn(date, LocalDate.now(zone))
             } else {
@@ -240,9 +251,11 @@ class CalendarViewModel @Inject constructor(
         if (applied) reload()
     }
 
-    /** 月历格选中；只接受当前仍为月视图时的回调（「今」动画被切换视图打断后的补救选中会晚到）。 */
-    fun selectMonthDate(date: LocalDate) {
-        _state.update { if (it.mode == CalendarViewMode.MONTH) it.copy(selectedDate = date) else it }
+    /** 月历格选中（含「今」动画被打断后的补救选中）；只接受仍挂载的那一代月 Pager 的回调，迟到的回调丢弃。 */
+    internal fun selectMonthDate(page: PagerIdentity, date: LocalDate) {
+        _state.update {
+            if (it.acceptsCallbacksFrom(page) && it.mode == CalendarViewMode.MONTH) it.copy(selectedDate = date) else it
+        }
     }
 
     /** 跳转到指定日期（例如从「今天」或外部 deep link）。 */

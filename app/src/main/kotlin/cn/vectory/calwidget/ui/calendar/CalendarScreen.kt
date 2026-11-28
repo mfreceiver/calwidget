@@ -96,12 +96,7 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
             onCreateAt = { date, time -> quickCreate.open(QuickCreateRequest(date.toString(), time.toString(), null)) },
         )
     }
-    val monthCallbacks = remember(actions) {
-        MonthCallbacks(
-            onSelect = vm::selectMonthDate,
-            onOpenDetail = { id, occ -> detail = id to occ },
-        )
-    }
+    val openDetail: (String, Long?) -> Unit = remember(actions) { { id, occ -> detail = id to occ } }
     val topBar = TopBarCallbacks(
         onMode = vm::setMode,
         onSyncTap = {
@@ -199,9 +194,12 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
         },
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
-            key(state.mode, state.weekStart) {
-                // 落页回调带上 Pager 的身份：切换视图 / 改周首日的同一帧内，旧 Pager 仍可能落页。
-                val pager = PagerIdentity(state.mode, state.weekStart)
+            key(state.mode, state.weekStart, state.pagerGeneration) {
+                // 落页与选中回调带上 Pager 的身份：切换视图 / 改周首日的同一帧内，旧 Pager 仍可能落页或补选。
+                val pager = PagerIdentity(state.mode, state.weekStart, state.pagerGeneration)
+                val monthCallbacks = remember(openDetail, pager) {
+                    MonthCallbacks(onSelect = { date -> vm.selectMonthDate(pager, date) }, onOpenDetail = openDetail)
+                }
                 if (state.mode == CalendarViewMode.MONTH) {
                     MonthPager(
                         state = state, zone = zone, jump = jump, onJumpConsumed = { jump = null },

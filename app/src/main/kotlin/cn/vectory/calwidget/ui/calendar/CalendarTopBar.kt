@@ -59,7 +59,6 @@ import androidx.compose.ui.unit.sp
 import cn.vectory.calwidget.ui.common.EventText
 import cn.vectory.calwidget.ui.theme.CalWidgetColors
 import java.time.LocalDate
-import java.time.YearMonth
 import java.time.ZoneId
 
 /** 顶栏动作由日历页处理。 */
@@ -164,7 +163,8 @@ internal fun shouldShowReturnToToday(
     dates: List<LocalDate>,
     today: LocalDate,
 ): Boolean = when (mode) {
-    CalendarViewMode.MONTH -> selectedDate != today || YearMonth.from(anchorDate) != YearMonth.from(today)
+    // 月视图按可翻到的月页比较：末页网格里能显示并选中下一年度（翻不到）的今天时，无需再显示「今」。
+    CalendarViewMode.MONTH -> selectedDate != today || PagerEpoch.pageForMonth(anchorDate) != PagerEpoch.pageForMonth(today)
     CalendarViewMode.WEEK, CalendarViewMode.THREE_DAY, CalendarViewMode.DAY -> today !in dates
 }
 

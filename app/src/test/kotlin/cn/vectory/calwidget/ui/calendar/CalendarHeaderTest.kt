@@ -63,6 +63,10 @@ class CalendarHeaderTest {
         assertFalse(shouldShowReturnToToday(CalendarViewMode.MONTH, today.withDayOfMonth(1), today, listOf(today), today))
         assertTrue(shouldShowReturnToToday(CalendarViewMode.MONTH, today.withDayOfMonth(1), today.minusDays(1), listOf(today), today))
         assertTrue(shouldShowReturnToToday(CalendarViewMode.MONTH, today.plusMonths(1).withDayOfMonth(1), today, listOf(today), today))
+        // 月页止于 2063-12：末页网格能显示并选中下一年（翻不到）的今天时，不再显示「今」。
+        val nextYearToday = LocalDate.of(2064, 1, 3)
+        assertFalse(shouldShowReturnToToday(CalendarViewMode.MONTH, LocalDate.of(2063, 12, 1), nextYearToday, listOf(nextYearToday), nextYearToday))
+        assertTrue(shouldShowReturnToToday(CalendarViewMode.MONTH, LocalDate.of(2063, 11, 1), nextYearToday, listOf(nextYearToday), nextYearToday))
 
         val dayDates = listOf(today)
         assertFalse(shouldShowReturnToToday(CalendarViewMode.DAY, today, today, dayDates, today))
