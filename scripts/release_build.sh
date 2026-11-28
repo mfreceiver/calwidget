@@ -84,6 +84,7 @@ TX_COMMIT=""          # 本次创建的基线 commit OID
 TX_COMMIT_PARENT=""
 TX_TAG=""             # 本次创建的 tag 名
 TX_TAG_OBJ=""         # 本次创建的 annotated tag 对象 OID
+TX_TAG_COMMIT=""      # tag 指向的 commit OID（--publish 与 --publish-only 共用）
 TX_ACTIVE=0
 
 rollback_partial_tx() {
@@ -431,6 +432,7 @@ git tag -a "$TAG_NAME" -m "$NOTES
 $PROVENANCE" "$TX_COMMIT" || { TX_TAG=""; fail "annotated tag 创建失败"; }
 TX_TAG_OBJ=$(git rev-parse "refs/tags/$TAG_NAME")
 [[ "$(git rev-parse "$TAG_NAME^{commit}")" == "$TX_COMMIT" ]] || fail "tag 未指向基线 commit"
+TX_TAG_COMMIT="$TX_COMMIT"
 git cat-file -p "$TX_TAG_OBJ" | grep -q 'CalWidget-Release-Provenance-V1' || fail "tag 注释缺少来源证明块"
 # 闭窗前复核归档身份/字节与 SHA256SUMS
 ( cd "$RELEASE_DIR" && sha256sum -c --quiet SHA256SUMS ) || fail "SHA256SUMS 复核失败"
