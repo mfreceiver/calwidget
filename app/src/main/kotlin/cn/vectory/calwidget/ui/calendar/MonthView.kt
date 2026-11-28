@@ -119,8 +119,10 @@ internal fun MonthPager(
         val page = PagerEpoch.pageForMonth(date)
         var completed = false
         try {
-            if (pagerState.settledPage == page && pagerState.currentPageOffsetFraction == 0f) {
-                // 已在今天所在月（即使手指正按在页上）：没有滚动、不会有落页回调，直接选中今天。
+            if (pagerState.currentPage == page && pagerState.currentPageOffsetFraction == 0f) {
+                // 已经停在今天所在月（即使手指正按在页上、或正在进行的滚动恰好经过它）：与 animateScrollToPage 的提前返回条件完全相同，
+                // 保证只要进入下面的动画分支就一定会开始一次新的滚动（否则目标会被已有滚动的落页错误带走）；这里没有新的滚动、
+                // 不会有属于本次请求的落页回调，直接选中今天且不留目标，之后已有滚动的落页按普通翻页处理。
                 landing = null
                 callbacks.onSelect(date)
             } else {
