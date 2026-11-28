@@ -79,6 +79,7 @@ internal fun MonthPager(
     today: LocalDate,
     jump: LocalDate?,
     onJumpConsumed: () -> Unit,
+    onJumpAbandoned: () -> Unit,
     onSettled: (LocalDate) -> Unit,
     onUserDrag: () -> Unit,
     callbacks: MonthCallbacks,
@@ -111,15 +112,20 @@ internal fun MonthPager(
     LaunchedEffect(jump) {
         val date = jump ?: return@LaunchedEffect
         val page = PagerEpoch.pageForMonth(date)
+        var completed = false
         try {
             if (pagerState.currentPage != page || pagerState.currentPageOffsetFraction != 0f || pagerState.isScrollInProgress) {
                 // 跨页：只负责滑动，选中今天由落页回调完成；被手势接管时按普通翻页处理。
                 pagerState.animateScrollToPage(page, animationSpec = tween(260, easing = FastOutSlowInEasing))
             } else {
-                // 已在今天所在月：没有滚动，不会产生落页回调，直接选中。
+                // 已在今天所在月：没有滚动，不会产生落页回调，直接选中（ViewModel 选中即消费目标）。
                 callbacks.onSelect(date)
             }
+            completed = true
         } finally {
+            // 滑动没走完（手势接管之外的取消：切换视图 / 改周首日使本 Pager 被替换、动画被其他滚动打断）就丢弃「今」目标；
+            // 正常落稳时目标由落页回调消费，这里不能动它。
+            if (!completed) onJumpAbandoned()
             onJumpConsumed()
         }
     }
