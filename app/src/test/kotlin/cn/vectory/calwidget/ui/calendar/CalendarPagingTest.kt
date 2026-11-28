@@ -406,6 +406,56 @@ class CalendarPagingTest {
         assertFalse(monday.copy(anchorDate = LocalDate.of(2024, 2, 1)).isInitial(monday))
         assertFalse(monday.switchedTo(WEEK).isInitial(monday))
         assertTrue(monday.copy(items = emptyList(), loading = true).isInitial(monday))
+        // 设置到达：首次到达且仍是冷启动原样 → 按真实周首日重建并开启新的一代 Pager；之后不再重建，只按周首日重排。
+        val rebuilt = monday.withSettings(WeekStart.SUNDAY, true, newYearsEve, monday, first = true)
+        assertEquals(sunday.anchorDate, rebuilt.anchorDate)
+        assertEquals(newYearsEve, rebuilt.selectedDate)
+        assertEquals(WeekStart.SUNDAY, rebuilt.weekStart)
+        assertEquals(1, rebuilt.pagerGeneration)
+        assertTrue(rebuilt.showLunar) // showLunar 照常写入
+        val backToMonday = rebuilt.withSettings(WeekStart.MONDAY, false, newYearsEve, monday, first = false)
+        assertEquals(WeekStart.MONDAY, backToMonday.weekStart)
+        assertEquals(LocalDate.of(2024, 1, 1), backToMonday.selectedDate) // 周一的 1 月网格装不下 12-31：夹到网格内最近的 01-01，页面仍是 2024-01
+        assertEquals(LocalDate.of(2024, 1, 1), backToMonday.anchorDate)
+        assertEquals(2, backToMonday.pagerGeneration)
+        assertFalse(backToMonday.showLunar)
+        // 用户已点选 01-01（与默认夹取结果相同）后周首日才首次到达：不再是冷启动原样，尊重用户的选择。
+        val userPicked = monday.copy(selectedDate = LocalDate.of(2024, 1, 1), pagerGeneration = 0)
+        // 与初始状态完全相同的状态无法区分；但首次设置到达早于任何用户操作，这里验证非首次到达时绝不重建。
+        val lateChange = userPicked.withSettings(WeekStart.SUNDAY, true, newYearsEve, monday, first = false)
+        assertEquals(LocalDate.of(2024, 1, 1), lateChange.selectedDate)
+        // 设置到达时周首日与当前相同：不重建、不加代次。
+        assertEquals(monday, monday.withSettings(WeekStart.MONDAY, true, newYearsEve, monday, first = true))
+    }
+
+    @Test
+    fun monthCellTapsOutsideTheAnchorMonthGridAreIgnored() {
+        val state = month() // 周一起的 2026-11 网格：10-26 至 12-06
+        val page = PagerIdentity(MONTH, WeekStart.MONDAY, state.pagerGeneration)
+        assertEquals(LocalDate.of(2026, 12, 6), state.selectMonthDate(page, LocalDate.of(2026, 12, 6)).selectedDate)
+        assertEquals(LocalDate.of(2026, 10, 26), state.selectMonthDate(page, LocalDate.of(2026, 10, 26)).selectedDate)
+        // 翻页中途露出的相邻页格子（12-07、10-25）不属于当前页。
+        assertEquals(state, state.selectMonthDate(page, LocalDate.of(2026, 12, 7)))
+        assertEquals(state, state.selectMonthDate(page, LocalDate.of(2026, 10, 25)))
+        // 旧代次 Pager 的回调作废。
+        assertEquals(state, state.selectMonthDate(page.copy(generation = page.generation - 1), LocalDate.of(2026, 11, 10)))
+        assertEquals(state, state.selectMonthDate(PagerIdentity(WEEK, WeekStart.MONDAY, state.pagerGeneration), LocalDate.of(2026, 11, 10)))
+    }
+
+    @Test
+    fun threeDaySwitchKeepsADateThatTheShiftedLastPageStillShows() {
+        // 周视图末页 2064-01-28..02-03 里选中 01-31：固定纪元的三日范围止于 01-30，但以 01-30 为页首的三日末页覆盖 01-30..02-01。
+        val state = week(LocalDate.of(2064, 1, 28), LocalDate.of(2064, 1, 31))
+        assertEquals(LocalDate.of(2064, 2, 3), state.timelineDates().last())
+        val threeDay = state.switchedTo(THREE_DAY)
+        assertEquals(LocalDate.of(2064, 1, 30), threeDay.anchorDate)
+        assertEquals(LocalDate.of(2064, 1, 31), threeDay.selectedDate)
+        assertEquals(listOf(LocalDate.of(2064, 1, 30), LocalDate.of(2064, 1, 31), LocalDate.of(2064, 2, 1)), threeDay.timelineDates())
+        threeDay.assertAnchoredOnSelected()
+        // 更远的日期仍夹到首屏能显示的页首。
+        val beyond = week(LocalDate.of(2064, 1, 28), LocalDate.of(2064, 2, 2)).switchedTo(THREE_DAY)
+        assertEquals(LocalDate.of(2064, 1, 30), beyond.selectedDate)
+        beyond.assertAnchoredOnSelected()
     }
 
     @Test

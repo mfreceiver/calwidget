@@ -113,10 +113,10 @@ internal fun TimelinePager(
     val pageCount = paging.pageCount
 
     val pagerState = rememberPagerState(initialPage = paging.pageFor(state.anchorDate), pageCount = { pageCount })
-    // rememberSaveable 恢复的是离开前保存的页码，锚点可能在离开期间已变（切换视图、进程重建）：
-    // 以锚点为准在首次测量前校正，首帧不会闪现过期的页。只在首次组合时判定一次；之后用户翻页不会再触发。
+    // rememberSaveable 恢复的是离开前保存的页码与偏移，锚点可能在离开期间已变（切换视图、进程重建）：
+    // 以锚点为准在首次测量前校正，翻页中途的偏移也不恢复。只在首次组合时判定一次；之后用户翻页不会再触发。
     val anchorPage = remember { paging.pageFor(state.anchorDate) }
-    val restoredOffAnchor = remember { pagerState.currentPage != anchorPage }
+    val restoredOffAnchor = remember { pagerState.currentPage != anchorPage || pagerState.currentPageOffsetFraction != 0f }
     if (restoredOffAnchor) {
         DisposableEffect(pagerState) {
             if (!pagerState.isScrollInProgress) pagerState.requestScrollToPage(anchorPage)

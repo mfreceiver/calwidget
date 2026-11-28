@@ -37,7 +37,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -60,7 +59,6 @@ import cn.vectory.calwidget.ui.common.CalendarColors
 import cn.vectory.calwidget.ui.common.EventText
 import cn.vectory.calwidget.ui.theme.CalSectionCard
 import cn.vectory.calwidget.ui.theme.CalWidgetColors
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
 import java.time.LocalDate
@@ -85,9 +83,10 @@ internal fun MonthPager(
 ) {
     val initialPage = remember { PagerEpoch.pageForMonth(state.anchorDate) }
     val pagerState = rememberPagerState(initialPage = initialPage, pageCount = { PagerEpoch.MONTH_PAGES })
-    // rememberSaveable 恢复的是离开前保存的页码，锚点可能在离开期间已变（改周首日后重新定位、切换视图、进程重建）：
-    // 以锚点为准在首次测量前校正，首帧不会闪现过期的页。只在首次组合时判定一次；之后用户翻页不会再触发。
-    val restoredOffAnchor = remember { pagerState.currentPage != initialPage }
+    // rememberSaveable 恢复的是离开前保存的页码与偏移，锚点可能在离开期间已变（改周首日后重新定位、切换视图、进程重建）：
+    // 以锚点为准在首次测量前校正，翻页中途的偏移也不恢复，首帧不会闪现过期的页或露出相邻页的格子。
+    // 只在首次组合时判定一次；之后用户翻页不会再触发。
+    val restoredOffAnchor = remember { pagerState.currentPage != initialPage || pagerState.currentPageOffsetFraction != 0f }
     if (restoredOffAnchor) {
         DisposableEffect(pagerState) {
             if (!pagerState.isScrollInProgress) pagerState.requestScrollToPage(initialPage)
@@ -95,17 +94,11 @@ internal fun MonthPager(
         }
     }
     val weekStart = state.weekStartDay()
-    // 「今」动画被手势打断时留下的待选中日期：等滚动落定，落在它所在月才选中，落回原月则丢弃。
-    var pendingSelect by remember { mutableStateOf<LocalDate?>(null) }
     LaunchedEffect(pagerState) {
-        // 每次滚动结束（动画或手势）都上报落页，页码没变也上报：被打断的「今」才能按最终落页纠正选中日。
+        // 每次滚动结束（动画或手势）都上报落页，页码没变也上报：「今」点击即选中今天，页面滑到今天所在月，
+        // 被手势接管后按最终落页由 ViewModel 纠正选中日（落回原月时选中日必须回到该月网格内）。
         snapshotFlow { pagerState.isScrollInProgress }.drop(1).filter { !it }.collect {
-            val page = pagerState.settledPage
-            pendingSelect?.let { date ->
-                pendingSelect = null
-                if (PagerEpoch.pageForMonth(date) == page) callbacks.onSelect(date)
-            }
-            onSettled(PagerEpoch.monthFor(page))
+            onSettled(PagerEpoch.monthFor(pagerState.settledPage))
         }
     }
     LaunchedEffect(jump) {
@@ -115,13 +108,6 @@ internal fun MonthPager(
             if (pagerState.currentPage != page || pagerState.currentPageOffsetFraction != 0f || pagerState.isScrollInProgress) {
                 pagerState.animateScrollToPage(page, animationSpec = tween(260, easing = FastOutSlowInEasing))
             }
-            if (!pagerState.isScrollInProgress && pagerState.settledPage == page) {
-                callbacks.onSelect(date)
-            }
-        } catch (e: CancellationException) {
-            // 手势打断时若已越过目标页中线，只记下今天；滚动落定在目标月才由落页监听选中，落回原月则丢弃。
-            if (pagerState.currentPage == page) pendingSelect = date
-            throw e
         } finally {
             onJumpConsumed()
         }
