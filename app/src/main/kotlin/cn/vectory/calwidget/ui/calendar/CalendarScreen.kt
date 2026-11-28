@@ -5,18 +5,14 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material3.FloatingActionButton
@@ -35,7 +31,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -46,7 +41,6 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import cn.vectory.calwidget.ui.common.EventText
 import cn.vectory.calwidget.ui.detail.EventDetailSheet
-import cn.vectory.calwidget.ui.theme.CalWidgetColors
 import kotlinx.coroutines.delay
 import java.time.LocalDate
 import java.time.LocalTime
@@ -138,34 +132,26 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
                     enter = fadeIn() + scaleIn(initialScale = 0.8f),
                     exit = fadeOut() + scaleOut(targetScale = 0.8f),
                 ) {
-                    val primary = MaterialTheme.colorScheme.primary
-                    val frame = RoundedCornerShape(5.dp)
                     SmallFloatingActionButton(
                         onClick = {
                             val target = LocalDate.now(zone)
                             if (state.mode == CalendarViewMode.MONTH) vm.selectDate(target)
                             jump = target
                         },
-                        shape = RoundedCornerShape(14.dp),
-                        containerColor = CalWidgetColors.cardContainer,
-                        contentColor = primary,
+                        shape = CircleShape,
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
                         elevation = FloatingActionButtonDefaults.elevation(defaultElevation = 3.dp),
-                        modifier = Modifier.semantics { contentDescription = "回到今天，${EventText.monthDay(today)}" },
+                        modifier = Modifier
+                            .size(44.dp)
+                            .semantics { contentDescription = "回到今天，${EventText.monthDay(today)}" },
                     ) {
-                        Box(
-                            Modifier.size(22.dp).clip(frame).border(1.25.dp, primary, frame).clearAndSetSemantics { },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Box(Modifier.align(Alignment.TopCenter).padding(top = 4.dp).width(12.dp).height(1.dp).background(primary))
-                            Text(
-                                today.dayOfMonth.toString(),
-                                modifier = Modifier.padding(top = 3.dp),
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = primary,
-                                maxLines = 1,
-                            )
-                        }
+                        Text(
+                            "今",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.clearAndSetSemantics { },
+                        )
                     }
                 }
                 FloatingActionButton(
@@ -177,7 +163,7 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
                         }
                         actions.onOpenQuickCreate(date, null)
                     },
-                    shape = RoundedCornerShape(16.dp),
+                    shape = CircleShape,
                     containerColor = MaterialTheme.colorScheme.primaryContainer,
                     contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
                 ) {

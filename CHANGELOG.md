@@ -9,6 +9,24 @@
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-11-28
+
+日历四视图视觉整合、悬浮冻结全天条、三日与单日完整农历月日、圆形「今」悬浮按钮，以及桌面挂件聚焦 2×2 / 4×2 规格与 4×2 完整日期显示。
+
+### Added
+- **完整农历月日与初一标识**：`LunarLabels` 与 `Lunar` 新增 `monthDayLabel` 与 `isFirstDay`（输出「十月二十」「冬月初一」「闰二月初三」等完整农历月日，并支持初一轻强调）。
+- **4×2 宽卡完整日期投影**：`WidgetRow` 新增 `dateText` 与 `WidgetAgendaProjector.wideDateLabel`，在未来 7 天窗口内格式化为「今天」「明天」及具体日期 `M月d日`。
+- **单元测试扩充**：在 `QuickCreateInputsTest`、`ProjectionsTest` 与 `AgendaWidgetTest` 补充完整农历月日、4×2 7 天窗口边界日期与 2×2 / 4×2 挂件规格断言。
+
+### Changed
+- **圆形「今」与 `+` 悬浮按钮整合**：全部四视图的按需「回到今天」`SmallFloatingActionButton` 统一为圆形「今」图标按钮，与下方圆形 `+` `FloatingActionButton` 风格协调一致。
+- **单日 / 三天 / 周时间轴卡片化与表头整合**：时间轴视图统一嵌入 `CalSectionCard` 圆角卡片（对齐月视图表面层级与圆角高亮胶囊语言）；三日视图开启农历时展示完整农历月日（初一主色轻强调），单日顶栏副标题展示完整 `农历XX月XX`。
+- **悬浮冻结全天任务条**：将单日 / 三天 / 周视图的全天与跨日任务从顶栏剥离为独立 `FloatingAllDayOverlay` 悬浮冻结浮层（与日期表头及时间列对齐，通过 `onSizeChanged` 动态预留顶部净空避免遮挡零点日程，超过 3 行支持点击展开/收起）。
+- **4×2 宽卡完整日期胶囊**：4×2 宽卡事件行显示完整日期胶囊（「今天」主色轻强调、「明天」与后续具体日期 `M月d日`，最多覆盖 7 天），2×2 保留 `+N` 紧凑角标；同步更新 `REQUIREMENTS.md`、`DESIGN.md` 与 `TODO.md`。
+
+### Removed
+- **移除 2×3 桌面挂件与孤立旧文件**：移除 `Widget2x3Receiver`、`AgendaWidget.Variant.LARGE` / `AgendaWidget.LARGE`、`widget_label_2x3`、`calwidget_2x3_info.xml` 以及未编译的重复旧路径文件 `app/src/main/cn/vectory/calwidget/widget/AgendaWidget.kt`。
+
 ## [0.3.0] - 2026-11-28
 
 桌面挂件与全应用交互体验整体升级：新增 4×2 宽卡挂件与纯净白底卡片、事件行标题前置与 `+N` 天数偏移角标、主视图按需「回到今天」悬浮按钮与月历整格矩形高亮、单行化完整编辑器与无边框备注，以及设置首页脱敏和账户密码留空保密改造。

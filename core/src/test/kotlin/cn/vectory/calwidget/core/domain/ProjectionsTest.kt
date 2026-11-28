@@ -134,6 +134,7 @@ class WidgetAgendaProjectorTest {
         assertEquals(listOf("14:30", "+1 全天", "+1 09:30", "+2 10:00"), r.rows.map { it.timeLabel })
         assertEquals(listOf(0, 1, 1, 2), r.rows.map { it.dayOffsetDays })
         assertEquals(listOf("14:30", "全天", "09:30", "10:00"), r.rows.map { it.timeText })
+        assertEquals(listOf("今天", "明天", "明天", "11月29日"), r.rows.map { it.dateText })
         assertEquals("11月27日 周五", r.dateLabel)
     }
 
@@ -150,6 +151,7 @@ class WidgetAgendaProjectorTest {
         assertEquals(listOf(0, 0), r.rows.map { it.dayOffsetDays })
         assertEquals(listOf("全天", "进行中"), r.rows.map { it.timeText })
         assertEquals(listOf("全天", "进行中"), r.rows.map { it.timeLabel })
+        assertEquals(listOf("今天", "今天"), r.rows.map { it.dateText })
         assertTrue(r.rows.all { it.ongoing })
     }
 
@@ -182,6 +184,16 @@ class WidgetAgendaProjectorTest {
         val lastMinute = timed(at(2026, 12, 3, 23, 0), at(2026, 12, 4, 0, 0))
         val r = WidgetAgendaProjector.project(now, ZONE, listOf(item("out", "x", justOutside), item("in", "y", lastMinute)), 5)
         assertEquals(listOf("in"), r.rows.map { it.eventId })
+        assertEquals(6, r.rows[0].dayOffsetDays)
+        assertEquals("12月3日", r.rows[0].dateText)
+    }
+
+    @Test
+    fun `4x2宽卡完整日期标签覆盖今天明天与跨月跨年具体日期`() {
+        assertEquals("今天", WidgetAgendaProjector.wideDateLabel(0, LocalDate.of(2026, 12, 31)))
+        assertEquals("明天", WidgetAgendaProjector.wideDateLabel(1, LocalDate.of(2027, 1, 1)))
+        assertEquals("1月2日", WidgetAgendaProjector.wideDateLabel(2, LocalDate.of(2027, 1, 2)))
+        assertEquals("1月6日", WidgetAgendaProjector.wideDateLabel(6, LocalDate.of(2027, 1, 6)))
     }
 
     @Test

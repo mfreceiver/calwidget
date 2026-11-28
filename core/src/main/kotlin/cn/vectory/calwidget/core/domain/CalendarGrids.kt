@@ -42,4 +42,12 @@ object LunarLabels {
         if (day == 1) return (if (isLeapMonth) "闰" else "") + MONTH_NAMES[month - 1]
         return DAY_NAMES[day - 1]
     }
+
+    /** 完整农历月日（如「十月二十」「冬月初一」「闰二月初三」），用于三日/单日标题。 */
+    fun monthDayLabel(month: Int, isLeapMonth: Boolean, day: Int): String {
+        require(month in 1..12) { "农历月份须在 1..12: $month" }
+        require(day in 1..30) { "农历日须在 1..30: $day" }
+        val monthPrefix = (if (isLeapMonth) "闰" else "") + MONTH_NAMES[month - 1]
+        return monthPrefix + DAY_NAMES[day - 1]
+    }
 }

@@ -5,22 +5,22 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Test
 
-/** 固定条数按高度分档（REQUIREMENTS §5：2×2 / 4×2 → 3–4，2×3 → 6–7）。 */
+/** 固定条数按高度分档（REQUIREMENTS §5：2×2 / 4×2 默认 3–4 条，纵向拉伸可扩展至 6–7 条）。 */
 class AgendaWidgetTest {
     @Test
-    fun `2x2 默认高度展示 3 行`() {
+    fun `2x2 与 4x2 默认高度展示 3 行`() {
         assertEquals(3, maxItemsFor(110.dp))
         assertEquals(3, maxItemsFor(140.dp))
     }
 
     @Test
-    fun `2x2 拉高到 150–180dp 展示 4 行`() {
+    fun `拉伸到 150–180dp 展示 4 行`() {
         assertEquals(4, maxItemsFor(150.dp))
         assertEquals(4, maxItemsFor(180.dp))
     }
 
     @Test
-    fun `2x3 展示 6–7 行`() {
+    fun `继续拉高可扩展至 6–7 行`() {
         assertEquals(6, maxItemsFor(181.dp))
         assertEquals(6, maxItemsFor(220.dp))
         assertEquals(7, maxItemsFor(221.dp))
@@ -29,9 +29,9 @@ class AgendaWidgetTest {
     }
 
     @Test
-    fun `挂件提供 2x2 2x3 与 4x2 三个独立实例`() {
+    fun `挂件提供 2x2 与 4x2 两个独立实例`() {
         assertNotNull(AgendaWidget.SMALL)
-        assertNotNull(AgendaWidget.LARGE)
         assertNotNull(AgendaWidget.WIDE)
+        assertEquals(listOf(AgendaWidget.Variant.SMALL, AgendaWidget.Variant.WIDE), AgendaWidget.Variant.entries)
     }
 }

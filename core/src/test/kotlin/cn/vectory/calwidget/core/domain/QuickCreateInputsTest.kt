@@ -200,4 +200,12 @@ class LunarLabelsTest {
     fun `非法农历日被拒绝`() {
         LunarLabels.dayLabel(1, false, 31)
     }
+
+    @Test
+    fun `完整农历月日保留月份与初一及闰月前缀`() {
+        assertEquals("十月二十", LunarLabels.monthDayLabel(10, false, 20))
+        assertEquals("冬月初一", LunarLabels.monthDayLabel(11, false, 1))
+        assertEquals("闰二月初三", LunarLabels.monthDayLabel(2, true, 3))
+        assertEquals("腊月三十", LunarLabels.monthDayLabel(12, false, 30))
+    }
 }

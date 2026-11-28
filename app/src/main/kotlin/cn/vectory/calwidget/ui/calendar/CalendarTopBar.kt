@@ -130,7 +130,7 @@ internal fun topBarTitle(
     CalendarViewMode.DAY -> {
         val date = dates.first()
         val weekday = EventText.weekday(date)
-        EventText.fullDate(date) to if (showLunar) "$weekday · ${Lunar.label(date, zone)}" else weekday
+        EventText.fullDate(date) to if (showLunar) "$weekday · 农历${Lunar.monthDayLabel(date, zone)}" else weekday
     }
 }
 

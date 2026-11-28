@@ -23,12 +23,6 @@ class Widget2x2Receiver : GlanceAppWidgetReceiver() {
     override val glanceAppWidget = AgendaWidget.SMALL
 }
 
-/** 2×3 挂件接收器。 */
-@AndroidEntryPoint
-class Widget2x3Receiver : GlanceAppWidgetReceiver() {
-    override val glanceAppWidget = AgendaWidget.LARGE
-}
-
 /** 4×2 宽卡挂件接收器。 */
 @AndroidEntryPoint
 class Widget4x2Receiver : GlanceAppWidgetReceiver() {
@@ -43,7 +37,6 @@ object WidgetUpdater {
         val ctx = context.applicationContext
         scope.launch {
             runCatching { AgendaWidget.SMALL.updateAll(ctx) }
-            runCatching { AgendaWidget.LARGE.updateAll(ctx) }
             runCatching { AgendaWidget.WIDE.updateAll(ctx) }
         }
     }

@@ -40,16 +40,17 @@ import androidx.glance.unit.ColorProvider
 
 /**
  * 桌面挂件（REQUIREMENTS §5，DESIGN §8）：Glance 1.1.1，`SizeMode.Responsive` + `LocalSize` 决定固定条数
- * （2×2 / 4×2：3–4，2×3：6–7）。窗口 [今天, 今天+6]，隐藏已结束（进行中强调）。
+ * （2×2 / 4×2 默认 3–4 条，纵向拉伸可扩展至 6–7 条）。窗口 [今天, 今天+6]，隐藏已结束（进行中强调）。
  * 统一纯净白色浅色卡片 / 深灰蓝深色卡片，无壁纸取色染色；
- * 内容 = 表头（日期标签 + 「+」 + 冲突红点）+ 行（色点 + 单行标题 + 右对齐紧凑时间与圆圈天数偏移角标）+ 「+K」。
+ * 内容 = 表头（日期标签 + 「+」 + 冲突红点）+ 行（色点 + 单行标题 + 右对齐日期/偏移与紧凑时间）+ 「+K」。
+ * 4×2 宽卡显示完整日期标签（「今天」「明天」及后续 `M月d日`）；2×2 保留紧凑 `+N` 角标。
  * 行点击 → WidgetEventDetailActivity；「+」 → WidgetQuickCreateActivity；表头/空白 → MainActivity。
  */
 class AgendaWidget private constructor(private val variant: Variant) : GlanceAppWidget() {
 
-    enum class Variant { SMALL, LARGE, WIDE }
+    enum class Variant { SMALL, WIDE }
 
-    /** 候选尺寸：覆盖 2×2 / 2×3 / 4×2 的常见格子与拉伸尺寸，LocalSize 取最接近的一档决定条数。 */
+    /** 候选尺寸：覆盖 2×2 与 4×2 的默认格子及纵向拉伸尺寸，LocalSize 取最接近的一档决定条数。 */
     override val sizeMode: SizeMode = SizeMode.Responsive(
         setOf(
             DpSize(110.dp, 110.dp), DpSize(140.dp, 140.dp), DpSize(180.dp, 150.dp),
@@ -65,15 +66,14 @@ class AgendaWidget private constructor(private val variant: Variant) : GlanceApp
     }
 
     companion object {
-        /** 设计上限：任何尺寸最多展示 7 行（2×3 拉满）。 */
+        /** 设计上限：任意尺寸最多展示 7 行（纵向拉满）。 */
         const val MAX_ITEMS = 7
         val SMALL: AgendaWidget = AgendaWidget(Variant.SMALL)
-        val LARGE: AgendaWidget = AgendaWidget(Variant.LARGE)
         val WIDE: AgendaWidget = AgendaWidget(Variant.WIDE)
     }
 }
 
-/** 按挂件高度决定固定条数：2×2 / 4×2 → 3–4，2×3 → 6–7。 */
+/** 按挂件高度决定固定条数：2×2 / 4×2 默认 3–4 条，纵向拉伸可扩展至 6–7 条。 */
 internal fun maxItemsFor(height: Dp): Int = when {
     height <= 140.dp -> 3
     height <= 180.dp -> 4
@@ -86,6 +86,7 @@ private val TEXT_PRIMARY = DayNight(day = Color(0xFF161B26), night = Color(0xFFE
 private val TEXT_SECONDARY = DayNight(day = Color(0xFF5B6475), night = Color(0xFFAAB4C8))
 private val ACCENT_PRIMARY = DayNight(day = Color(0xFF2F6BFF), night = Color(0xFFA9C5FF))
 private val ADD_BUTTON_BG = DayNight(day = Color(0xFFEEF3FC), night = Color(0xFF232C3D))
+private val TODAY_BADGE_BG = DayNight(day = Color(0xFFEAF1FF), night = Color(0xFF1E3259))
 private val BADGE_BG = DayNight(day = Color(0xFFF0F4FA), night = Color(0xFF252D3D))
 private val BADGE_TEXT = DayNight(day = Color(0xFF4B5568), night = Color(0xFFC2CCE0))
 private val CONFLICT_RED = DayNight(day = Color(0xFFD93025), night = Color(0xFFFF6B60))
@@ -108,6 +109,7 @@ private fun AgendaContent(loaded: WidgetAgendaLoader.Loaded, variant: AgendaWidg
     val rows = loaded.agenda.rows.take(maxItems)
     val overflow = (loaded.totalCount - rows.size).coerceAtLeast(0)
     val openMain = action(Intent(loaded.openMainIntent))
+    val isWide = variant == AgendaWidget.Variant.WIDE
     Column(
         GlanceModifier.fillMaxSize()
             .appWidgetBackground()
@@ -162,7 +164,30 @@ private fun AgendaContent(loaded: WidgetAgendaLoader.Loaded, variant: AgendaWidg
                             maxLines = 1,
                         )
                         Spacer(GlanceModifier.width(6.dp))
-                        if (row.dayOffsetDays > 0) {
+                        if (isWide) {
+                            val dateLabel = row.dateText.ifBlank {
+                                if (row.dayOffsetDays == 0) "今天" else "+${row.dayOffsetDays}"
+                            }
+                            val isTodayRow = row.dayOffsetDays == 0
+                            Box(
+                                GlanceModifier
+                                    .background(if (isTodayRow) TODAY_BADGE_BG else BADGE_BG)
+                                    .cornerRadius(8.dp)
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    dateLabel,
+                                    style = TextStyle(
+                                        color = if (isTodayRow) ACCENT_PRIMARY else BADGE_TEXT,
+                                        fontSize = fs(11f),
+                                        fontWeight = FontWeight.Medium,
+                                    ),
+                                    maxLines = 1,
+                                )
+                            }
+                            Spacer(GlanceModifier.width(5.dp))
+                        } else if (row.dayOffsetDays > 0) {
                             Box(
                                 GlanceModifier
                                     .background(BADGE_BG)

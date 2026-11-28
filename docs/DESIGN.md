@@ -59,7 +59,7 @@ calwidget/
    ├─ reminder/                 # ReminderAlarmScheduler / ReminderReceiver / SnoozeReceiver / BootAndTimeReceiver
    ├─ lunar/                    # ChineseLunarFormatter (android.icu.util.ChineseCalendar)
    ├─ ui/                       # MainActivity / 四视图 / EventDetailSheet / QuickCreateSheet + 数字键盘 / FullEditor / ConflictSheet / Settings
-   └─ widget/                   # CalWidget2x2Receiver / CalWidget2x3Receiver / Glance UI / WidgetQuickCreateActivity / WidgetEventDetailActivity / RerenderScheduler
+   └─ widget/                   # Widget2x2Receiver / Widget4x2Receiver / Glance UI / WidgetQuickCreateActivity / WidgetEventDetailActivity / RerenderScheduler
 ```
 
 依赖方向硬规则：`:app → :core`，`:core` **严禁**引入任何 `android.*` 或 `androidx.*` 类。
@@ -255,10 +255,11 @@ CREATE UNIQUE INDEX uniq_events_cal_href ON events(calendar_id, remote_href) WHE
 
 ### 7.1 Material 3 设计体系与四视图排布
 - **全局 M3 视觉系统**：冷灰蓝多级 Surface 色阶（浅色 `#F6F8FC` 画布 + `#FFFFFF` 分组圆角卡片，深色 `#0F131A` + `#151A24`）、`CalSectionCard`（18dp 圆角 + 0.5dp 描边）、等宽数字排版（`fontFeatureSettings = "tnum"`）、Edge-to-Edge 状态栏/导航栏适配，以及可选 Android 14+ 动态取色（`AppSettings.dynamicColor`）。顶栏与行级动作统一使用图标按钮，表单主提交与对话确认保持文字按钮。
-- **单行顶栏与按需「回到今天」悬浮按钮**：`CalendarTopBar` 收敛为单行 `TopAppBar`：周/三日标题展示 `YYYY年M月` + ISO 全年周数 `第W周`，单日展示完整日期 + 星期与农历；右侧仅保留极简同步图标/胶囊、单按钮视图下拉菜单（`日 / 3日 / 周 / 月`）与设置入口图标。右下角提供 `+` 主 `FloatingActionButton`，仅当今日不在当前视图或月视图未选中今日时，在其正上方显示「回到今天」`SmallFloatingActionButton`。
-- **紧凑月视图与时间轴**：月视图顶部卡片内使用整格圆角矩形填充高亮选中日期（`RoundedCornerShape(10.dp)`，选中今日主色实心、其余选中日主色容器填充+描边），公历与农历紧密组合、周行之间留出清晰间距，释放下方空间给单日卡片清单（全天置顶）。单日视图省略重复日期表头；三天视图采用单行横向表头（星期 + 日期圆标 + 可选农历）；周视图保持两行紧凑表头；全天区统一渲染单行紧凑胶囊；时间轴顶部保留 `10dp` 留白防止首行刻度裁切。
-- **农历副标题**：`ChineseLunarFormatter` 使用 Android 内置 `android.icu.util.ChineseCalendar`（`API 24+` 原生可用，无需第三方农历库或年份查表），规则：
-  - 正月一日等各月「初一」显示农历月名（如 `腊月`、`闰二月`）；其余日期显示农历日名（`初二`…`三十`）；
+- **单行顶栏与按需圆形「今」悬浮按钮**：`CalendarTopBar` 收敛为单行 `TopAppBar`：周/三日标题展示 `YYYY年M月` + ISO 全年周数 `第W周`，单日展示完整日期 + 星期与完整农历月日（`Lunar.monthDayLabel`）；右侧仅保留极简同步图标/胶囊、单按钮视图下拉菜单（`日 / 3日 / 周 / 月`）与设置入口图标。右下角提供圆形 `+` 主 `FloatingActionButton`，仅当今日不在当前视图或月视图未选中今日时，在其正上方显示圆形「今」`SmallFloatingActionButton`。
+- **统一日历卡片与悬浮冻结全天条**：月视图与单日/三天/周时间轴视图均承载在 `CalSectionCard` 圆角卡片内，共享选中日高亮胶囊与 `CalInsetDivider`。月视图顶部卡片内选中日期采用整格圆角矩形填充（`RoundedCornerShape(10.dp)`，选中今日为主色实心、其余选中日为主色容器填充+描边）；三天视图采用圆角胶囊表头（公历日 + 完整星期 + 可选完整农历月日，`Lunar.isFirstDay` 轻强调初一）；周视图采用两行圆角胶囊表头（单字星期 + 公历日）；单日视图省略重复表头。时间轴存在全天/跨日事件时，使用 `FloatingAllDayOverlay` 独立悬浮冻结在 24h 网格顶部（与日期表头及时间列像素级对齐，时间轴顶部通过 `onSizeChanged` 动态预留 `topClearanceDp` 净空防止零点事件被遮挡，超过 3 行支持点击展开/收起）。
+- **农历副标题**：`Lunar` 基于 Android 内置 `android.icu.util.ChineseCalendar`（`API 24+` 原生可用，无需第三方农历库或年份查表），`LunarLabels` 置于 `:core` 负责可单测文本规则：
+  - `dayLabel`：月视图格内各月「初一」显示农历月名（如 `腊月`、`闰二月`），其余日期显示农历日名（`初二`…`三十`）；
+  - `monthDayLabel`：单日顶栏与三天表头展示完整农历月日（如 `十月二十`、`冬月初一`、`闰二月初三`）；
   - 单日/三天/月视图受设置项「显示农历」控制，周视图保持两行紧凑。
 
 ### 7.2 快捷创建（Calvetica 风格内嵌拨盘）与完整编辑
@@ -293,13 +294,11 @@ CREATE UNIQUE INDEX uniq_events_cal_href ON events(calendar_id, remote_href) WHE
 
 ---
 
-## 8. Jetpack Glance 桌面挂件（2×2、2×3 & 4×2）
+## 8. Jetpack Glance 桌面挂件（2×2 & 4×2）
 
 ### 8.1 AppWidgetProvider 配置
 - `Widget2x2Receiver`（`res/xml/calwidget_2x2_info.xml`）：
   - `targetCellWidth="2"`, `targetCellHeight="2"`, `minWidth="110dp"`, `minHeight="110dp"`, `minResizeWidth="110dp"`, `minResizeHeight="110dp"`, `resizeMode="horizontal|vertical"`, `updatePeriodMillis="0"`, `widgetCategory="home_screen"`
-- `Widget2x3Receiver`（`res/xml/calwidget_2x3_info.xml`）：
-  - `targetCellWidth="2"`, `targetCellHeight="3"`, `minWidth="110dp"`, `minHeight="180dp"`, `minResizeWidth="110dp"`, `minResizeHeight="150dp"`, `resizeMode="horizontal|vertical"`, `updatePeriodMillis="0"`, `widgetCategory="home_screen"`
 - `Widget4x2Receiver`（`res/xml/calwidget_4x2_info.xml`）：
   - `targetCellWidth="4"`, `targetCellHeight="2"`, `minWidth="250dp"`, `minHeight="110dp"`, `minResizeWidth="180dp"`, `minResizeHeight="110dp"`, `resizeMode="horizontal|vertical"`, `updatePeriodMillis="0"`, `widgetCategory="home_screen"`
 
@@ -308,11 +307,13 @@ CREATE UNIQUE INDEX uniq_events_cal_href ON events(calendar_id, remote_href) WHE
 - 窗口：`[today 00:00, today + 7 days 00:00)`（最多未来 7 天）。
 - 过滤：排除 `end <= now` 的已结束事件（定时与全天均按各自精确边界判定）。
 - 排序：按发生日期升序 → 全天置顶 → 定时按开始时间升序。
-- **纯净底色与标题前置行排布**：
+- **纯净底色与双规格行排布**：
   - 挂件卡片固定采用 `DayNight(day = #FFFFFF, night = #151A24)` 净白 / 深灰蓝底色（`widget_loading.xml` 占位同步），关闭系统壁纸取色染色；
-  - `WidgetRow` 拆出 `dayOffsetDays: Int` 与 `timeText: String`：事件行统一为「色点 + **单行标题（`defaultWeight()`）** + 右侧可选圆角偏移角标 `+N` + 时间/状态文案（`HH:mm` / `全天` / `进行中`）」。
+  - `WidgetRow` 拆出 `dayOffsetDays: Int`、`timeText: String` 与 `dateText: String`（由 `WidgetAgendaProjector.wideDateLabel` 生成：`今天`、`明天` 或具体日期 `M月d日`）；
+  - **2×2（`Variant.SMALL`）**：色点 + 单行标题 + 可选 `+N` 偏移角标 + `timeText`（`HH:mm` / `全天` / `进行中`）；
+  - **4×2（`Variant.WIDE`）**：色点 + 单行标题 + **完整日期胶囊 `dateText`**（今天突出着色，明天与后续 `M月d日` 用柔和胶囊，最多覆盖 7 天）+ `timeText`。
 - **容量与 `+K` 规则**：
-  - 通过 Glance `SizeMode.Responsive` 绑定尺寸档位（2×2 / 4×2 展示 `maxItems = 3` 或 `4`，2×3 展示 `maxItems = 6` 或 `7`）；
+  - 通过 Glance `SizeMode.Responsive` 绑定尺寸档位（2×2 / 4×2 默认展示 `maxItems = 3` 或 `4`，纵向拉伸可扩展至 `6` 或 `7`）；
   - 截断 `visibleItems = allItems.take(maxItems)`，`overflowCount = (allItems.size - visibleItems.size).coerceAtLeast(0)`；当 `overflowCount > 0` 时在末行显示 `+$overflowCount`。
 - **交互映射（`actionStartActivity`）**：
   - `+` 按钮 → `WidgetQuickCreateActivity`

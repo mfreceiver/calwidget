@@ -24,6 +24,8 @@ data class WidgetRow(
     val dayOffsetDays: Int = 0,
     /** 纯时间或状态文案（不含日期前缀：`19:00`、`全天`、`进行中`）。 */
     val timeText: String = timeLabel,
+    /** 4×2 宽卡完整日期标签：`今天`、`明天` 或具体日期 `M月d日`（最多覆盖未来 7 天窗口）。 */
+    val dateText: String = "",
 )
 
 /** 挂件投影结果。 */
@@ -61,6 +63,12 @@ object WidgetAgendaProjector {
 
     fun dateLabel(today: LocalDate): String = "${today.monthValue}月${today.dayOfMonth}日 ${QuickCreateDefaults.weekdayLabel(today.dayOfWeek)}"
 
+    fun wideDateLabel(dayOffsetDays: Int, date: LocalDate): String = when {
+        dayOffsetDays <= 0 -> "今天"
+        dayOffsetDays == 1 -> "明天"
+        else -> "${date.monthValue}月${date.dayOfMonth}日"
+    }
+
     private fun overlaps(occ: Occurrence, windowStart: Instant, windowEnd: Instant): Boolean =
         if (occ.allDay) occ.allDayEndExcl!!.atStartOfDay(occ.zone).toInstant() > windowStart && occ.allDayStart!!.atStartOfDay(occ.zone).toInstant() < windowEnd
         else occ.end > windowStart && occ.start < windowEnd
@@ -76,6 +84,7 @@ object WidgetAgendaProjector {
         val startDay = dayOf(occ, zone)
         val rawOffset = ChronoUnit.DAYS.between(today, startDay).toInt()
         val dayOffsetDays = rawOffset.coerceAtLeast(0)
+        val displayDay = if (rawOffset < 0) today else startDay
         val timeText = when {
             occ.allDay -> "全天"
             rawOffset < 0 -> "进行中"
@@ -96,6 +105,7 @@ object WidgetAgendaProjector {
             ongoing = ongoing,
             dayOffsetDays = dayOffsetDays,
             timeText = timeText,
+            dateText = wideDateLabel(dayOffsetDays, displayDay),
         )
     }
 }

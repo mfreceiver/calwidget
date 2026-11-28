@@ -1,5 +1,7 @@
 package cn.vectory.calwidget.ui.calendar
 
+import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -26,11 +28,15 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -40,6 +46,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -51,7 +58,9 @@ import cn.vectory.calwidget.core.ical.Occurrence
 import cn.vectory.calwidget.ui.common.CalendarColors
 import cn.vectory.calwidget.ui.common.EventText
 import cn.vectory.calwidget.ui.theme.CalInsetDivider
+import cn.vectory.calwidget.ui.theme.CalSectionCard
 import cn.vectory.calwidget.ui.theme.CalWidgetColors
+import cn.vectory.calwidget.ui.theme.LocalCalDarkTheme
 import cn.vectory.calwidget.ui.theme.calEventTonalStyle
 import kotlinx.coroutines.flow.drop
 import java.time.DayOfWeek
@@ -142,7 +151,8 @@ internal fun datesFor(pageDate: LocalDate, mode: CalendarViewMode, weekStart: Da
 }
 
 private val HOUR_HEIGHT = 56.dp
-private val GUTTER_WIDTH = 44.dp
+private val GUTTER_WIDTH = 36.dp
+private val GRID_EDGE_PAD = 4.dp
 private const val MINUTES_PER_DAY = 24 * 60
 
 /** 一天内的事件分段（跨午夜拆分后的可见段）。 */
@@ -178,28 +188,72 @@ internal fun TimelineView(
     }
     val hourHeightPx = with(density) { HOUR_HEIGHT.toPx() }
 
-    Column(modifier) {
-        TimelineHeader(dates, perDay, today, showLunar, zone, colorOf, callbacks.onOpenDetail)
-        Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(scroll)) {
-            Spacer(Modifier.height(10.dp))
-            Row(Modifier.fillMaxWidth().height(HOUR_HEIGHT * 24)) {
-                TimeGutter()
-                dates.forEach { d ->
-                    DayColumn(
-                        date = d,
-                        segments = segmentsFor(perDay.getValue(d), d, zone),
-                        isToday = d == today,
-                        nowMinute = if (d == today) minutesOfDay(now.value, zone) else null,
-                        hourHeightPx = hourHeightPx,
-                        zone = zone,
-                        colorOf = colorOf,
-                        onEmptyTap = { min -> callbacks.onCreateAt(d, LocalTime.of(min / 60, min % 60)) },
-                        onOpenDetail = callbacks.onOpenDetail,
-                        modifier = Modifier.weight(1f).fillMaxSize(),
-                    )
-                }
+    CalSectionCard(
+        modifier = modifier.padding(start = 12.dp, end = 12.dp, top = 4.dp),
+        shape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp),
+    ) {
+        if (dates.size > 1) {
+            TimelineDateHeader(
+                dates = dates,
+                today = today,
+                showLunar = showLunar,
+                zone = zone,
+            )
+            CalInsetDivider()
+        }
+        Box(Modifier.fillMaxWidth().weight(1f)) {
+            val allDayByDate = remember(perDay) {
+                perDay.mapValues { (_, list) -> list.filter { it.occurrence.allDay } }
             }
-            Spacer(Modifier.height(140.dp))
+            val maxAllDay = allDayByDate.values.maxOfOrNull { it.size } ?: 0
+            var allDayOverlayHeightPx by remember { mutableIntStateOf(0) }
+            val topClearanceDp = if (maxAllDay > 0) {
+                with(density) { allDayOverlayHeightPx.toDp() }.coerceAtLeast(10.dp)
+            } else {
+                10.dp
+            }
+
+            Column(Modifier.fillMaxSize().verticalScroll(scroll)) {
+                Spacer(Modifier.height(topClearanceDp))
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = GRID_EDGE_PAD)
+                        .height(HOUR_HEIGHT * 24),
+                ) {
+                    TimeGutter()
+                    dates.forEach { d ->
+                        DayColumn(
+                            date = d,
+                            segments = segmentsFor(perDay.getValue(d), d, zone),
+                            isToday = d == today,
+                            nowMinute = if (d == today) minutesOfDay(now.value, zone) else null,
+                            hourHeightPx = hourHeightPx,
+                            zone = zone,
+                            colorOf = colorOf,
+                            onEmptyTap = { min -> callbacks.onCreateAt(d, LocalTime.of(min / 60, min % 60)) },
+                            onOpenDetail = callbacks.onOpenDetail,
+                            modifier = Modifier.weight(1f).fillMaxSize(),
+                        )
+                    }
+                }
+                Spacer(Modifier.height(140.dp))
+            }
+
+            if (maxAllDay > 0) {
+                FloatingAllDayOverlay(
+                    dates = dates,
+                    allDayByDate = allDayByDate,
+                    maxAllDay = maxAllDay,
+                    colorOf = colorOf,
+                    onOpenDetail = callbacks.onOpenDetail,
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .onSizeChanged { allDayOverlayHeightPx = it.height }
+                        .padding(horizontal = GRID_EDGE_PAD, vertical = 6.dp),
+                )
+            }
         }
     }
 }
@@ -230,124 +284,77 @@ internal fun Occurrence.coversDate(date: LocalDate, zone: ZoneId): Boolean {
 }
 
 @Composable
-private fun TimelineHeader(
+private fun TimelineDateHeader(
     dates: List<LocalDate>,
-    perDay: Map<LocalDate, List<EventSchedule.Scheduled>>,
     today: LocalDate,
     showLunar: Boolean,
     zone: ZoneId,
-    colorOf: (calendarId: String) -> String,
-    onOpenDetail: (String, Long?) -> Unit,
 ) {
-    val allDayByDate = remember(perDay) {
-        perDay.mapValues { (_, items) -> items.filter { it.occurrence.allDay } }
-    }
-    val maxAllDay = allDayByDate.values.maxOfOrNull { it.size } ?: 0
-    if (dates.size == 1 && maxAllDay == 0) {
-        CalInsetDivider()
-        return
-    }
-    Column(Modifier.fillMaxWidth().background(CalWidgetColors.cardContainer)) {
-        when (dates.size) {
-            1 -> Unit // 顶栏已完整展示当日日期、星期与农历，不再重复占高
-            3 -> Row(Modifier.fillMaxWidth()) {
-                Spacer(Modifier.width(GUTTER_WIDTH))
-                dates.forEach { date ->
-                    ThreeDayHeader(
-                        date = date,
-                        isToday = date == today,
-                        lunar = if (showLunar) Lunar.label(date, zone) else null,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
+    Row(Modifier.fillMaxWidth().padding(horizontal = GRID_EDGE_PAD, vertical = 6.dp)) {
+        Spacer(Modifier.width(GUTTER_WIDTH))
+        if (dates.size == 3) {
+            dates.forEach { date ->
+                ThreeDayHeaderCell(
+                    date = date,
+                    isToday = date == today,
+                    lunar = if (showLunar) Lunar.monthDayLabel(date, zone) else null,
+                    isLunarFirst = if (showLunar) Lunar.isFirstDay(date, zone) else false,
+                    modifier = Modifier.weight(1f),
+                )
             }
-            else -> Row(Modifier.fillMaxWidth()) {
-                Spacer(Modifier.width(GUTTER_WIDTH))
-                dates.forEach { date ->
-                    DayHeader(
-                        date = date,
-                        isToday = date == today,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
+        } else {
+            dates.forEach { date ->
+                WeekDayHeaderCell(
+                    date = date,
+                    isToday = date == today,
+                    modifier = Modifier.weight(1f),
+                )
             }
         }
-        if (maxAllDay > 0) {
-            Column(Modifier.padding(vertical = 3.dp)) {
-                repeat(maxAllDay.coerceAtMost(3)) { index ->
-                    Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
-                        if (index == 0) {
-                            Box(Modifier.width(GUTTER_WIDTH).fillMaxHeight(), contentAlignment = Alignment.Center) {
-                                Text("全天", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                        } else {
-                            Spacer(Modifier.width(GUTTER_WIDTH))
-                        }
-                        dates.forEach { date ->
-                            val scheduled = allDayByDate.getValue(date).getOrNull(index)
-                            Box(Modifier.weight(1f).fillMaxHeight().padding(horizontal = 2.dp, vertical = 1.dp)) {
-                                if (scheduled != null) {
-                                    TimelineEventCard(
-                                        color = CalendarColors.parse(colorOf(scheduled.event.calendarId)),
-                                        title = scheduled.event.summary,
-                                        subtitle = null,
-                                        compact = true,
-                                        titleLines = 1,
-                                        modifier = Modifier.fillMaxSize().heightIn(min = 22.dp),
-                                        onClick = { onOpenDetail(scheduled.event.id, scheduled.occurrence.start.toEpochMilli()) },
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-                if (maxAllDay > 3) {
-                    Row(Modifier.fillMaxWidth()) {
-                        Spacer(Modifier.width(GUTTER_WIDTH))
-                        dates.forEach { date ->
-                            Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                                val extra = allDayByDate.getValue(date).size - 3
-                                if (extra > 0) {
-                                    Text("+$extra", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        CalInsetDivider()
     }
 }
 
 @Composable
-private fun ThreeDayHeader(date: LocalDate, isToday: Boolean, lunar: String?, modifier: Modifier = Modifier) {
-    val colors = MaterialTheme.colorScheme
-    Row(
-        modifier.padding(vertical = 6.dp, horizontal = 2.dp),
-        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
-        verticalAlignment = Alignment.CenterVertically,
+private fun ThreeDayHeaderCell(
+    date: LocalDate,
+    isToday: Boolean,
+    lunar: String?,
+    isLunarFirst: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val shape = RoundedCornerShape(12.dp)
+    Column(
+        modifier
+            .padding(horizontal = 3.dp)
+            .clip(shape)
+            .background(if (isToday) scheme.primary else Color.Transparent, shape)
+            .padding(vertical = 5.dp, horizontal = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(1.dp),
     ) {
-        Text(
-            EventText.weekdayShort(date),
-            style = MaterialTheme.typography.labelSmall,
-            fontWeight = if (isToday) FontWeight.Bold else FontWeight.Medium,
-            color = when {
-                isToday -> colors.primary
-                date.dayOfWeek.value >= 6 -> CalWidgetColors.weekendTint
-                else -> colors.onSurfaceVariant
-            },
-            maxLines = 1,
-        )
-        Box(
-            Modifier.size(24.dp).background(if (isToday) colors.primary else Color.Transparent, CircleShape),
-            contentAlignment = Alignment.Center,
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
                 date.dayOfMonth.toString(),
-                style = MaterialTheme.typography.labelLarge,
+                style = MaterialTheme.typography.bodyMedium,
+                fontSize = 15.sp,
+                lineHeight = 18.sp,
+                fontWeight = if (isToday) FontWeight.Bold else FontWeight.SemiBold,
+                color = if (isToday) scheme.onPrimary else scheme.onSurface,
+                maxLines = 1,
+            )
+            Text(
+                EventText.weekday(date),
+                style = MaterialTheme.typography.labelSmall,
                 fontWeight = if (isToday) FontWeight.SemiBold else FontWeight.Medium,
-                color = if (isToday) colors.onPrimary else colors.onSurface,
+                color = when {
+                    isToday -> scheme.onPrimary.copy(alpha = 0.88f)
+                    date.dayOfWeek.value >= 6 -> CalWidgetColors.weekendTint
+                    else -> scheme.onSurfaceVariant
+                },
                 maxLines = 1,
             )
         }
@@ -356,7 +363,12 @@ private fun ThreeDayHeader(date: LocalDate, isToday: Boolean, lunar: String?, mo
                 lunar,
                 style = MaterialTheme.typography.labelSmall,
                 fontSize = 10.sp,
-                color = colors.onSurfaceVariant,
+                lineHeight = 13.sp,
+                color = when {
+                    isToday -> scheme.onPrimary.copy(alpha = 0.85f)
+                    isLunarFirst -> scheme.primary
+                    else -> scheme.onSurfaceVariant
+                },
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -365,35 +377,154 @@ private fun ThreeDayHeader(date: LocalDate, isToday: Boolean, lunar: String?, mo
 }
 
 @Composable
-private fun DayHeader(date: LocalDate, isToday: Boolean, modifier: Modifier = Modifier) {
-    val colors = MaterialTheme.colorScheme
+private fun WeekDayHeaderCell(
+    date: LocalDate,
+    isToday: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val shape = RoundedCornerShape(10.dp)
     Column(
-        modifier.padding(vertical = 3.dp),
+        modifier
+            .padding(horizontal = 2.dp)
+            .clip(shape)
+            .background(if (isToday) scheme.primary else Color.Transparent, shape)
+            .padding(vertical = 4.dp, horizontal = 2.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(1.dp),
     ) {
         Text(
             EventText.weekdayShort(date),
             style = MaterialTheme.typography.labelSmall,
-            fontWeight = if (isToday) FontWeight.Bold else FontWeight.Medium,
+            fontWeight = if (isToday) FontWeight.SemiBold else FontWeight.Medium,
             color = when {
-                isToday -> colors.primary
+                isToday -> scheme.onPrimary.copy(alpha = 0.88f)
                 date.dayOfWeek.value >= 6 -> CalWidgetColors.weekendTint
-                else -> colors.onSurfaceVariant
+                else -> scheme.onSurfaceVariant
             },
             maxLines = 1,
         )
-        Box(
-            Modifier.size(24.dp).background(if (isToday) colors.primary else Color.Transparent, CircleShape),
-            contentAlignment = Alignment.Center,
+        Text(
+            date.dayOfMonth.toString(),
+            style = MaterialTheme.typography.bodyMedium,
+            fontSize = 14.sp,
+            lineHeight = 17.sp,
+            fontWeight = if (isToday) FontWeight.Bold else FontWeight.Medium,
+            color = if (isToday) scheme.onPrimary else scheme.onSurface,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun FloatingAllDayOverlay(
+    dates: List<LocalDate>,
+    allDayByDate: Map<LocalDate, List<EventSchedule.Scheduled>>,
+    maxAllDay: Int,
+    colorOf: (calendarId: String) -> String,
+    onOpenDetail: (String, Long?) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val isDark = LocalCalDarkTheme.current
+    val dockBg = (if (isDark) scheme.surfaceContainerHigh else scheme.surfaceContainerLowest).copy(alpha = 0.94f)
+    var expanded by remember(dates) { mutableStateOf(false) }
+    val hasOverflow = maxAllDay > 3
+    val visibleRows = if (expanded) maxAllDay else maxAllDay.coerceAtMost(3)
+
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(14.dp),
+        color = dockBg,
+        shadowElevation = 4.dp,
+        border = BorderStroke(0.75.dp, scheme.outlineVariant.copy(alpha = if (isDark) 0.75f else 0.85f)),
+    ) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .animateContentSize()
+                .padding(vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            Text(
-                date.dayOfMonth.toString(),
-                style = MaterialTheme.typography.labelLarge,
-                fontWeight = if (isToday) FontWeight.SemiBold else FontWeight.Medium,
-                color = if (isToday) colors.onPrimary else colors.onSurface,
-                maxLines = 1,
-            )
+            repeat(visibleRows) { index ->
+                Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
+                    if (index == 0) {
+                        Box(
+                            Modifier.width(GUTTER_WIDTH).fillMaxHeight(),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                "全天",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = scheme.primary,
+                                maxLines = 1,
+                            )
+                        }
+                    } else {
+                        Spacer(Modifier.width(GUTTER_WIDTH))
+                    }
+                    dates.forEach { date ->
+                        val scheduled = allDayByDate[date].orEmpty().getOrNull(index)
+                        Box(
+                            Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                                .padding(horizontal = 2.dp, vertical = 1.dp),
+                        ) {
+                            if (scheduled != null) {
+                                TimelineEventCard(
+                                    color = CalendarColors.parse(colorOf(scheduled.event.calendarId)),
+                                    title = scheduled.event.summary,
+                                    subtitle = null,
+                                    compact = true,
+                                    titleLines = 1,
+                                    modifier = Modifier.fillMaxSize().heightIn(min = 22.dp),
+                                    onClick = { onOpenDetail(scheduled.event.id, scheduled.occurrence.start.toEpochMilli()) },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            if (hasOverflow) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { expanded = !expanded }
+                        .padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(Modifier.width(GUTTER_WIDTH), contentAlignment = Alignment.Center) {
+                        Text(
+                            if (expanded) "收起" else "展开",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = scheme.primary,
+                            maxLines = 1,
+                        )
+                    }
+                    dates.forEach { date ->
+                        Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                            if (!expanded) {
+                                val extra = allDayByDate[date].orEmpty().size - 3
+                                if (extra > 0) {
+                                    Text(
+                                        "+$extra",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontSize = 10.sp,
+                                        color = scheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
