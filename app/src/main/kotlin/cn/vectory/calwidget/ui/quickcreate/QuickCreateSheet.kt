@@ -224,12 +224,11 @@ private val CompactSpacing = 4.dp
 private val CompactVerticalPadding = 4.dp
 private val CompactFullKeyHeight = 44.dp
 private val CompactReducedKeyHeight = 40.dp
-/** 紧凑标题行里日历芯片区的最小宽度：至少完整露出一本并露出下一本的边缘，提示可横向滚动；再窄（窄窗 / 大字体）就把芯片放到标题下方整行。
- * 芯片区再窄也保证首个芯片（最小 48dp）或下拉锚点露出可点击区域；四本以上的下拉锚点最宽 112dp，临界宽度下可能只露出左半部分。
- */
+/** 紧凑标题行里日历芯片滚动视口的最小宽度阈值：算出的同行上限达到它就留在标题行（横向滚动；临界宽度下可先露出部分芯片或下拉锚点，
+ * 四本以上的下拉锚点最宽 112dp，可能只露出左半部分）；再窄（窄窗 / 大字体，连首个芯片的可点击区域都放不下）就把芯片放到标题下方整行。 */
 private val CompactInlinePickerMinWidth = 72.dp
-/** 标题行右端「完整模式」「关闭」两个 `IconButton`（各 48dp 触控尺寸）的宽度；计算同行可用宽度时预留。 */
-private val CompactActionsWidth = 96.dp
+/** 标题行右端「完整模式」「关闭」两个 `IconButton`（各 48dp 触控尺寸）及其之间由标题行 `spacedBy` 产生的 8dp 间距；计算同行可用宽度时预留。 */
+private val CompactActionsWidth = 104.dp
 
 /**
  * 紧凑布局按键高度：可用高度放得下 44dp 按键时用 44dp，否则降到 40dp。
@@ -432,7 +431,7 @@ private fun TitleCalendarRow(
 ) {
     val calendars = state.candidates
     BoxWithConstraints(modifier.fillMaxWidth()) {
-        // 标题、芯片、操作图标两两间隔 8dp；扣除操作图标后才是标题与芯片可用的行宽。
+        // 标题、芯片、操作图标两两间隔 8dp：扣除操作图标（含两个图标之间的间距）与芯片到图标的一段间距后，才是标题与芯片可用的行宽。
         val rowWidth = maxWidth - trailingWidth - if (trailingWidth > 0.dp) 8.dp else 0.dp
         val measurer = rememberTextMeasurer()
         val density = LocalDensity.current

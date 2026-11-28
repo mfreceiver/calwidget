@@ -48,6 +48,7 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpRect
 import androidx.compose.ui.unit.dp
+import kotlin.math.abs
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.test.core.app.ActivityScenario
@@ -263,7 +264,20 @@ class QuickCreateCompactLayoutTest {
 
                 val title = inSheet(hasContentDescription("日程标题")).assertIsDisplayed().insideHorizontally(visible)
                 val menu = inSheet(hasContentDescription("选择日历，", substring = true)).assertIsDisplayed().insideHorizontally(visible)
-                assertTrue("日历下拉不应与标题重叠：$menu vs $title", menu.top >= title.bottom - 1.dp || menu.left >= title.right - 1.dp)
+                // 两倍字号下 360dp 窄窗放不下同行滚动视口：日历下拉换到标题下方整行（右对齐）；若留在同行则须与标题保持 8dp 间距。
+                val wrapped = menu.top >= title.bottom - 1.dp
+                assertTrue("日历下拉不应与标题重叠：$menu vs $title", wrapped || menu.left >= title.right + 8.dp - 1.dp)
+                if (!wrapped) {
+                    // 同行临界宽度：芯片视口用满上限时标题仍保住 144dp 下限。
+                    assertTrue("标题宽度不应低于 144dp：$title", title.right - title.left >= 144.dp - 1.dp)
+                }
+                // 操作图标始终与标题行对齐（芯片换行时不跟着下移），并在标题 / 芯片视口右侧 8dp 之外。
+                val rowEnd = if (wrapped) title.right else menu.right
+                for (icon in listOf("完整模式", "关闭")) {
+                    val bounds = inSheet(hasContentDescription(icon)).assertIsDisplayed().insideHorizontally(visible)
+                    assertTrue("$icon 应在标题行其余内容右侧 8dp 之外：$bounds", bounds.left >= rowEnd + 8.dp - 1.dp)
+                    assertTrue("$icon 应与标题同一行：$bounds vs $title", abs((bounds.top + bounds.bottom).value / 2f - (title.top + title.bottom).value / 2f) <= 1f)
+                }
                 val time = inSheet(hasText("15:30")).assertIsDisplayed().insideHorizontally(visible)
                 val toggle = inSheet(hasTextExactly("全天")).assertIsDisplayed().insideHorizontally(visible)
                 assertTrue("$title / $time", title.bottom <= time.top)
@@ -290,15 +304,15 @@ class QuickCreateCompactLayoutTest {
         val names = listOf("工作日历的完整中文名称", "个人日历的完整中文名称")
         withTestCalendars(context, names) { ids ->
             showNarrowSheet(270.dp, "2026-12-31", "15:30", ids.first()) {
+                // 日历列表在 IO 线程读取：等目标芯片出现后再量几何与截图，避免在只有进度条的加载态上断言。
+                compose.waitUntil(15_000) { compose.onAllNodes(hasContentDescription(names[1])).fetchSemanticsNodes().isNotEmpty() }
                 val visible = compose.onNode(sheetBody).getUnclippedBoundsInRoot()
                 snapshot("landscape-270dp-font-scale-2-two-calendars")
-                // 日历列表在 IO 线程读取：等目标芯片出现后再量几何，避免在空列表布局上断言。
-                compose.waitUntil(15_000) { compose.onAllNodes(hasContentDescription(names[1])).fetchSemanticsNodes().isNotEmpty() }
                 val title = inSheet(hasContentDescription("日程标题")).assertIsDisplayed().insideHorizontally(visible)
                 for (icon in listOf("完整模式", "关闭")) {
                     val bounds = inSheet(hasContentDescription(icon)).assertIsDisplayed().insideHorizontally(visible)
                     val centerY = bounds.top + (bounds.bottom - bounds.top) / 2
-                    assertTrue("$icon 应与标题同一行：$bounds vs $title", centerY >= title.top && centerY <= title.bottom)
+                    assertTrue("$icon 应与标题同一行：$bounds vs $title", abs(centerY.value - (title.top + title.bottom).value / 2f) <= 1f)
                     assertTrue("$icon 不应压住标题：$bounds vs $title", bounds.left >= title.right - 1.dp)
                 }
                 val scrollingChips = SemanticsMatcher.keyIsDefined(SemanticsProperties.HorizontalScrollAxisRange) and
