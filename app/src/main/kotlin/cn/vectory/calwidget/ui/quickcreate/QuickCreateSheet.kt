@@ -28,7 +28,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Check
@@ -192,9 +192,11 @@ internal fun ColumnScope.QuickCreateSheetContent(
         onOpenFullEditor(pending)
     }
 
-    // 高度受限与否看窗口高度，不看抽屉内容区的约束高度：内容区已被抽屉按输入法与导航栏压缩，临界高度下
+    // 高度受限与否看窗口容器高度，不看抽屉内容区的约束高度：内容区已被抽屉按输入法与导航栏压缩，临界高度下
     //（分屏、带底部导航栏的自由窗口）把输入法高度加回来会随输入法动画越过阈值来回切换布局，重建标题输入节点而丢失焦点。
-    val compact = LocalConfiguration.current.screenHeightDp.dp < CompactHeightThreshold
+    // 容器高度不含输入法，横屏手机约 410dp、竖屏与平板 800dp 以上，阈值两侧余量都超过 70dp。
+    val windowHeight = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.height.toDp() }
+    val compact = windowHeight < CompactHeightThreshold
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         if (compact) {
             CompactSheetBody(
@@ -214,7 +216,7 @@ internal fun ColumnScope.QuickCreateSheetContent(
     }
 }
 
-/** 窗口高度（`Configuration.screenHeightDp`，不含系统栏）低于该值时切换为紧凑布局：横屏手机约 340–360dp，扣掉拖动条后内容区约 315dp；
+/** 窗口容器高度（`LocalWindowInfo.containerSize`，不含输入法）低于该值时切换为紧凑布局：横屏手机约 410dp，扣掉拖动条后内容区约 315dp；
  * 竖屏手机、平板与折叠屏展开态都在 600dp 以上。按键高度预算仍按内容区的实际高度计算。
  */
 private val CompactHeightThreshold = 480.dp
