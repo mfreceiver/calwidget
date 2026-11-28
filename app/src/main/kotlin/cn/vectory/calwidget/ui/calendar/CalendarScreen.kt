@@ -32,6 +32,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -96,9 +97,11 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
             onCreateAt = { date, time -> quickCreate.open(QuickCreateRequest(date.toString(), time.toString(), null)) },
         )
     }
+    val currentMode by rememberUpdatedState(state.mode)
     val monthCallbacks = remember(actions) {
         MonthCallbacks(
-            onSelect = vm::selectDate,
+            // 「今」动画被切换视图打断时，月 Pager 的补救选中不能落到新视图上。
+            onSelect = { date -> if (currentMode == CalendarViewMode.MONTH) vm.selectDate(date) },
             onOpenDetail = { id, occ -> detail = id to occ },
         )
     }
@@ -122,7 +125,7 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
         selectedDate = state.selectedDate,
         dates = dates,
         today = today,
-    )
+    ) && state.canPageTo(today)
 
     Scaffold(
         modifier = modifier,
@@ -199,7 +202,10 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
         },
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
-            key(state.mode, state.weekStart) {
+            // Pager 的保存状态按复合键隔离：离开日历页期间锚点可能已变（如改周首日后被重新定位），
+            // 以重建时的锚点作键，避免恢复到过期的页码而与顶栏错位。
+            val pagerSeed = remember(state.mode, state.weekStart) { state.anchorDate }
+            key(state.mode, state.weekStart, pagerSeed) {
                 if (state.mode == CalendarViewMode.MONTH) {
                     MonthPager(
                         state = state, zone = zone, jump = jump, onJumpConsumed = { jump = null },

@@ -7,6 +7,7 @@ import cn.vectory.calwidget.ui.calendar.CalendarViewMode.MONTH
 import cn.vectory.calwidget.ui.calendar.CalendarViewMode.THREE_DAY
 import cn.vectory.calwidget.ui.calendar.CalendarViewMode.WEEK
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -52,6 +53,20 @@ class CalendarPagingTest {
     private fun assertReturnToToday(state: CalendarUiState, shown: Boolean) {
         val dates = state.timelineDates()
         assertEquals(shown, shouldShowReturnToToday(state.mode, state.anchorDate, state.selectedDate, dates, today))
+        assertEquals(shown, shown && state.canPageTo(today))
+    }
+
+    @Test
+    fun returnToTodayIsHiddenWhenTodayIsBeforeTheFirstThreeDayPage() {
+        // 以 2024-01-03 为锚点的三日视图首页为 01-03…01-05，分页起点即首页，比它更早的日期不在任何页内。
+        val state = threeDay(PagerEpoch.DATE.plusDays(2), PagerEpoch.DATE.plusDays(2))
+        assertFalse(state.canPageTo(PagerEpoch.DATE))
+        assertFalse(state.canPageTo(PagerEpoch.DATE.plusDays(1)))
+        assertTrue(state.canPageTo(PagerEpoch.DATE.plusDays(2)))
+        // 从纪元起的三日视图、周日开周的周视图（首页自 2023-12-31 起）与月视图都能翻到纪元日。
+        assertTrue(threeDay(PagerEpoch.DATE, PagerEpoch.DATE).canPageTo(PagerEpoch.DATE))
+        assertTrue(week(LocalDate.of(2024, 1, 7), LocalDate.of(2024, 1, 7), WeekStart.SUNDAY).canPageTo(PagerEpoch.DATE))
+        assertTrue(month().canPageTo(PagerEpoch.DATE))
     }
 
     @Test

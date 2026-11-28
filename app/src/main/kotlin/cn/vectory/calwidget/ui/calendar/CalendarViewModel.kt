@@ -66,6 +66,16 @@ data class CalendarUiState(
     fun timelineDates(): List<LocalDate> = datesFor(anchorDate, mode, weekStartDay())
 
     /**
+     * 当前分页下能否翻到 [date] 所在页。三日视图的分页起点由锚点决定，纪元附近比首页更早的日期不在任何页内，
+     * 「今」按钮此时无从定位，不应显示。
+     */
+    fun canPageTo(date: LocalDate): Boolean {
+        if (mode == CalendarViewMode.MONTH) return true
+        val paging = TimelinePaging.of(mode, anchorDate, weekStartDay())
+        return date in datesFor(paging.dateFor(paging.pageFor(date)), mode, weekStartDay())
+    }
+
+    /**
      * 切换到 [mode]：新视图以选中日为锚点，首屏页包含选中日；
      * 选中日超出 [mode] 的可翻页范围时夹到范围内最近的日期，保证标题与首屏一致。
      */
