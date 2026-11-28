@@ -37,7 +37,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -60,6 +62,7 @@ import cn.vectory.calwidget.ui.theme.CalSectionCard
 import cn.vectory.calwidget.ui.theme.CalWidgetColors
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.filter
 import java.time.LocalDate
 import java.time.YearMonth
 import java.time.ZoneId
@@ -92,9 +95,17 @@ internal fun MonthPager(
         }
     }
     val weekStart = state.weekStartDay()
+    // 「今」动画被手势打断时留下的待选中日期：等滚动落定，落在它所在月才选中，落回原月则丢弃。
+    var pendingSelect by remember { mutableStateOf<LocalDate?>(null) }
     LaunchedEffect(pagerState) {
-        snapshotFlow { pagerState.settledPage }.drop(1).collect {
-            onSettled(PagerEpoch.monthFor(it))
+        // 每次滚动结束（动画或手势）都上报落页，页码没变也上报：被打断的「今」才能按最终落页纠正选中日。
+        snapshotFlow { pagerState.isScrollInProgress }.drop(1).filter { !it }.collect {
+            val page = pagerState.settledPage
+            pendingSelect?.let { date ->
+                pendingSelect = null
+                if (PagerEpoch.pageForMonth(date) == page) callbacks.onSelect(date)
+            }
+            onSettled(PagerEpoch.monthFor(page))
         }
     }
     LaunchedEffect(jump) {
@@ -108,9 +119,8 @@ internal fun MonthPager(
                 callbacks.onSelect(date)
             }
         } catch (e: CancellationException) {
-            // 手势打断时若已越过目标页中线，落页大概率就是今天所在月：先选中今天，
-            // 最终落页若不是该月，onPageSettled 会按网格范围再纠偏。
-            if (pagerState.currentPage == page) callbacks.onSelect(date)
+            // 手势打断时若已越过目标页中线，只记下今天；滚动落定在目标月才由落页监听选中，落回原月则丢弃。
+            if (pagerState.currentPage == page) pendingSelect = date
             throw e
         } finally {
             onJumpConsumed()

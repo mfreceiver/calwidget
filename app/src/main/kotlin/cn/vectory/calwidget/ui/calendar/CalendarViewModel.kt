@@ -48,10 +48,15 @@ enum class CalendarViewMode(val label: String, val days: Int) {
  */
 internal data class PagerIdentity(val mode: CalendarViewMode, val weekStart: WeekStart, val generation: Int)
 
-/** 冷启动的初始状态：月视图落在包含 [today] 的页；[today] 超出可翻页月份时与切换视图一样夹到范围内最近的日期。 */
-internal fun initialCalendarState(today: LocalDate): CalendarUiState =
-    CalendarUiState(anchorDate = today, selectedDate = today, windowStart = today, windowEnd = today)
+/** 冷启动的初始状态：月视图落在包含 [today] 的页；[today] 超出可翻页范围时与切换视图一样夹到范围内最近的日期（周首日决定首末月网格能否容纳它）。
+ * 设置里的周首日到达前先用默认周首日；到货时状态仍是冷启动原样则按真实周首日重建（见 [isInitial]）。 */
+internal fun initialCalendarState(today: LocalDate, weekStart: WeekStart = WeekStart.MONDAY): CalendarUiState =
+    CalendarUiState(anchorDate = today, selectedDate = today, weekStart = weekStart, windowStart = today, windowEnd = today)
         .anchoredOn(CalendarViewMode.MONTH, today)
+
+/** 状态是否仍是冷启动原样：用户尚未翻页、选中或切换视图（加载的数据不参与比较）。 */
+internal fun CalendarUiState.isInitial(initial: CalendarUiState): Boolean =
+    mode == initial.mode && pagerGeneration == initial.pagerGeneration && anchorDate == initial.anchorDate && selectedDate == initial.selectedDate
 
 /** 日历页数据状态。[window] 为当前已加载的日期区间（含翻页余量），[items] 为该区间内的实例。 */
 data class CalendarUiState(
@@ -193,7 +198,9 @@ class CalendarViewModel @Inject constructor(
     private val schedule = EventSchedule(icsEditor, cn.vectory.calwidget.core.ical.DefaultRecurrenceExpander())
 
     // 冷启动与切换到月视图用同一套边界规则：今天超出可翻页月份（末页网格之后）时锚点落在末页，标题与网格一致。
-    private val _state = MutableStateFlow(initialCalendarState(LocalDate.now(zone)))
+    private val today = LocalDate.now(zone)
+    private val initialState = initialCalendarState(today)
+    private val _state = MutableStateFlow(initialState)
     val state: StateFlow<CalendarUiState> = _state.asStateFlow()
 
     private val _syncStatus = MutableStateFlow(SyncStatusUi())
@@ -206,7 +213,16 @@ class CalendarViewModel @Inject constructor(
         viewModelScope.launch {
             combine(settings.settings, dataVersion) { s, v -> s to v }.collect { (s, _) ->
                 val first = _state.value.mode == CalendarViewMode.MONTH && _state.value.items.isEmpty()
-                _state.update { it.withWeekStart(s.weekStart).copy(showLunar = s.showLunar) }
+                _state.update { current ->
+                    // 设置里的周首日首次到达时状态若仍是冷启动原样，按真实周首日重建初始状态：
+                    // 默认周首日的首末月网格可能装不下今天（如周日开周的 2024-01 网格含 2023-12-31），不能让夹取结果留着。
+                    val anchored = if (current.weekStart != s.weekStart && current.isInitial(initialState)) {
+                        initialCalendarState(today, s.weekStart)
+                    } else {
+                        current.withWeekStart(s.weekStart)
+                    }
+                    anchored.copy(showLunar = s.showLunar)
+                }
                 loadCalendars()
                 reload()
                 if (first) refreshSyncCounts()

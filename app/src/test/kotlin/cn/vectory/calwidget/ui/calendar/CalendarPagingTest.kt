@@ -389,6 +389,26 @@ class CalendarPagingTest {
     }
 
     @Test
+    fun coldStartKeepsTodaySelectedWhenTheSavedWeekStartFitsItIntoTheFirstMonth() {
+        val newYearsEve = LocalDate.of(2023, 12, 31) // 周日：周一起的 2024-01 网格装不下，周日起的网格第一格就是它
+        val monday = initialCalendarState(newYearsEve)
+        assertEquals(LocalDate.of(2024, 1, 1), monday.anchorDate)
+        assertEquals(LocalDate.of(2024, 1, 1), monday.selectedDate)
+        assertTrue(monday.isInitial(monday))
+        // 设置里的周首日到达时若仍是冷启动原样，按真实周首日重建：今天保留选中；仅经 withWeekStart 会把夹取结果 01-01 留在网格内。
+        assertEquals(LocalDate.of(2024, 1, 1), monday.withWeekStart(WeekStart.SUNDAY).selectedDate)
+        val sunday = initialCalendarState(newYearsEve, WeekStart.SUNDAY)
+        assertEquals(LocalDate.of(2024, 1, 1), sunday.anchorDate)
+        assertEquals(newYearsEve, sunday.selectedDate)
+        sunday.assertAnchoredOnSelected()
+        // 用户已翻页、选中或切换视图后不再重建。
+        assertFalse(monday.copy(selectedDate = LocalDate.of(2024, 1, 5)).isInitial(monday))
+        assertFalse(monday.copy(anchorDate = LocalDate.of(2024, 2, 1)).isInitial(monday))
+        assertFalse(monday.switchedTo(WEEK).isInitial(monday))
+        assertTrue(monday.copy(items = emptyList(), loading = true).isInitial(monday))
+    }
+
+    @Test
     fun showDateAnchorsEveryViewOnTheDate() {
         val target = LocalDate.of(2026, 12, 3)
         for (mode in listOf(DAY, THREE_DAY, WEEK, MONTH)) {
