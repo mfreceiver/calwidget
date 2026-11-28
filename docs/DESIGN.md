@@ -271,7 +271,7 @@ CREATE UNIQUE INDEX uniq_events_cal_href ON events(calendar_id, remote_href) WHE
 
 ### 7.2 快捷创建（Calvetica 风格内嵌拨盘）与完整编辑
 - **载体与会话**：主日历在 Scaffold 同级展示 `QuickCreateSheet`，挂件 Activity 复用同一 `ModalBottomSheet`。导航深链由日历宿主消费。宿主持有会话键和独立 `ViewModelStore`，草稿标量写入 `SavedStateHandle`，关闭或切换完整模式时清理。保存进行中不允许关闭或重入。
-- **工作区**：标题与日历共用第一行，时间或全天摘要与「全天」开关共用第二行，三种工作区只复用一组控件。拨盘展开时右侧 62% 为 `EmbeddedTimeKeypad`，左侧 38% 为带「开始」「时长」标签的菜单。定时会话打开或恢复时展示拨盘，空白格和带时间的外部入口保留预填日期与时间。标题聚焦或全天时改用通栏流式设置，收起标题输入法后切回拨盘。正文统一滚动，保存区固定。
+- **工作区**：标题与日历共用第一行，时间或全天摘要与「全天」开关共用第二行，三种工作区只复用一组控件。拨盘展开时右侧 62% 为 `EmbeddedTimeKeypad`，左侧 38% 为带「开始」「时长」标签的菜单。定时会话打开或恢复时展示拨盘，空白格和带时间的外部入口保留预填日期与时间。标题聚焦或全天时改用通栏流式设置，收起标题输入法后切回拨盘。正文统一滚动，保存区固定（高度受限的紧凑布局见下）。
 - **数字键盘输入解析器（`QuickTimeInputParser`，纯 `:core` 可单测）**：
   - 维护缓冲区 `digits: String`（最多 4 位）与是否正在编辑态：
     - 初始展示已有预填时间（如 `14:30`）；首次按下数字键即替换预填时间并开始新录入，未录入时按退格保留预填时间；
@@ -285,6 +285,7 @@ CREATE UNIQUE INDEX uniq_events_cal_href ON events(calendar_id, remote_href) WHE
   - 定时事件：`30分钟`、`45分钟`、`1小时`、`1.5小时`、`2小时`（5 档固定枚举 `QuickDurationOption`）；
   - 全天事件：`1天`、`2天`、`3天`（3 档固定枚举）；
   - 全天摘要使用包含最后一天的闭区间，跨年显示两端年份。切回定时保留此前的拨盘缓冲和时长。
+- **高度受限的紧凑布局**：`QuickCreateSheetContent` 用 `BoxWithConstraints` 读取抽屉内容区的实际约束高度，并把 `WindowInsets.ime` 的当前高度加回（输入法动画期间两者之和恒定，竖屏弹出输入法不会误切换、也不会抖动）；低于 480dp 走 `CompactSheetBody`，否则走 `RegularSheetBody`（结构与原竖屏布局逐项一致）。紧凑布局整列可滚动、内容不足时垂直居中：去掉「新建日程」文字行，操作图标并入标题行；拨盘态左列以拨盘高度 `compactKeypadHeight(keyHeight, rowSpacing)` 为最小高度并用 `Arrangement.SpaceBetween` 让「保存日程」贴底，出错信息（含「当前没有可编辑的日历」）复用左列槽位，不占标题下一行。按键高度经 `EmbeddedTimeKeypad(keyHeight, rowSpacing)` 传入，并以 `LocalMinimumInteractiveComponentSize` 覆盖 Material3 的 48dp 最小触控尺寸；`compactKeyHeight(availableHeight)` 按预算（标题行 58 + 时间行 48 + 7 个 4dp 间距 / 内边距 + 4 × 键高）在 44dp 与 40dp 之间取舍。两种布局复用同一组控件，文案与 `contentDescription` 不变。
 - **交接与恢复**：宿主成功关闭当前会话后，把 `DraftHandoff.Pending` 编码为 Bundle。挂件经显式 Intent 交给主界面，主界面导航后同步写入目标导航项的 `SavedStateHandle`，路由继续使用 `editor/new`。编辑器组合从目标项读取交接并传给幂等初始化，表单快照写入 ViewModel 自己的 `SavedStateHandle`。每次可编辑字段更新后保存表单快照，并在初次加载后立即存档。恢复按表单快照、本次交接、路由参数或默认值的顺序取值。已有事件以仓库数据作为表单初值，查无事件时只显示关闭入口。每次初始化重新筛选可编辑日历，并按原选择、默认、首本的顺序回退。
 
 ### 7.3 只读查看 → 完整编辑流转

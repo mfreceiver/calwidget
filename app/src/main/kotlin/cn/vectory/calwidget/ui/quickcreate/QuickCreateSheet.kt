@@ -12,8 +12,10 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -40,6 +42,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.SheetValue
@@ -52,6 +55,7 @@ import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -79,6 +83,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -172,73 +177,230 @@ internal fun ColumnScope.QuickCreateSheetContent(
         QuickDatePicker(state.date, onSelect = vm::onDateChange, onDismiss = { showDatePicker = false })
     }
 
+    val titleStyle = MaterialTheme.typography.titleMedium.copy(fontSize = 18.sp)
+    val keypadVisible = !state.allDay && state.keypadActive && !titleFocused && !imeVisible
+    val onTitleFocused: (Boolean) -> Unit = { focused ->
+        titleFocused = focused
+        if (focused) vm.setKeypadActive(false)
+    }
+
+    fun openFullMode() {
+        val pending = vm.switchToFullMode() ?: return
+        keyboard?.hide()
+        onOpenFullEditor(pending)
+    }
+
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        // ModalBottomSheet 内容区已按输入法高度压缩，判定时把输入法当前高度加回来：竖屏弹出输入法
+        // 不会误切换成紧凑布局，输入法动画过程中两者之和不变，也不会来回抖动。
+        val imeHeight = with(LocalDensity.current) { WindowInsets.ime.getBottom(this).toDp() }
+        val availableHeight = maxHeight + imeHeight
+        if (availableHeight < CompactHeightThreshold) {
+            CompactSheetBody(
+                state = state, vm = vm, canDismiss = canDismiss, keypadVisible = keypadVisible,
+                titleStyle = titleStyle, titleFocus = titleFocus, onTitleFocused = onTitleFocused,
+                onEditTime = ::showKeypad, onOpenFullMode = ::openFullMode, onCancelled = onCancelled,
+                onShowDatePicker = { showDatePicker = true }, availableHeight = maxHeight,
+            )
+        } else {
+            RegularSheetBody(
+                state = state, vm = vm, canDismiss = canDismiss, keypadVisible = keypadVisible,
+                titleStyle = titleStyle, titleFocus = titleFocus, onTitleFocused = onTitleFocused,
+                onEditTime = ::showKeypad, onOpenFullMode = ::openFullMode, onCancelled = onCancelled,
+                onShowDatePicker = { showDatePicker = true },
+            )
+        }
+    }
+}
+
+/** 内容区可用高度（不含输入法压缩）低于该值时切换为紧凑布局：横屏 411dp 高的窗口扣掉系统栏与拖动条后约 315dp。 */
+private val CompactHeightThreshold = 480.dp
+private val CompactTitleRowHeight = 58.dp
+private val CompactTimeRowHeight = 48.dp
+private val CompactSpacing = 4.dp
+private val CompactVerticalPadding = 4.dp
+private val CompactFullKeyHeight = 44.dp
+private val CompactReducedKeyHeight = 40.dp
+
+/**
+ * 紧凑布局按键高度：可用高度放得下 44dp 按键时用 44dp，否则降到 40dp。
+ * 预算 = 标题行（M3 单行输入框自然高度）+ 时间行 + 7 个 4dp（行间 2 个、拨盘行间 3 个、上下内边距 2 个）+ 四行按键。
+ */
+internal fun compactKeyHeight(availableHeight: Dp): Dp {
+    fun budget(keyHeight: Dp): Dp = CompactTitleRowHeight + CompactTimeRowHeight +
+        CompactSpacing * 5 + CompactVerticalPadding * 2 + keyHeight * 4
+    return if (availableHeight >= budget(CompactFullKeyHeight)) CompactFullKeyHeight else CompactReducedKeyHeight
+}
+
+/** 紧凑布局拨盘区（四行按键 + 三个行距）的高度，左列「保存日程」以此贴底。 */
+internal fun compactKeypadHeight(keyHeight: Dp, rowSpacing: Dp): Dp = keyHeight * 4 + rowSpacing * 3
+
+/** 抽屉正文需要单独显示的错误信息；「当前没有可编辑的日历」固定显示在标题下方，不重复。 */
+private fun QuickCreateUiState.visibleError(): String? = error?.takeUnless { it == "当前没有可编辑的日历" }
+
+/** 常规（竖屏）布局：标题行 + 可滚动正文 + 底部固定的「保存日程」。 */
+@Composable
+private fun RegularSheetBody(
+    state: QuickCreateUiState,
+    vm: QuickCreateViewModel,
+    canDismiss: Boolean,
+    keypadVisible: Boolean,
+    titleStyle: TextStyle,
+    titleFocus: FocusRequester,
+    onTitleFocused: (Boolean) -> Unit,
+    onEditTime: () -> Unit,
+    onOpenFullMode: () -> Unit,
+    onCancelled: () -> Unit,
+    onShowDatePicker: () -> Unit,
+) {
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("新建日程", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+            SheetActions(state.loading, canDismiss, onOpenFullMode, onCancelled)
+        }
+        if (state.loading) {
+            CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally).padding(12.dp))
+        } else {
+            Column(
+                Modifier.weight(1f, fill = false).fillMaxWidth().verticalScroll(rememberScrollState())
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                TitleCalendarRow(state, titleStyle, vm::onCalendarChange) { modifier ->
+                    TitleField(state, vm, titleStyle, titleFocus, canDismiss, onTitleFocused, onEditTime, modifier)
+                }
+                if (state.candidates.isEmpty()) QuickError("当前没有可编辑的日历")
+                TimeRow(state, vm, keypadVisible, Modifier.fillMaxWidth(), onEditTime)
+                if (keypadVisible) KeypadWorkspace(state, vm, onDatePicker = onShowDatePicker)
+                else FlowSettings(state, vm, onDatePicker = onShowDatePicker)
+            }
+            state.visibleError()?.let { message -> QuickError(message, Modifier.padding(horizontal = 12.dp)) }
+            SaveButton(state, vm, canDismiss, Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp))
+        }
+    }
+}
+
+/**
+ * 紧凑（横屏等高度受限）布局：去掉独立的「新建日程」标题行，操作图标并入标题行右端；
+ * 拨盘态由「标题行 → 时间行 → 左列（开始 / 时长 / 出错信息 / 保存）+ 右列拨盘」组成，一屏放得下时不需滚动，
+ * 放不下（出错信息、日历换行、字体放大等）时整列滚动而不裁切。
+ */
+@Composable
+private fun CompactSheetBody(
+    state: QuickCreateUiState,
+    vm: QuickCreateViewModel,
+    canDismiss: Boolean,
+    keypadVisible: Boolean,
+    titleStyle: TextStyle,
+    titleFocus: FocusRequester,
+    onTitleFocused: (Boolean) -> Unit,
+    onEditTime: () -> Unit,
+    onOpenFullMode: () -> Unit,
+    onCancelled: () -> Unit,
+    onShowDatePicker: () -> Unit,
+    availableHeight: Dp,
+) {
+    if (state.loading) {
+        Box(Modifier.fillMaxWidth().fillMaxHeight(), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(Modifier.padding(12.dp))
+        }
+        return
+    }
+    val keyHeight = compactKeyHeight(availableHeight)
+    // 内容不足一屏时在抽屉内垂直居中；超出时整列滚动。
+    Column(Modifier.fillMaxWidth().fillMaxHeight().verticalScroll(rememberScrollState())) {
+        Box(Modifier.fillMaxWidth().heightIn(min = availableHeight), contentAlignment = Alignment.Center) {
+            Column(
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = CompactVerticalPadding),
+                verticalArrangement = Arrangement.spacedBy(CompactSpacing),
+            ) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(CompactSpacing),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TitleCalendarRow(state, titleStyle, vm::onCalendarChange, Modifier.weight(1f)) { modifier ->
+                        TitleField(state, vm, titleStyle, titleFocus, canDismiss, onTitleFocused, onEditTime, modifier)
+                    }
+                    SheetActions(state.loading, canDismiss, onOpenFullMode, onCancelled)
+                }
+                // 「当前没有可编辑的日历」在紧凑布局里与其它错误共用同一个槽位，不额外占用标题下方的一行。
+                val compactError = if (state.candidates.isEmpty()) "当前没有可编辑的日历" else state.error
+                TimeRow(state, vm, keypadVisible, Modifier.fillMaxWidth(), onEditTime)
+                if (keypadVisible) {
+                    CompactKeypadWorkspace(state, vm, canDismiss, keyHeight, compactError, onShowDatePicker)
+                } else {
+                    FlowSettings(state, vm, onDatePicker = onShowDatePicker)
+                    compactError?.let { QuickError(it, Modifier.fillMaxWidth()) }
+                    SaveButton(state, vm, canDismiss, Modifier.fillMaxWidth())
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SheetActions(loading: Boolean, canDismiss: Boolean, onOpenFullMode: () -> Unit, onClose: () -> Unit) {
+    IconButton(enabled = canDismiss && !loading, onClick = onOpenFullMode) {
+        Icon(Icons.Outlined.OpenInFull, contentDescription = "完整模式")
+    }
+    IconButton(onClick = onClose, enabled = canDismiss) { Icon(Icons.Outlined.Close, contentDescription = "关闭") }
+}
+
+@Composable
+private fun TitleField(
+    state: QuickCreateUiState,
+    vm: QuickCreateViewModel,
+    titleStyle: TextStyle,
+    titleFocus: FocusRequester,
+    canDismiss: Boolean,
+    onTitleFocused: (Boolean) -> Unit,
+    onEditTime: () -> Unit,
+    modifier: Modifier,
+) {
+    EditorTitleField(
+        title = state.title,
+        onTitleChange = vm::onTitleChange,
+        modifier = modifier.heightIn(min = 48.dp).focusRequester(titleFocus).onFocusChanged { onTitleFocused(it.isFocused) },
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+        keyboardActions = KeyboardActions(onNext = { onEditTime() }, onDone = { onEditTime() }),
+        textStyle = titleStyle,
+        enabled = canDismiss,
+    )
+}
+
+@Composable
+private fun TimeRow(
+    state: QuickCreateUiState,
+    vm: QuickCreateViewModel,
+    keypadVisible: Boolean,
+    modifier: Modifier,
+    onEditTime: () -> Unit,
+) {
     Row(
-        Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 12.dp),
+        modifier,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text("新建日程", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-        IconButton(
-            enabled = canDismiss && !state.loading,
-            onClick = {
-                val pending = vm.switchToFullMode() ?: return@IconButton
-                keyboard?.hide()
-                onOpenFullEditor(pending)
-            },
-        ) { Icon(Icons.Outlined.OpenInFull, contentDescription = "完整模式") }
-        IconButton(onClick = onCancelled, enabled = canDismiss) { Icon(Icons.Outlined.Close, contentDescription = "关闭") }
+        TimePreview(state, keypadVisible, Modifier.weight(1f), onEditTime)
+        AllDayToggle(state.allDay, vm::onAllDayChange)
     }
-    if (state.loading) {
-        CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally).padding(12.dp))
-    } else {
-        val keypadVisible = !state.allDay && state.keypadActive && !titleFocused && !imeVisible
-        Column(
-            Modifier.weight(1f, fill = false).fillMaxWidth().verticalScroll(rememberScrollState())
-                .padding(horizontal = 12.dp, vertical = 4.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            val titleStyle = MaterialTheme.typography.titleMedium.copy(fontSize = 18.sp)
-            TitleCalendarRow(state, titleStyle, vm::onCalendarChange) { modifier ->
-                EditorTitleField(
-                    title = state.title,
-                    onTitleChange = vm::onTitleChange,
-                    modifier = modifier.heightIn(min = 48.dp).focusRequester(titleFocus).onFocusChanged {
-                        titleFocused = it.isFocused
-                        if (titleFocused) vm.setKeypadActive(false)
-                    },
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-                    keyboardActions = KeyboardActions(onNext = { showKeypad() }, onDone = { showKeypad() }),
-                    textStyle = titleStyle,
-                    enabled = canDismiss,
-                )
-            }
-            if (state.candidates.isEmpty()) QuickError("当前没有可编辑的日历")
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                TimePreview(state, keypadVisible, Modifier.weight(1f), ::showKeypad)
-                AllDayToggle(state.allDay, vm::onAllDayChange)
-            }
-            if (keypadVisible) {
-                KeypadWorkspace(state, vm, onDatePicker = { showDatePicker = true })
-            } else {
-                FlowSettings(state, vm, onDatePicker = { showDatePicker = true })
-            }
-        }
-        state.error?.takeUnless { it == "当前没有可编辑的日历" }?.let { message ->
-            QuickError(message, Modifier.padding(horizontal = 12.dp))
-        }
-        Button(
-            onClick = vm::save,
-            enabled = state.canSave && canDismiss,
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp).heightIn(min = 48.dp),
-            shape = CircleShape,
-        ) {
-            if (state.saving) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-            else Text("保存日程")
-        }
+}
+
+@Composable
+private fun SaveButton(state: QuickCreateUiState, vm: QuickCreateViewModel, canDismiss: Boolean, modifier: Modifier) {
+    Button(
+        onClick = vm::save,
+        enabled = state.canSave && canDismiss,
+        modifier = modifier.heightIn(min = 48.dp),
+        shape = CircleShape,
+    ) {
+        if (state.saving) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+        else Text("保存日程")
     }
 }
 
@@ -248,14 +410,15 @@ private fun TitleCalendarRow(
     state: QuickCreateUiState,
     titleStyle: TextStyle,
     onCalendarChange: (String) -> Unit,
+    modifier: Modifier = Modifier,
     title: @Composable (Modifier) -> Unit,
 ) {
     val calendars = state.candidates
     if (calendars.isEmpty()) {
-        title(Modifier.fillMaxWidth())
+        title(modifier.fillMaxWidth())
         return
     }
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
+    BoxWithConstraints(modifier.fillMaxWidth()) {
         val measurer = rememberTextMeasurer()
         val density = LocalDensity.current
         val chipStyle = MaterialTheme.typography.labelLarge
@@ -331,16 +494,61 @@ private fun TimePreview(state: QuickCreateUiState, keypadVisible: Boolean, modif
 private fun KeypadWorkspace(state: QuickCreateUiState, vm: QuickCreateViewModel, onDatePicker: () -> Unit) {
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Column(Modifier.weight(0.38f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            QuickMenu(EventText.monthDayInYear(state.date, LocalDate.now()), "开始日期", caption = "开始") { close ->
-                DateOptions(vm::onDateChange, onDatePicker, close)
-            }
-            QuickMenu(state.duration.label, "时长", caption = "时长") { close ->
-                QuickDurationOption.entries.forEach { option ->
-                    DropdownMenuItem(text = { Text(option.label) }, onClick = { vm.onDurationChange(option); close() })
-                }
-            }
+            StartDateMenu(state, vm, onDatePicker)
+            DurationMenu(state, vm)
         }
         EmbeddedTimeKeypad(state.timeParser, vm::onKeypadChange, Modifier.weight(0.62f), compact = true)
+    }
+}
+
+/**
+ * 紧凑布局拨盘态：左列以拨盘高度为最小高度，「开始」「时长」在上（出错信息紧随其后），「保存日程」贴底；
+ * 出错信息把左列撑高时整行随之增高而不是裁切。按键高度受 [LocalMinimumInteractiveComponentSize] 约束，
+ * 这里把最小触控尺寸设为 44dp，按键才能从默认的 48dp 收到 44dp。
+ */
+@Composable
+private fun CompactKeypadWorkspace(
+    state: QuickCreateUiState,
+    vm: QuickCreateViewModel,
+    canDismiss: Boolean,
+    keyHeight: Dp,
+    error: String?,
+    onDatePicker: () -> Unit,
+) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(
+            Modifier.weight(0.38f).heightIn(min = compactKeypadHeight(keyHeight, CompactSpacing)),
+            verticalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(CompactSpacing)) {
+                StartDateMenu(state, vm, onDatePicker)
+                DurationMenu(state, vm)
+                error?.let { QuickError(it) }
+            }
+            SaveButton(state, vm, canDismiss, Modifier.fillMaxWidth().padding(top = CompactSpacing))
+        }
+        CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides keyHeight) {
+            EmbeddedTimeKeypad(
+                state.timeParser, vm::onKeypadChange, Modifier.weight(0.62f),
+                compact = true, keyHeight = keyHeight, rowSpacing = CompactSpacing,
+            )
+        }
+    }
+}
+
+@Composable
+private fun StartDateMenu(state: QuickCreateUiState, vm: QuickCreateViewModel, onDatePicker: () -> Unit) {
+    QuickMenu(EventText.monthDayInYear(state.date, LocalDate.now()), "开始日期", caption = "开始") { close ->
+        DateOptions(vm::onDateChange, onDatePicker, close)
+    }
+}
+
+@Composable
+private fun DurationMenu(state: QuickCreateUiState, vm: QuickCreateViewModel) {
+    QuickMenu(state.duration.label, "时长", caption = "时长") { close ->
+        QuickDurationOption.entries.forEach { option ->
+            DropdownMenuItem(text = { Text(option.label) }, onClick = { vm.onDurationChange(option); close() })
+        }
     }
 }
 

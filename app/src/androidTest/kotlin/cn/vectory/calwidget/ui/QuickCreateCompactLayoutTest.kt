@@ -1,0 +1,353 @@
+package cn.vectory.calwidget.ui
+
+import android.Manifest
+import android.app.Activity
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.os.ParcelFileDescriptor
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.ComposeTimeoutException
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.SemanticsNodeInteraction
+import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.click
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasAnyDescendant
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.hasTextExactly
+import androidx.compose.ui.test.isDisplayed
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performImeAction
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.printToString
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.DpRect
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.test.core.app.ActivityScenario
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import cn.vectory.calwidget.MainActivity
+import cn.vectory.calwidget.ui.navigation.DeepLink
+import cn.vectory.calwidget.ui.navigation.Routes
+import cn.vectory.calwidget.ui.quickcreate.QuickCreateHost
+import cn.vectory.calwidget.ui.quickcreate.QuickCreateRequest
+import cn.vectory.calwidget.ui.quickcreate.QuickCreateSheetContent
+import cn.vectory.calwidget.ui.theme.CalWidgetTheme
+import java.io.File
+import kotlin.math.abs
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/**
+ * 横屏（高度受限）时快捷创建抽屉切换为紧凑布局：拨盘、保存按钮无需滚动即可完整看到；
+ * 竖屏布局（「新建日程」标题行 + 滚动正文 + 底部固定「保存日程」）保持不变。
+ */
+@RunWith(AndroidJUnit4::class)
+class QuickCreateCompactLayoutTest {
+    @get:Rule val compose = createEmptyComposeRule()
+    private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val context = instrumentation.targetContext
+
+    /** 抽屉正文（标题栏位于其中的可滚动区域；横屏时「保存日程」也在其中）。 */
+    private val sheetBody = hasScrollAction() and hasAnyDescendant(hasContentDescription("日程标题"))
+
+    @Test
+    fun landscapeKeypadIsFullyVisibleWithoutScrolling() {
+        grantNotifications()
+        withTestCalendars(context, listOf("工作", "个人")) {
+            openQuickCreate(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE) {
+                val visible = compose.onNode(sheetBody).getUnclippedBoundsInRoot()
+                assertEquals("紧凑布局下抽屉正文不应需要滚动", 0f, scrollExtent(), 0.5f)
+                compose.onNodeWithText("新建日程").assertDoesNotExist()
+
+                val title = inSheet(hasContentDescription("日程标题")).assertIsDisplayed().inside(visible)
+                for (icon in listOf("完整模式", "关闭")) {
+                    val bounds = inSheet(hasContentDescription(icon)).assertIsDisplayed().inside(visible)
+                    val centerY = bounds.top + (bounds.bottom - bounds.top) / 2
+                    assertTrue("$icon 应与标题同一行：$bounds vs $title", centerY >= title.top && centerY <= title.bottom)
+                }
+                inSheet(hasTextExactly("全天")).assertIsDisplayed().inside(visible)
+                inSheet(hasContentDescription("开始日期，", substring = true)).assertIsDisplayed().inside(visible)
+                inSheet(hasContentDescription("时长，", substring = true)).assertIsDisplayed().inside(visible)
+
+                val keyOne = key("1").assertHeightIsAtLeast(44.dp).inside(visible)
+                for (digit in listOf("2", "3", "4", "5", "6", "7", "8", "9", "0")) {
+                    key(digit).assertHeightIsAtLeast(44.dp).inside(visible)
+                }
+                inSheet(hasContentDescription("退格")).assertIsDisplayed().inside(visible)
+                inSheet(hasTextExactly("清空")).assertIsDisplayed().inside(visible)
+
+                val save = inSheet(hasTextExactly("保存日程")).assertHeightIsAtLeast(44.dp).inside(visible)
+                assertTrue("保存按钮在左列，不应与拨盘重叠：$save vs $keyOne", save.right <= keyOne.left)
+                val backspace = inSheet(hasContentDescription("退格")).getUnclippedBoundsInRoot()
+                assertTrue("保存按钮应与拨盘底对齐：$save vs $backspace", abs(save.bottom.value - backspace.bottom.value) <= 2f)
+                snapshot("landscape-keypad")
+
+                // 全天：拨盘收起改为「开始 / 时长」快捷芯片，摘要替代时间预览，正文仍完整可见、无需滚动。
+                inSheet(hasTextExactly("全天")).performClick()
+                compose.waitForIdle()
+                inSheet(hasText("12月2日 · 全天")).assertIsDisplayed().inside(visible)
+                key("1").assertDoesNotExist()
+                for (chip in listOf("今天", "明天", "后天", "12月2日", "1天", "2天", "3天")) {
+                    inSheet(hasTextExactly(chip)).assertIsDisplayed().inside(visible)
+                }
+                inSheet(hasTextExactly("保存日程")).assertIsDisplayed().inside(visible)
+                assertEquals("全天状态正文不应需要滚动", 0f, scrollExtent(), 0.5f)
+                snapshot("landscape-all-day")
+            }
+        }
+    }
+
+    @Test
+    fun landscapeTitleStaysAboveImeAndKeypadRestoresAfterwards() {
+        grantNotifications()
+        withTestCalendars(context, listOf("工作")) {
+            openQuickCreate(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE) {
+                val full = compose.onNode(sheetBody).getUnclippedBoundsInRoot()
+                inSheet(hasContentDescription("日程标题")).performTouchInput { click() }
+                compose.waitUntil(5_000) { imeShown() }
+                compose.waitUntil(5_000) { compose.onNode(sheetBody).getUnclippedBoundsInRoot().bottom < full.bottom - 50.dp }
+                compose.waitForIdle()
+                val withIme = compose.onNode(sheetBody).getUnclippedBoundsInRoot()
+                assertTrue("输入法弹出后抽屉应变矮：$withIme vs $full", withIme.bottom < full.bottom)
+                inSheet(hasContentDescription("日程标题")).assertIsDisplayed().inside(withIme)
+                inSheet(hasContentDescription("关闭")).assertIsDisplayed().inside(withIme)
+                compose.onNodeWithContentDescription("退格").assertDoesNotExist()
+                snapshot("landscape-title-ime")
+
+                inSheet(hasContentDescription("日程标题")).performImeAction()
+                compose.waitUntil(5_000) { !imeShown() }
+                compose.waitUntil(5_000) { compose.onNodeWithContentDescription("退格").isDisplayed() }
+                compose.waitUntil(5_000) { compose.onNode(sheetBody).getUnclippedBoundsInRoot().bottom >= full.bottom - 1.dp }
+                compose.waitForIdle()
+                assertEquals("输入法收起后拨盘应完整恢复、无需滚动", 0f, scrollExtent(), 0.5f)
+                val restored = compose.onNode(sheetBody).getUnclippedBoundsInRoot()
+                for (digit in listOf("1", "5", "9", "0")) key(digit).assertIsDisplayed().inside(restored)
+                inSheet(hasTextExactly("保存日程")).assertIsDisplayed().inside(restored)
+                snapshot("landscape-keypad-after-ime")
+            }
+        }
+    }
+
+    @Test
+    fun portraitKeepsHeaderScrollingBodyAndBottomSaveButton() {
+        grantNotifications()
+        withTestCalendars(context, listOf("工作", "个人")) {
+            openQuickCreate(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT, date = "2026-11-24", time = "13:30") {
+                val header = compose.onNodeWithText("新建日程").assertIsDisplayed().getUnclippedBoundsInRoot()
+                val title = inSheet(hasContentDescription("日程标题")).assertIsDisplayed().getUnclippedBoundsInRoot()
+                val save = compose.onNodeWithText("保存日程").assertIsDisplayed().getUnclippedBoundsInRoot()
+                val body = compose.onNode(sheetBody).getUnclippedBoundsInRoot()
+                assertTrue("标题行应在「新建日程」下方：$title vs $header", header.bottom <= title.top)
+                assertTrue("正文应在标题行下方：$body vs $header", header.bottom <= body.top)
+                assertTrue("「保存日程」应固定在正文下方：$save vs $body", body.bottom <= save.top)
+                assertTrue("标题应在正文内：$title vs $body", title.bottom <= body.bottom)
+                for (digit in listOf("1", "5", "9", "0")) key(digit).assertHeightIsAtLeast(48.dp)
+                inSheet(hasTextExactly("全天")).assertHeightIsAtLeast(48.dp)
+                assertEquals(1, compose.onAllNodesWithText("全天").fetchSemanticsNodes().size)
+                compose.onNodeWithText("13:30").assertIsDisplayed()
+                snapshot("portrait-keypad")
+
+                // 标题聚焦、输入法弹出：仍是竖屏常规布局（标题行、「保存日程」位置不变）。
+                compose.onNodeWithContentDescription("日程标题").performTouchInput { click() }
+                compose.waitUntil(10_000) { imeShown() }
+                compose.waitForIdle()
+                compose.onNodeWithText("新建日程").assertIsDisplayed()
+                compose.onNodeWithText("保存日程").assertIsDisplayed()
+                inSheet(hasContentDescription("日程标题")).assertIsDisplayed().assertIsFocused()
+                key("1").assertDoesNotExist()
+                compose.onNodeWithContentDescription("日程标题").performTextInput("Draft-A")
+                compose.waitForIdle()
+                snapshot("portrait-title-ime")
+                compose.onNodeWithContentDescription("日程标题").performImeAction()
+                compose.waitUntil(10_000) { !imeShown() }
+                compose.waitForIdle()
+                key("1").assertIsDisplayed()
+
+                // 全天：拨盘收起、摘要替代时间预览，标题行与「保存日程」位置不变。
+                inSheet(hasTextExactly("全天")).performClick()
+                compose.waitForIdle()
+                inSheet(hasText("11月24日 · 全天")).assertIsDisplayed()
+                key("1").assertDoesNotExist()
+                val saveAllDay = compose.onNodeWithText("保存日程").assertIsDisplayed().getUnclippedBoundsInRoot()
+                assertEquals("切换全天不应移动「保存日程」", save.top.value, saveAllDay.top.value, 1f)
+                snapshot("portrait-all-day-single")
+            }
+        }
+    }
+
+    @Test
+    fun landscapeNarrowSheetWithDoubleFontScaleAndCalendarMenuScrollsWithoutOverlap() {
+        grantNotifications()
+        val names = listOf("工作日历的完整中文名称", "个人日历的完整中文名称", "家庭日历的完整中文名称", "第四本日历")
+        withTestCalendars(context, names) { ids ->
+            ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
+                try {
+                    scenario.onActivity { it.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE }
+                    compose.waitUntil(15_000) { context.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE }
+                    scenario.onActivity { activity ->
+                        val host = ViewModelProvider(activity)[QuickCreateHost::class.java]
+                        val request = QuickCreateRequest("2026-12-31", "15:30", ids.first())
+                        host.open(request)
+                        val vm = host.editor(request)
+                        activity.setContent {
+                            val density = LocalDensity.current
+                            val state by vm.state.collectAsStateWithLifecycle()
+                            CompositionLocalProvider(LocalDensity provides Density(density.density, 2f)) {
+                                CalWidgetTheme(darkTheme = false) {
+                                    Column(Modifier.width(360.dp)) {
+                                        QuickCreateSheetContent(state, vm, canDismiss = true, onOpenFullEditor = {}, onCancelled = {})
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    compose.waitForIdle()
+                    val visible = compose.onNode(sheetBody).getUnclippedBoundsInRoot()
+                    snapshot("landscape-360dp-font-scale-2-four-calendars")
+                    assertTrue("字体放大后正文允许滚动", scrollExtent() > 0f)
+                    compose.onNodeWithText("新建日程").assertDoesNotExist()
+
+                    val title = inSheet(hasContentDescription("日程标题")).assertIsDisplayed().insideHorizontally(visible)
+                    val menu = inSheet(hasContentDescription("选择日历，", substring = true)).assertIsDisplayed().insideHorizontally(visible)
+                    assertTrue("日历下拉不应与标题重叠：$menu vs $title", menu.top >= title.bottom - 1.dp || menu.left >= title.right - 1.dp)
+                    val time = inSheet(hasText("15:30")).assertIsDisplayed().insideHorizontally(visible)
+                    val toggle = inSheet(hasTextExactly("全天")).assertIsDisplayed().insideHorizontally(visible)
+                    assertTrue("$title / $time", title.bottom <= time.top)
+                    assertTrue("$time / $toggle", time.right <= toggle.left)
+                    val keyOne = key("1").insideHorizontally(visible)
+                    for (digit in listOf("2", "3", "4", "5", "6", "7", "8", "9", "0")) key(digit).insideHorizontally(visible)
+                    inSheet(hasContentDescription("退格")).insideHorizontally(visible)
+                    inSheet(hasContentDescription("开始日期，", substring = true)).insideHorizontally(visible)
+                    inSheet(hasContentDescription("时长，", substring = true)).insideHorizontally(visible)
+                    val save = inSheet(hasTextExactly("保存日程")).insideHorizontally(visible)
+                    assertTrue("保存按钮不应与拨盘重叠：$save vs $keyOne", save.right <= keyOne.left)
+
+                    inSheet(hasTextExactly("保存日程")).performScrollTo().assertIsDisplayed()
+                    key("0").assertIsDisplayed()
+                    snapshot("landscape-360dp-font-scale-2-four-calendars-scrolled")
+                } finally {
+                    restorePortrait(scenario)
+                }
+            }
+        }
+    }
+
+    private fun key(digit: String): SemanticsNodeInteraction = inSheet(hasTextExactly(digit))
+
+    private fun inSheet(matcher: SemanticsMatcher): SemanticsNodeInteraction = compose.onNode(matcher and hasAnyAncestor(sheetBody))
+
+    private fun scrollExtent(): Float =
+        compose.onNode(sheetBody).fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange].maxValue()
+
+    private fun SemanticsNodeInteraction.inside(area: DpRect, tolerance: Dp = 1.dp): DpRect {
+        val bounds = insideHorizontally(area, tolerance)
+        assertTrue("$bounds 顶部应在 $area 内", bounds.top >= area.top - tolerance)
+        assertTrue("$bounds 底部应在 $area 内", bounds.bottom <= area.bottom + tolerance)
+        return bounds
+    }
+
+    private fun SemanticsNodeInteraction.insideHorizontally(area: DpRect, tolerance: Dp = 1.dp): DpRect {
+        val bounds = getUnclippedBoundsInRoot()
+        assertTrue("$bounds 左侧应在 $area 内", bounds.left >= area.left - tolerance)
+        assertTrue("$bounds 右侧应在 $area 内", bounds.right <= area.right + tolerance)
+        return bounds
+    }
+
+    /** 把当前屏幕存到应用外部文件目录（/sdcard/Android/data/<pkg>/files/），供 adb pull 取证。 */
+    private fun snapshot(name: String) {
+        val bitmap = instrumentation.uiAutomation.takeScreenshot() ?: return
+        val dir = context.getExternalFilesDir(null) ?: return
+        File(dir, "$name.png").outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+    }
+
+    /** 通过深链打开快捷创建抽屉并锁定到指定方向，等待抽屉在新方向下重新出现。 */
+    private fun openQuickCreate(
+        orientation: Int,
+        date: String = "2026-12-02",
+        time: String = "12:10",
+        block: () -> Unit,
+    ) {
+        val intent = DeepLink.intent(context, Routes.quickCreate(date, time, null))
+        ActivityScenario.launch<MainActivity>(intent).use { scenario ->
+            try {
+                scenario.onActivity { it.requestedOrientation = orientation }
+                awaitSheetLayout(landscape = orientation == ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE)
+                compose.waitForIdle()
+                block()
+            } finally {
+                restorePortrait(scenario)
+            }
+        }
+    }
+
+    /** 等待抽屉在目标方向下以预期布局（横屏紧凑 / 竖屏常规）出现；超时附带方向、输入法与语义树，便于定位。 */
+    private fun awaitSheetLayout(landscape: Boolean) {
+        fun ready(): Boolean {
+            val rotated = (context.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) == landscape
+            val titleCount = compose.onAllNodesWithContentDescription("日程标题").fetchSemanticsNodes().size
+            // 紧凑布局没有「新建日程」文字标题行；竖屏布局有。
+            val headerCount = compose.onAllNodesWithText("新建日程").fetchSemanticsNodes().size
+            return rotated && titleCount == 1 && (headerCount == if (landscape) 0 else 1)
+        }
+        try {
+            compose.waitUntil(15_000) { runCatching { ready() }.getOrDefault(false) }
+        } catch (e: ComposeTimeoutException) {
+            val tree = runCatching { compose.onRoot(useUnmergedTree = true).printToString() }.getOrNull()
+            val expected = if (landscape) "横屏" else "竖屏"
+            val ime = if (imeShown()) "可见" else "隐藏"
+            throw AssertionError("等待抽屉布局超时：orientation=${context.resources.configuration.orientation}（期望$expected），输入法 $ime，语义树：\n$tree", e)
+        }
+    }
+
+    /** 恢复跟随传感器的竖屏，并等显示转回、旋转动画结束、输入法收起后再把模拟器留给后续测试，避免这些残留干扰它们。 */
+    private fun restorePortrait(scenario: ActivityScenario<out Activity>) {
+        scenario.onActivity { it.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED }
+        compose.waitUntil(10_000) { context.resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT }
+        compose.waitUntil(10_000) { !rotationAnimating() }
+        compose.waitUntil(10_000) { !imeShown() }
+        compose.waitForIdle()
+    }
+
+    private fun imeShown(): Boolean = shellLines("dumpsys input_method").any { it.trim() == "mInputShown=true" }
+
+    /** 窗口管理器播放旋转动画时 `dumpsys window displays` 会列出 `ScreenRotationAnimation {…}`，静止时为 `no ScreenRotationAnimation`。 */
+    private fun rotationAnimating(): Boolean =
+        shellLines("dumpsys window displays").any { it.trim().startsWith("ScreenRotationAnimation") }
+
+    private fun shellLines(command: String): List<String> =
+        ParcelFileDescriptor.AutoCloseInputStream(instrumentation.uiAutomation.executeShellCommand(command))
+            .bufferedReader().useLines { it.toList() }
+
+    private fun grantNotifications() {
+        instrumentation.uiAutomation.grantRuntimePermission(context.packageName, Manifest.permission.POST_NOTIFICATIONS)
+    }
+}

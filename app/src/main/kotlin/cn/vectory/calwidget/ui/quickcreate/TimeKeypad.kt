@@ -33,6 +33,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.dp
 import cn.vectory.calwidget.core.domain.QuickTimeInputParser
@@ -47,9 +48,11 @@ fun EmbeddedTimeKeypad(
     onChange: (QuickTimeInputParser) -> Unit,
     modifier: Modifier = Modifier,
     compact: Boolean = false,
+    keyHeight: Dp = 48.dp,
+    rowSpacing: Dp = 6.dp,
 ) {
     val haptics = LocalHapticFeedback.current
-    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(rowSpacing)) {
         keypadRows.forEach { row ->
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 8.dp)) {
                 row.forEach { key ->
@@ -66,7 +69,7 @@ fun EmbeddedTimeKeypad(
                         },
                         shape = RoundedCornerShape(14.dp),
                         color = if (key.isDigit()) CalWidgetColors.controlContainer else MaterialTheme.colorScheme.surfaceContainer,
-                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                        modifier = Modifier.weight(1f).heightIn(min = keyHeight),
                     ) {
                         BoxWithConstraints(contentAlignment = Alignment.Center) {
                             when (key) {

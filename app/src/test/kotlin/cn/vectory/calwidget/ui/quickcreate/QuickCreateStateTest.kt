@@ -5,6 +5,7 @@ import cn.vectory.calwidget.core.domain.QuickDurationOption
 import cn.vectory.calwidget.core.domain.QuickTimeInputParser
 import java.time.LocalDate
 import java.time.LocalTime
+import androidx.compose.ui.unit.dp
 import java.time.ZoneId
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertEquals
@@ -140,5 +141,17 @@ class QuickCreateStateTest {
         assertTrue(allDay.allDay)
         assertEquals(prefilled, allDay.startTime)
         assertNull(allDay.calendarId)
+    }
+
+    @Test
+    fun compactKeyHeightUsesFullKeysOnlyWhenTheWholeKeypadFits() {
+        // 横屏 640dp 宽抽屉实测可用高度约 315dp：标题 58 + 时间 48 + 5×4 行距 + 2×4 内边距 + 4×44 = 310dp，恰好放得下。
+        assertEquals(310.dp, 58.dp + 48.dp + 4.dp * 5 + 4.dp * 2 + 44.dp * 4)
+        assertEquals(44.dp, compactKeyHeight(315.dp))
+        assertEquals(44.dp, compactKeyHeight(310.dp))
+        assertEquals(40.dp, compactKeyHeight(309.dp))
+        assertEquals(40.dp, compactKeyHeight(294.dp))
+        assertEquals(188.dp, compactKeypadHeight(44.dp, 4.dp))
+        assertEquals(172.dp, compactKeypadHeight(40.dp, 4.dp))
     }
 }
