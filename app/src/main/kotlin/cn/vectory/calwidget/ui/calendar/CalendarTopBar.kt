@@ -46,13 +46,12 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import cn.vectory.calwidget.ui.common.EventText
+import cn.vectory.calwidget.ui.theme.CalTypography
 import cn.vectory.calwidget.ui.theme.CalWidgetColors
 import java.time.LocalDate
 
@@ -161,8 +160,7 @@ internal fun topBarTitle(mode: CalendarViewMode, anchorDate: LocalDate): Pair<St
     return if (mode == CalendarViewMode.WEEK) title to "第${EventText.isoWeekOfYear(ref)}周" else title to ""
 }
 
-private val capsuleStyle: TextStyle
-    @Composable get() = MaterialTheme.typography.labelLarge.copy(fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium)
+private val capsuleStyle: TextStyle get() = CalTypography.topBarAction
 
 /** 胶囊点击后切到的下一个视图的图标：不标注当前模式（当前是什么视图从内容一眼可辨），只提示点击会切到哪。 */
 internal fun CalendarViewMode.nextIcon(): ImageVector = when (next) {

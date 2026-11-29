@@ -17,15 +17,14 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import cn.vectory.calwidget.core.domain.CalendarProjection
 import cn.vectory.calwidget.core.domain.DayEntry
 import cn.vectory.calwidget.core.domain.WeekBlock
 import cn.vectory.calwidget.core.ical.EventSchedule
 import cn.vectory.calwidget.ui.common.EventText
+import cn.vectory.calwidget.ui.theme.CalTypography
 import java.time.ZoneId
 
 /** 色块上的深色文字（日历色很浅时替代白字）。 */
@@ -33,12 +32,6 @@ private val INK = Color(0xFF14171C)
 
 /** 周 / 月视图色块的统一高度：单行、紧贴文字，月视图的窄列与周视图的通栏色块同高。 */
 internal val CalendarChipHeight = 20.dp
-
-/** 月视图色块文字：10sp / 13sp，单行（与 9sp 的农历同级，名称在列宽内省略）。 */
-internal val MonthChipStyle = TextStyle(fontSize = 10.sp, lineHeight = 13.sp, fontWeight = FontWeight.Medium, fontFeatureSettings = "tnum")
-
-/** 周视图色块文字：12sp / 16sp，单行。 */
-internal val WeekChipStyle = TextStyle(fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium, fontFeatureSettings = "tnum")
 
 /**
  * 色块文字色：白色在彩色底上是用户熟悉的观感，只要白字对比度达到 3.0（WCAG 大字号下限）就用白字；
@@ -148,7 +141,7 @@ internal fun OverflowBlock(count: Int, style: TextStyle, onClick: () -> Unit, mo
     ) {
         Text(
             "+$count",
-            style = style.copy(fontSize = 10.sp, lineHeight = 13.sp),
+            style = CalTypography.chipOverflow,
             color = scheme.onSurface,
             maxLines = 1,
         )

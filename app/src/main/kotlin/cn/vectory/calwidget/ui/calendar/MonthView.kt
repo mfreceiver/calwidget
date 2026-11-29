@@ -50,14 +50,12 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import cn.vectory.calwidget.core.domain.CalendarProjection
 import cn.vectory.calwidget.core.domain.DateWindow
 import cn.vectory.calwidget.core.domain.MonthGrid
@@ -67,6 +65,7 @@ import cn.vectory.calwidget.core.domain.fitWeekBlocks
 import cn.vectory.calwidget.core.ical.EventSchedule
 import cn.vectory.calwidget.ui.common.CalendarColors
 import cn.vectory.calwidget.ui.common.EventText
+import cn.vectory.calwidget.ui.theme.CalTypography
 import cn.vectory.calwidget.ui.theme.CalWidgetColors
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
@@ -93,9 +92,6 @@ private val OVERFLOW_HEIGHT = 18.dp
 private val HEADER_HEIGHT = 24.dp
 private val FAB_CLEARANCE = 72.dp
 
-private val DayNumberStyle = TextStyle(fontSize = 14.sp, lineHeight = 18.sp, fontWeight = FontWeight.Medium, fontFeatureSettings = "tnum")
-private val LunarStyle = TextStyle(fontSize = 9.sp, lineHeight = 11.sp, fontFeatureSettings = "tnum")
-private val WeekNumberStyle = TextStyle(fontSize = 11.sp, lineHeight = 14.sp, fontWeight = FontWeight.Medium, fontFeatureSettings = "tnum")
 
 /** 一周行的排布结果（像素）：色块位置、各列隐藏数与行高。 */
 private class MonthRowPlan(val blocks: List<WeekBlock>, val fit: WeekFit, val height: Float)
@@ -288,7 +284,7 @@ private fun MonthWeekRow(
             }
             // 选中日整格高亮：在日期格点击区之上、日期带与色块之下（不消费点击）。
             SelectedCellHighlight(selectedCol >= 0)
-            Box(Modifier.clearAndSetSemantics { }) { Text(weekNumber, style = WeekNumberStyle, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            Box(Modifier.clearAndSetSemantics { }) { Text(weekNumber, style = CalTypography.weekNumber, color = MaterialTheme.colorScheme.onSurfaceVariant) }
             dates.forEach { date ->
                 DayBand(
                     date = date,
@@ -303,7 +299,7 @@ private fun MonthWeekRow(
                 CompactEventBlock(
                     text = monthChipText(block),
                     color = CalendarColors.parse(colorOf(block.item.event.calendarId)),
-                    style = MonthChipStyle,
+                    style = CalTypography.chipMonth,
                     onClick = { callbacks.onOpenDetail(block.item.event.id, block.item.occurrence.start.toEpochMilli()) },
                     description = chipDescription(block.entry, zone, calendarNameOf(block.item.event.calendarId)),
                 )
@@ -312,7 +308,7 @@ private fun MonthWeekRow(
                 if (hidden > 0) {
                     OverflowBlock(
                         count = hidden,
-                        style = MonthChipStyle,
+                        style = CalTypography.chipMonth,
                         onClick = { callbacks.onOverflow(dates[col]) },
                         modifier = Modifier.testTag("月溢出-${dates[col]}"),
                     )
@@ -374,8 +370,8 @@ private fun MonthWeekRow(
 
 /** 日期带：日号（今天红字加粗，选中日加粗；选中日的强调由整格高亮 [SelectedCellHighlight] 承担）+ 内联农历。语义由外层日期格提供，这里的文字对读屏隐藏。 */
 /**
- * 选中日的整格高亮：淡主色填充 + 主色描边，描边透明度缓慢呼吸，让当前选中的那一天在网格里一眼可见。
- * 本身不带点击（点击由最底层的日期格消费），只画图。测试环境会停用无限动画。
+ * 选中日的整格高亮（直角矩形，与网格格完全对齐）：日期-农历那一条整条填充主色，其余部分铺淡主色，
+ * 外框主色描边的透明度缓慢呼吸。本身不带点击（点击由最底层的日期格消费），只画图；测试环境会停用无限动画。
  */
 @Composable
 private fun SelectedCellHighlight(active: Boolean, modifier: Modifier = Modifier) {
@@ -391,21 +387,25 @@ private fun SelectedCellHighlight(active: Boolean, modifier: Modifier = Modifier
         animationSpec = infiniteRepeatable(tween(1_500, easing = FastOutSlowInEasing), RepeatMode.Reverse),
         label = "描边透明度",
     )
-    Box(
+    Column(
         modifier
-            .padding(1.5.dp)
-            .background(primary.copy(alpha = 0.10f), RoundedCornerShape(10.dp))
-            .border(1.5.dp, primary.copy(alpha = borderAlpha), RoundedCornerShape(10.dp)),
-    )
+            .border(1.5.dp, primary.copy(alpha = borderAlpha))
+            .background(primary.copy(alpha = 0.12f)),
+    ) {
+        Box(Modifier.fillMaxWidth().height(BAND_HEIGHT).background(primary))
+    }
 }
 
 @Composable
 private fun DayBand(date: LocalDate, isToday: Boolean, isSelected: Boolean, inMonth: Boolean, lunar: String?) {
     val scheme = MaterialTheme.colorScheme
+    // 选中日的日期带整条填充主色，日号与农历在上层用 onPrimary；其余按今天 / 本月 / 相邻月取色。
     val numberColor = when {
+        isSelected -> scheme.onPrimary
         isToday -> CalWidgetColors.weekendTint
         inMonth -> scheme.onSurface
-        else -> scheme.onSurface.copy(alpha = 0.38f)
+        // 相邻月日期弱化但不至于读不出：62% 在浅 / 深色下约 4.7 : 1 / 7 : 1（本月 16 : 1），仍一眼可辨。
+        else -> scheme.onSurface.copy(alpha = 0.62f)
     }
     Row(
         Modifier.clearAndSetSemantics { }.padding(horizontal = 2.dp),
@@ -415,7 +415,7 @@ private fun DayBand(date: LocalDate, isToday: Boolean, isSelected: Boolean, inMo
         Box {
             Text(
                 date.dayOfMonth.toString(),
-                style = DayNumberStyle,
+                style = CalTypography.dayNumber,
                 fontWeight = if (isToday || isSelected) FontWeight.Bold else FontWeight.Normal,
                 color = numberColor,
                 maxLines = 1,
@@ -424,8 +424,12 @@ private fun DayBand(date: LocalDate, isToday: Boolean, isSelected: Boolean, inMo
         if (lunar != null) {
             Text(
                 lunar,
-                style = LunarStyle,
-                color = if (inMonth) scheme.onSurfaceVariant else scheme.onSurfaceVariant.copy(alpha = 0.5f),
+                style = CalTypography.lunarInline,
+                color = when {
+                    isSelected -> scheme.onPrimary
+                    inMonth -> scheme.onSurfaceVariant
+                    else -> scheme.onSurfaceVariant.copy(alpha = 0.8f) // 浅色约 4.3 : 1（本月农历 7 : 1）
+                },
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false),

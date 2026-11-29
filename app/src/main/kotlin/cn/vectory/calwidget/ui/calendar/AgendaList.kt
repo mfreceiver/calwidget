@@ -231,33 +231,32 @@ internal fun AgendaList(
     }
 }
 
+/** 日期组头：「11月30日 · 周一」+ 农历。不加「今天 / 昨天 / 明天」之类的文字标注，今天靠样式区分（主色文字 + 淡主色底条）。 */
 @Composable
 private fun AgendaHeading(date: LocalDate, today: LocalDate, showLunar: Boolean, zone: ZoneId) {
     val scheme = MaterialTheme.colorScheme
-    val relative = when (date) {
-        today -> "今天"
-        today.plusDays(1) -> "明天"
-        today.minusDays(1) -> "昨天"
-        else -> null
-    }
+    val isToday = date == today
     Row(
-        Modifier.fillMaxWidth().testTag("列表日期-$date").padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 4.dp),
+        Modifier.fillMaxWidth().testTag("列表日期-$date")
+            .background(if (isToday) scheme.primary.copy(alpha = 0.10f) else Color.Transparent)
+            .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Text(
-            listOfNotNull(relative, EventText.monthDayInYear(date, today), EventText.weekday(date)).joinToString(" · "),
+            listOf(EventText.monthDayInYear(date, today), EventText.weekday(date)).joinToString(" · "),
             style = MaterialTheme.typography.titleSmall,
             fontWeight = FontWeight.SemiBold,
             color = when {
-                date == today -> scheme.primary
+                isToday -> scheme.primary
                 date.dayOfWeek.value >= 6 -> CalWidgetColors.weekendTint
                 else -> scheme.onSurface
             },
             modifier = Modifier.weight(1f),
         )
         if (showLunar) {
-            Text(Lunar.monthDayLabel(date, zone), style = MaterialTheme.typography.labelMedium, color = scheme.onSurfaceVariant)
+            Text(Lunar.monthDayLabel(date, zone), style = MaterialTheme.typography.labelMedium,
+                color = if (isToday) scheme.primary else scheme.onSurfaceVariant)
         }
     }
 }

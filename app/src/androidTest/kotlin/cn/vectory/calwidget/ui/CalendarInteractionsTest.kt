@@ -155,8 +155,13 @@ class CalendarInteractionsTest {
             returnButton.assertDoesNotExist()
 
             // 翻到别的月份：「今」出现在 + 按钮正上方，FAB 不动；点它回到今天所在月并选中今天。
+            // 每次都在当前显示的页上滑（上一页滑出屏幕后不能再在它上面注入触摸）。
             val thisMonth = monthPage(today)
-            thisMonth.performTouchInput { swipeLeft() }
+            var shownMonth = today
+            repeat(monthSwipesUntilTodayHidden(today)) {
+                monthPage(shownMonth).performTouchInput { swipeLeft() }
+                shownMonth = shownMonth.plusMonths(1)
+            }
             returnButton.assertIsDisplayed()
             val shown = returnButton.fetchSemanticsNode().boundsInRoot
             assertEquals(with(density) { 44.dp.toPx() }, shown.width, 1f)
@@ -211,17 +216,26 @@ class CalendarInteractionsTest {
                 val destination = if (mode == CalendarViewMode.MONTH) monthPage(today) else weekPage(weekStart)
                 val base = destination.getUnclippedBoundsInRoot()
                 val fabAnchor = newEventFab().fetchSemanticsNode().boundsInRoot
-                destination.performTouchInput { swipeLeft() }
+                val swipes = if (mode == CalendarViewMode.MONTH) monthSwipesUntilTodayHidden(today) else 1
+                var shownDate = if (mode == CalendarViewMode.MONTH) today else weekStart
+                repeat(swipes) {
+                    page(mode, shownDate).performTouchInput { swipeLeft() }
+                    shownDate = if (mode == CalendarViewMode.MONTH) shownDate.plusMonths(1) else shownDate.plusWeeks(1)
+                }
                 returnButton(today).assertIsDisplayed()
-                val before = destination.getUnclippedBoundsInRoot().left
-                assertTrue(before < base.left - (base.right - base.left) * 0.9f)
+                // 相隔两页时「今天页」已不在 Pager 的组合范围内（只组合当前页 ±1），起点按页宽推算，且只断言落点、不断言中途位移。
+                val pageWidth = base.right - base.left
+                val before = if (swipes == 1) destination.getUnclippedBoundsInRoot().left else base.left - pageWidth * swipes
+                assertTrue(before < base.left - pageWidth * 0.9f)
 
                 compose.mainClock.autoAdvance = false
                 try {
                     returnButton(today).performClick()
                     compose.mainClock.advanceTimeBy(96)
-                    val mid = destination.getUnclippedBoundsInRoot().left
-                    assertTrue("$mode 未发生中间位移，点击前 $before，中间 $mid，落点 ${base.left}", mid > before + 1.dp && mid < base.left - 1.dp)
+                    if (swipes == 1) {
+                        val mid = destination.getUnclippedBoundsInRoot().left
+                        assertTrue("$mode 未发生中间位移，点击前 $before，中间 $mid，落点 $base.left", mid > before + 1.dp && mid < base.left - 1.dp)
+                    }
                     compose.mainClock.advanceTimeBy(600)
                 } finally {
                     compose.mainClock.autoAdvance = true
@@ -391,7 +405,7 @@ class CalendarInteractionsTest {
                 chip("排期1", monthTag).assertIsDisplayed()
                 chip("测试休假", monthTag).assertIsDisplayed()
                 // 月格放不下的日程折算成「+N」。
-                compose.onNode(hasTestTag("月溢出-$today")).assertIsDisplayed()
+                compose.onNode(hasTestTag("月溢出-$today") and hasAnyAncestor(hasTestTag(monthTag))).assertIsDisplayed()
 
                 // 周视图色块溢出：今天那格显示「+N」，点击进入列表并定位到今天。
                 cycleTo(CalendarViewMode.MONTH, CalendarViewMode.WEEK)
@@ -531,6 +545,13 @@ class CalendarInteractionsTest {
     private fun monthCell(date: LocalDate) = compose.onNode(
         hasTestTag("日期格-$date") and hasAnyAncestor(hasTestTag("月历页-${YearMonth.from(date)}")),
     )
+
+    /** 月末最后几天会被下一月的网格当作溢出格包含进来，翻一页今天仍可见、「今」不出现；此时要翻两页。 */
+    private fun monthSwipesUntilTodayHidden(today: LocalDate): Int {
+        val next = YearMonth.from(today).plusMonths(1)
+        val weekStart = weekStartOf(today).dayOfWeek
+        return if (MonthGrid.cells(next, weekStart).flatten().any { it == today }) 2 else 1
+    }
 
     private fun weekStartOf(date: LocalDate): LocalDate {
         val weekStart = runBlocking { CalendarUiState(weekStart = AppGraph.settingsRepository.current().weekStart).weekStartDay() }

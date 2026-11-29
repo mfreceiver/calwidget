@@ -38,10 +38,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import cn.vectory.calwidget.core.domain.CalendarProjection
 import cn.vectory.calwidget.core.domain.DateWindow
 import cn.vectory.calwidget.core.domain.DayEntry
@@ -49,6 +47,7 @@ import cn.vectory.calwidget.core.domain.MonthGrid
 import cn.vectory.calwidget.core.ical.EventSchedule
 import cn.vectory.calwidget.ui.common.CalendarColors
 import cn.vectory.calwidget.ui.common.EventText
+import cn.vectory.calwidget.ui.theme.CalTypography
 import cn.vectory.calwidget.ui.theme.CalWidgetColors
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
@@ -79,10 +78,6 @@ private val MINI_MIN_HEIGHT = 110.dp
 private val MINI_DAY_TAP = 20.dp
 private val MINI_ROW_HEIGHT = 17.dp
 
-private val WeekHeaderNumberStyle = TextStyle(fontSize = 14.sp, lineHeight = 18.sp, fontWeight = FontWeight.Medium, fontFeatureSettings = "tnum")
-private val WeekHeaderNameStyle = TextStyle(fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium, fontFeatureSettings = "tnum")
-private val MiniTitleStyle = TextStyle(fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.SemiBold, fontFeatureSettings = "tnum")
-private val MiniTextStyle = TextStyle(fontSize = 10.sp, lineHeight = 13.sp, fontFeatureSettings = "tnum")
 
 /** 周视图：横向翻周，每页一周（两列四行，七个日期格 + 小月历）。 */
 @Composable
@@ -244,19 +239,19 @@ private fun WeekDayCell(
             ) {
                 Text(
                     date.dayOfMonth.toString(),
-                    style = WeekHeaderNumberStyle,
+                    style = CalTypography.weekHeaderNumber,
                     fontWeight = if (isToday || isSelected) FontWeight.Bold else FontWeight.Medium,
                     color = if (isToday) CalWidgetColors.weekendTint else scheme.onSurface,
                 )
                 Text(
                     EventText.weekdayFull(date),
-                    style = WeekHeaderNameStyle,
+                    style = CalTypography.weekHeaderName,
                     color = if (isToday) CalWidgetColors.weekendTint else scheme.onSurfaceVariant,
                 )
                 if (showLunar) {
                     Text(
                         Lunar.label(date, zone),
-                        style = TextStyle(fontSize = 9.sp, lineHeight = 12.sp, fontFeatureSettings = "tnum"),
+                        style = CalTypography.lunarInline,
                         color = scheme.onSurfaceVariant,
                         maxLines = 1,
                     )
@@ -267,7 +262,7 @@ private fun WeekDayCell(
                     CompactEventBlock(
                         text = entryText(entry, zone),
                         color = CalendarColors.parse(colorOf(entry.item.event.calendarId)),
-                        style = WeekChipStyle,
+                        style = CalTypography.chipWeek,
                         onClick = { callbacks.onOpenDetail(entry.item.event.id, entry.item.occurrence.start.toEpochMilli()) },
                         modifier = Modifier.fillMaxWidth().height(CalendarChipHeight),
                         description = chipDescription(entry, zone, calendarNameOf(entry.item.event.calendarId)),
@@ -276,7 +271,7 @@ private fun WeekDayCell(
                 if (fit.hidden > 0) {
                     OverflowBlock(
                         count = fit.hidden,
-                        style = WeekChipStyle,
+                        style = CalTypography.chipWeek,
                         onClick = { callbacks.onOverflow(date) },
                         modifier = Modifier.fillMaxWidth().height(WEEK_OVERFLOW_HEIGHT).testTag("周溢出-$date"),
                     )
@@ -336,11 +331,11 @@ private fun MiniMonth(
                     .width(miniWidth)
                     .then(if (perDay) Modifier else Modifier.clickable(onClick = openMonth))
                     .padding(horizontal = padH, vertical = 8.dp),
-            ) {                Text(chineseMonth(month.monthValue), style = MiniTitleStyle, color = scheme.onSurface)
+            ) {                Text(chineseMonth(month.monthValue), style = CalTypography.miniMonthTitle, color = scheme.onSurface)
                 Row(Modifier.padding(top = 2.dp)) {
                     headerChars.forEach { name ->
                         Box(Modifier.width(colWidth), contentAlignment = Alignment.Center) {
-                            Text(name, style = MiniTextStyle, color = scheme.onSurfaceVariant)
+                            Text(name, style = CalTypography.miniMonthDay, color = scheme.onSurfaceVariant)
                         }
                     }
                 }
@@ -368,7 +363,7 @@ private fun MiniMonth(
                             ) {
                                 Text(
                                     date.dayOfMonth.toString(),
-                                    style = MiniTextStyle,
+                                    style = CalTypography.miniMonthDay,
                                     fontWeight = if (isToday) FontWeight.Bold else FontWeight.Normal,
                                     color = when {
                                         isToday -> todayColor
