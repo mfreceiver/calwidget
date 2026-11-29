@@ -32,6 +32,9 @@ object EventText {
     fun weekday(date: LocalDate): String = WEEKDAYS[date.dayOfWeek.value - 1]
     fun weekdayShort(date: LocalDate): String = WEEKDAYS_SHORT[date.dayOfWeek.value - 1]
 
+    /** 完整星期名（星期一…星期日），周视图日期头用。 */
+    fun weekdayFull(date: LocalDate): String = "星期" + WEEKDAYS_SHORT[date.dayOfWeek.value - 1]
+
     /** 全年 ISO 周数（Q2=B：按 ISO-8601 第 W 周）。 */
     fun isoWeekOfYear(date: LocalDate): Int = date.get(IsoFields.WEEK_OF_WEEK_BASED_YEAR)
 

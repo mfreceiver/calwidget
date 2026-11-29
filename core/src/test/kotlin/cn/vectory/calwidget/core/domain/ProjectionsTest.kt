@@ -46,64 +46,6 @@ private fun allDay(start: LocalDate, days: Long): Occurrence {
 private fun timed(start: Instant, end: Instant, masterStart: Instant? = null): Occurrence =
     Occurrence(start = start, end = end, allDay = false, allDayStart = null, allDayEndExcl = null, zone = ZONE, masterStart = masterStart)
 
-class OverlapLayoutTest {
-    private fun slots(vararg pairs: Pair<Instant, Instant>) = OverlapLayout.assign(pairs.toList())
-
-    @Test
-    fun `无重叠时各自单列`() {
-        val s = slots(at(2026, 1, 1, 9, 0) to at(2026, 1, 1, 10, 0), at(2026, 1, 1, 11, 0) to at(2026, 1, 1, 12, 0))
-        assertEquals(listOf(LayoutSlot(0, 0, 1, 1), LayoutSlot(1, 0, 1, 1)), s)
-    }
-
-    @Test
-    fun `重叠簇分列且允许复用已结束的列`() {
-        val s = slots(
-            at(2026, 1, 1, 9, 0) to at(2026, 1, 1, 11, 0),   // A col0
-            at(2026, 1, 1, 10, 0) to at(2026, 1, 1, 12, 0),  // B col1
-            at(2026, 1, 1, 11, 0) to at(2026, 1, 1, 12, 0),  // C 回到 col0
-        )
-        assertEquals(listOf(LayoutSlot(0, 0, 2, 1), LayoutSlot(1, 1, 2, 1), LayoutSlot(2, 0, 2, 1)), s)
-    }
-
-    @Test
-    fun `首事件较长时后来的并列放置`() {
-        val s = slots(
-            at(2026, 1, 1, 9, 0) to at(2026, 1, 1, 12, 0),
-            at(2026, 1, 1, 9, 0) to at(2026, 1, 1, 10, 0),
-        )
-        assertEquals(2, s[0].columns)
-        assertEquals(2, s[1].columns)
-        assertTrue(s[0].column != s[1].column)
-    }
-
-    @Test
-    fun `独立簇互不影响`() {
-        val s = slots(at(2026, 1, 1, 9, 0) to at(2026, 1, 1, 10, 0), at(2026, 1, 2, 9, 0) to at(2026, 1, 2, 10, 0))
-        assertTrue(s.all { it.columns == 1 && it.column == 0 })
-    }
-
-    @Test
-    fun `向右扩展跨度`() {
-        // A 9-10 col0；B 9-12 col1；C 10-11 进入 col0（A 已结束）
-        val s = slots(
-            at(2026, 1, 1, 9, 0) to at(2026, 1, 1, 10, 0),
-            at(2026, 1, 1, 9, 0) to at(2026, 1, 1, 12, 0),
-            at(2026, 1, 1, 10, 0) to at(2026, 1, 1, 11, 0),
-        )
-        assertEquals(1, s[0].span)
-        assertEquals(1, s[2].span)
-        // 单列簇可向右扩展到全部列（这里总列数为 2，均被 B 阻挡）
-        assertEquals(2, s[0].columns)
-    }
-
-    @Test
-    fun `输出顺序与输入一致`() {
-        val s = slots(at(2026, 1, 1, 13, 0) to at(2026, 1, 1, 14, 0), at(2026, 1, 1, 9, 0) to at(2026, 1, 1, 10, 0))
-        assertEquals(0, s[0].index)
-        assertEquals(1, s[1].index)
-    }
-}
-
 class WidgetAgendaProjectorTest {
     // 基准时刻：2026-11-27（周五）10:00
     private val now = at(2026, 11, 27, 10, 0)

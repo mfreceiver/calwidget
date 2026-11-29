@@ -7,63 +7,75 @@ import java.time.temporal.ChronoUnit
 import java.time.temporal.TemporalAdjusters
 
 /**
- * 视图切换以选中日为锚点（docs/REQUIREMENTS.md §3.1）：切到 [mode] 后新视图首页的首日，
- * 也就是 [CalendarUiState.anchorDate] 的新值——首页必然包含 [selected]。
- * 月视图为选中日当月 1 日；周视图为它所在周的周首日（周一或周日）；
- * 三日视图以它为首日；单日视图即它本身。
+ * 翻页基准：周视图每次翻一周，月视图每次翻一个月；列表视图不翻页，但可定位的日期范围与周视图相同（docs/DESIGN.md §7.1）。
+ */
+internal object PagerEpoch {
+    val DATE: LocalDate = LocalDate.of(2024, 1, 1)
+
+    /** 周视图可翻页的天数（40 年）。 */
+    const val DAYS = 366 * 40
+    const val MONTH_PAGES = 12 * 40
+
+    fun pageForMonth(firstDay: LocalDate): Int = ChronoUnit.MONTHS.between(DATE.withDayOfMonth(1), firstDay.withDayOfMonth(1)).toInt().coerceIn(0, MONTH_PAGES - 1)
+    fun monthFor(page: Int): LocalDate = DATE.withDayOfMonth(1).plusMonths(page.toLong())
+}
+
+/**
+ * 视图切换以选中日为锚点（docs/REQUIREMENTS.md §3.1）：切到 [mode] 后新视图首屏的锚点，
+ * 也就是 [CalendarUiState.anchorDate] 的新值——首屏必然包含 [selected]。
+ * 月视图为选中日所在月的 1 日；周视图为它所在周的周首日；列表视图即它本身（定位目标）。
  */
 internal fun pageStartFor(mode: CalendarViewMode, selected: LocalDate, weekStart: DayOfWeek): LocalDate = when (mode) {
     CalendarViewMode.MONTH -> selected.withDayOfMonth(1)
     CalendarViewMode.WEEK -> selected.with(TemporalAdjusters.previousOrSame(weekStart))
-    CalendarViewMode.THREE_DAY, CalendarViewMode.DAY -> selected
+    CalendarViewMode.LIST -> selected
+}
+
+/** [anchorDate] 所在月的网格日期范围（含相邻月溢出格）。 */
+internal fun monthGridRange(anchorDate: LocalDate, weekStart: DayOfWeek): ClosedRange<LocalDate> {
+    val weeks = cn.vectory.calwidget.core.domain.MonthGrid.cells(YearMonth.from(anchorDate), weekStart)
+    return weeks.first().first()..weeks.last().last()
 }
 
 /**
- * [mode] 能翻到的日期范围：月视图为可翻页的月份（2024-01 至 2063-12）；
- * 时间轴视图自 [PagerEpoch.DATE] 起共 [PagerEpoch.TIMELINE_PAGES] 天（周视图按周首日对齐，首页可能更早）。
- * 范围外的选中日切换时夹到范围内最近的日期，保证新视图首屏与标题一致。
+ * [mode] 能定位到的日期范围：月视图为可翻页月份的全部网格（2024-01 至 2063-12，首尾网格各溢出几天）；
+ * 周视图自 [PagerEpoch.DATE] 所在周起共 [PagerEpoch.DAYS] 天（首页可能更早）；列表与周视图同范围。
+ * 范围外的日期切换时夹到范围内最近的日期，保证首屏与标题一致。
  */
 internal fun pageableRange(mode: CalendarViewMode, weekStart: DayOfWeek): ClosedRange<LocalDate> = when (mode) {
-    CalendarViewMode.MONTH ->
-        PagerEpoch.DATE..YearMonth.from(PagerEpoch.monthFor(PagerEpoch.MONTH_PAGES - 1)).atEndOfMonth()
-    else -> {
-        val paging = TimelinePaging.of(mode, PagerEpoch.DATE, weekStart)
-        paging.dateFor(0)..paging.dateFor(paging.pageCount - 1).plusDays((paging.days - 1).toLong())
+    CalendarViewMode.MONTH -> {
+        val first = cn.vectory.calwidget.core.domain.MonthGrid.cells(YearMonth.from(PagerEpoch.DATE), weekStart).first().first()
+        val last = cn.vectory.calwidget.core.domain.MonthGrid.cells(YearMonth.from(PagerEpoch.monthFor(PagerEpoch.MONTH_PAGES - 1)), weekStart).last().last()
+        first..last
+    }
+    CalendarViewMode.WEEK, CalendarViewMode.LIST -> {
+        val paging = WeekPaging.of(weekStart)
+        paging.dateFor(0)..paging.dateFor(paging.pageCount - 1).plusDays(6)
     }
 }
 
-/**
- * 时间轴分页（纯函数，[TimelinePager] 与 JVM 单测共用）：每页 [days] 天，第 0 页的首日是 [epoch]。
- * 周视图的 epoch 对齐周首日；三日视图由锚点反推 epoch，使锚点恰好落在页首；单日视图逐日。
- */
-internal class TimelinePaging(private val epoch: LocalDate, val days: Int) {
-    /** 页数：恰好覆盖 [PagerEpoch.TIMELINE_PAGES] 天。 */
-    val pageCount: Int = (PagerEpoch.TIMELINE_PAGES + days - 1) / days
+/** 自 [weekStart] 起的七天。 */
+internal fun weekDates(weekStart: LocalDate): List<LocalDate> = List(7) { weekStart.plusDays(it.toLong()) }
 
-    /** [date] 所在页的页码；超出时间轴范围时取首尾页。 */
+/**
+ * 周视图分页（纯函数，[WeekPager] 与 JVM 单测共用）：每页 7 天，第 0 页的首日是 [PagerEpoch.DATE] 所在周的周首日。
+ * 周日起始时首页自 2023-12-31 起。
+ */
+internal class WeekPaging(private val epoch: LocalDate) {
+    /** 页数：恰好覆盖 [PagerEpoch.DAYS] 天。 */
+    val pageCount: Int = (PagerEpoch.DAYS + 6) / 7
+
+    /** [date] 所在页的页码；超出范围时取首尾页。 */
     fun pageFor(date: LocalDate): Int =
-        Math.floorDiv(ChronoUnit.DAYS.between(epoch, date), days.toLong())
-            .coerceIn(0L, pageCount - 1L)
-            .toInt()
+        Math.floorDiv(ChronoUnit.DAYS.between(epoch, date), 7L).coerceIn(0L, pageCount - 1L).toInt()
 
     /** 第 [page] 页的首日。 */
-    fun dateFor(page: Int): LocalDate = epoch.plusDays(page.toLong() * days)
+    fun dateFor(page: Int): LocalDate = epoch.plusDays(page.toLong() * 7)
 
     /** [date] 所在页的首日。 */
     fun startOf(date: LocalDate): LocalDate = dateFor(pageFor(date))
 
     companion object {
-        /** 按当前锚点确定分页边界；锚点只在重建 Pager（切换视图 / 改周首日）时参与，翻页不改变边界。 */
-        fun of(mode: CalendarViewMode, anchor: LocalDate, weekStart: DayOfWeek): TimelinePaging {
-            val days = mode.days.coerceAtLeast(1)
-            val epoch = when (mode) {
-                CalendarViewMode.WEEK -> PagerEpoch.DATE.with(TemporalAdjusters.previousOrSame(weekStart))
-                CalendarViewMode.THREE_DAY -> PagerEpoch.DATE.plusDays(
-                    Math.floorMod(ChronoUnit.DAYS.between(PagerEpoch.DATE, anchor), days.toLong()),
-                )
-                else -> PagerEpoch.DATE
-            }
-            return TimelinePaging(epoch, days)
-        }
+        fun of(weekStart: DayOfWeek): WeekPaging = WeekPaging(PagerEpoch.DATE.with(TemporalAdjusters.previousOrSame(weekStart)))
     }
 }

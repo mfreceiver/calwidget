@@ -20,6 +20,13 @@ object MonthGrid {
     fun weekdayHeaders(weekStart: DayOfWeek): List<String> = (0 until 7).map { i ->
         QuickCreateDefaults.weekdayLabel(weekStart.plus(i.toLong()))
     }
+
+    private val WEEKDAY_CHARS: List<String> = listOf("一", "二", "三", "四", "五", "六", "日")
+
+    /** 月视图表头的完整星期名（星期一…星期日）。 */
+    fun fullWeekdayHeaders(weekStart: DayOfWeek): List<String> = (0 until 7).map { i ->
+        "星期" + WEEKDAY_CHARS[weekStart.plus(i.toLong()).value - 1]
+    }
 }
 
 /** 农历文本规则（docs/DESIGN.md §7.1）；`android.icu` 的 ChineseCalendar 取数在 app 层完成。 */
@@ -43,7 +50,7 @@ object LunarLabels {
         return DAY_NAMES[day - 1]
     }
 
-    /** 完整农历月日（如「十月二十」「冬月初一」「闰二月初三」），用于三日/单日标题。 */
+    /** 完整农历月日（如「十月二十」「冬月初一」「闰二月初三」），用于列表日期组头。 */
     fun monthDayLabel(month: Int, isLeapMonth: Boolean, day: Int): String {
         require(month in 1..12) { "农历月份须在 1..12: $month" }
         require(day in 1..30) { "农历日须在 1..30: $day" }

@@ -37,13 +37,7 @@ object CalWidgetColors {
     val weekendTint: Color
         @Composable get() = if (LocalCalDarkTheme.current) Color(0xFFFF8A80) else Color(0xFFC2413B)
 
-    /** 时间轴今日列的极淡底色强调。 */
-    val todayColumnTint: Color
-        @Composable get() = MaterialTheme.colorScheme.primary.copy(
-            alpha = if (LocalCalDarkTheme.current) 0.06f else 0.035f,
-        )
-
-    /** 时间轴网格线颜色。 */
+    /** 月、周网格的分割线颜色。 */
     val gridLine: Color
         @Composable get() = MaterialTheme.colorScheme.outlineVariant.copy(
             alpha = if (LocalCalDarkTheme.current) 0.45f else 0.55f,

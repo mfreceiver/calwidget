@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertHeightIsAtLeast
@@ -25,6 +24,8 @@ import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasTextExactly
 import androidx.compose.ui.test.isDisplayed
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
@@ -64,6 +65,7 @@ import cn.vectory.calwidget.ui.theme.CalWidgetTheme
 import cn.vectory.calwidget.widget.WidgetQuickCreateActivity
 import java.time.LocalDate
 import java.time.LocalTime
+import java.time.YearMonth
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -361,46 +363,29 @@ class QuickCreateSessionsTest {
     }
 
     @Test
-    fun threeDayEmptySlotOpensPresetKeypadAndBackClosesSheet() {
+    fun blankDateCellOpensPresetKeypadAndBackClosesSheet() {
         grantNotifications()
         val today = LocalDate.now()
         val date = today.plusDays(1)
-        val time = LocalTime.now().let { it.withMinute(if (it.minute < 30) 0 else 30) }
-        val preset = "%02d:%02d".format(java.util.Locale.ROOT, time.hour, time.minute)
         ActivityScenario.launch(MainActivity::class.java).use {
-            compose.onNodeWithContentDescription("切换视图，当前月").performClick()
-            compose.onNodeWithText("三天").performClick()
-            val viewport = compose.onNodeWithTag("时间轴滚动-$today").assertIsDisplayed()
-            val slot = compose.onNodeWithTag("空白时间格-$date").assertIsDisplayed()
-            fun openSlot() {
-                val grid = slot.getUnclippedBoundsInRoot()
-                val gridX = (grid.left + grid.right) / 2
-                val viewportBounds = viewport.getUnclippedBoundsInRoot()
-                val point = with(compose.density) {
-                    Offset(
-                        (gridX - viewportBounds.left).toPx(),
-                        (grid.top - viewportBounds.top + 56.dp * (time.hour + time.minute / 60f + 0.25f)).toPx(),
-                    )
-                }
-                viewport.performTouchInput { click(point) }
-                assertPresetKeypad(date, preset)
-            }
+            // 月视图点日期格的空白处：以该日期打开快捷创建，拨盘直接展开，输入法不弹出。
+            compose.onNode(hasTestTag("日期格-$date") and hasAnyAncestor(hasTestTag("月历页-${YearMonth.from(date)}")))
+                .assertIsDisplayed().performClick()
+            compose.onNodeWithContentDescription("开始日期，${EventText.monthDay(date)}").assertIsDisplayed()
+            compose.onNodeWithContentDescription("退格").assertIsDisplayed()
+            compose.onNodeWithContentDescription("日程标题").assertIsNotFocused()
+            assertFalse(imeShown())
+            systemBack()
+            compose.onNodeWithContentDescription("完整模式").assertDoesNotExist()
+            compose.onNodeWithContentDescription("切换视图，当前月", substring = true).assertIsDisplayed()
 
-            openSlot()
+            // 周视图同理。
+            compose.onNodeWithContentDescription("切换视图，当前月", substring = true).performClick()
+            compose.onNodeWithTag("周格-$date").assertIsDisplayed().performClick()
+            compose.onNodeWithContentDescription("开始日期，${EventText.monthDay(date)}").assertIsDisplayed()
             systemBack()
             compose.onNodeWithContentDescription("完整模式").assertDoesNotExist()
-            viewport.assertIsDisplayed()
-            openSlot()
-            compose.onNodeWithContentDescription("日程标题").performTouchInput { click() }
-            compose.waitUntil(5_000) { imeShown() }
-            compose.onNodeWithContentDescription("退格").assertDoesNotExist()
-            systemBack()
-            waitForKeypadAfterIme()
-            assertPresetKeypad(date, preset)
-            systemBack()
-            compose.onNodeWithContentDescription("完整模式").assertDoesNotExist()
-            compose.onNodeWithContentDescription("切换视图，当前三天").assertIsDisplayed()
-            viewport.assertIsDisplayed()
+            compose.onNodeWithContentDescription("切换视图，当前周", substring = true).assertIsDisplayed()
         }
     }
 

@@ -1,78 +1,115 @@
 package cn.vectory.calwidget.ui.calendar
 
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.interaction.DragInteraction
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.EventAvailable
-import androidx.compose.material3.Icon
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.Measurable
+import androidx.compose.ui.layout.Placeable
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import cn.vectory.calwidget.core.domain.CalendarProjection
+import cn.vectory.calwidget.core.domain.DateWindow
 import cn.vectory.calwidget.core.domain.MonthGrid
+import cn.vectory.calwidget.core.domain.WeekBlock
+import cn.vectory.calwidget.core.domain.WeekFit
+import cn.vectory.calwidget.core.domain.fitWeekBlocks
 import cn.vectory.calwidget.core.ical.EventSchedule
-import cn.vectory.calwidget.core.ical.Occurrence
-import cn.vectory.calwidget.core.model.SyncStatus
 import cn.vectory.calwidget.ui.common.CalendarColors
 import cn.vectory.calwidget.ui.common.EventText
-import cn.vectory.calwidget.ui.theme.CalSectionCard
 import cn.vectory.calwidget.ui.theme.CalWidgetColors
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.first
+import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.YearMonth
 import java.time.ZoneId
+import kotlin.math.roundToInt
 
 internal class MonthCallbacks(
     val onSelect: (LocalDate) -> Unit,
+    val onCreateAt: (LocalDate) -> Unit,
     val onOpenDetail: (eventId: String, occurrenceStart: Long?) -> Unit,
+    val onOverflow: (LocalDate) -> Unit,
 )
 
-/** 月视图：横向翻月，每页一个月（7 列网格 + 选中日列表）。 */
+/** 一次「把某日期所在周滚入视口」的请求；[seq] 使同一日期的重复请求也能触发。 */
+internal class RevealRequest(val seq: Int, val date: LocalDate)
+
+// 网格尺寸（docs/REQUIREMENTS.md §3.3）：周数槽、日期带、色块内距与间距、「+N」高度、星期表头、悬浮按钮留白。
+private val GUTTER = 24.dp
+private val BAND_HEIGHT = 20.dp
+private val CHIP_PAD_H = 3.dp
+private val CHIP_PAD_V = 2.dp
+private val CHIP_GAP = 2.dp
+private val OVERFLOW_HEIGHT = 16.dp
+private val HEADER_HEIGHT = 24.dp
+private val FAB_CLEARANCE = 72.dp
+private const val ROW_CAP_FACTOR = 1.75f
+private const val ROW_MIN_DP = 44
+
+private val DayNumberStyle = TextStyle(fontSize = 14.sp, lineHeight = 18.sp, fontWeight = FontWeight.Medium, fontFeatureSettings = "tnum")
+private val LunarStyle = TextStyle(fontSize = 9.sp, lineHeight = 11.sp, fontFeatureSettings = "tnum")
+private val WeekNumberStyle = TextStyle(fontSize = 11.sp, lineHeight = 14.sp, fontWeight = FontWeight.Medium, fontFeatureSettings = "tnum")
+
+/** 行内周四的日期：ISO 周数与行的归属月份都取它（周日起始的行里周四在下标 4，周一起始在下标 3）。 */
+internal fun rowThursday(weekStart: LocalDate): LocalDate =
+    weekStart.plusDays((DayOfWeek.THURSDAY.value - weekStart.dayOfWeek.value + 7) % 7L)
+
+/** 一周行的排布结果（像素）。 */
+private class MonthRowPlan(val blocks: List<WeekBlock>, val fit: WeekFit, val height: Float)
+
+/** 月视图：横向翻月，每页一个月（周数槽 + 七列网格，色块直接显示日程）。 */
 @Composable
 internal fun MonthPager(
     state: CalendarUiState,
@@ -82,6 +119,8 @@ internal fun MonthPager(
     onJumpConsumed: () -> Unit,
     /** 落页回调：[LocalDate] 是落定月的首日；第二个参数是这次滚动由「今」发起时的目标日期（只随该次滚动的落页带回一次）。 */
     onSettled: (LocalDate, LocalDate?) -> Unit,
+    /** 当前页里今天所在周是否整行在视口内（月视图可纵向滚动，今天可能被滚出屏幕）。 */
+    onTodayRowVisible: (Boolean) -> Unit,
     callbacks: MonthCallbacks,
     modifier: Modifier = Modifier,
 ) {
@@ -89,9 +128,9 @@ internal fun MonthPager(
     val pagerState = rememberPagerState(initialPage = initialPage, pageCount = { PagerEpoch.MONTH_PAGES })
     // 「今」的目标只属于本 Pager 实例和它发起的那一次滚动：用户开始拖动页面（含接管「今」动画）即丢弃，之后的落页按普通翻页处理；
     // 本 Pager 离开组合（切换视图 / 改周首日 / 界面重建）目标随之消失，不会影响下一个 Pager。
-    var landing by remember { mutableStateOf<LocalDate?>(null) }
+    val landing = remember { mutableStateOf<LocalDate?>(null) }
     LaunchedEffect(pagerState) {
-        pagerState.interactionSource.interactions.collect { if (it is DragInteraction.Start) landing = null }
+        pagerState.interactionSource.interactions.collect { if (it is DragInteraction.Start) landing.value = null }
     }
     // rememberSaveable 恢复的是离开前保存的页码与偏移，锚点可能在离开期间已变（改周首日后重新定位、切换视图、进程重建）：
     // 以锚点为准在首次测量前校正，翻页中途的偏移也不恢复，首帧不会闪现过期的页或露出相邻页的格子。
@@ -103,58 +142,42 @@ internal fun MonthPager(
             onDispose { }
         }
     }
-    val weekStart = state.weekStartDay()
+    // 行高随内容伸缩，整月可能需要纵向滚动：「今」落月之后还要把今天所在周滚入视口。
+    var reveal by remember { mutableStateOf<RevealRequest?>(null) }
+    var revealSeq by remember { mutableIntStateOf(0) }
     LaunchedEffect(pagerState) {
         // 每次滚动结束（动画或手势）都上报落页，页码没变也上报：选中日由 ViewModel 按最终落页与「今」目标决定
         // （落页正是「今」要翻到的那一页且网格内有目标就选中它）。目标只随之后第一次被观察到的落稳带回一次并随即清除：
         // 动画被手势接管后落在别的月按普通翻页处理，之后的无障碍翻页等普通滚动也不会再被当成「今」落页。
         // snapshotFlow 只采样滚动状态，连续交接的短暂落稳可能被合并——因此跨页动画正常结束时由跳转协程直接上报落页，不依赖这里。
         snapshotFlow { pagerState.isScrollInProgress }.drop(1).filter { !it }.collect {
-            val target = landing
-            landing = null
+            val target = landing.value
+            landing.value = null
             onSettled(PagerEpoch.monthFor(pagerState.settledPage), target)
+            if (target != null) reveal = RevealRequest(++revealSeq, target)
         }
     }
-    LaunchedEffect(jump) {
-        val date = jump ?: return@LaunchedEffect
-        val page = PagerEpoch.pageForMonth(date)
-        var completed = false
-        try {
-            if (pagerState.currentPage == page && pagerState.currentPageOffsetFraction == 0f) {
-                // 已经对齐在今天所在月：与 animateScrollToPage 的提前返回条件完全相同，保证只要进入下面的动画分支就一定会开始一次新的滚动。
-                if (pagerState.isScrollInProgress) {
-                    // 已有滚动（拖动 / 回弹 / 无障碍翻页）恰好经过今天所在月：锚点仍是上一次落定的月份，现在点选今天会被按旧网格拒绝；
-                    // 记下目标交给这次滚动的落页——落在今天所在月就选中今天，被带到别的月就按普通翻页处理。本分支没有新的滚动，
-                    // 协程正常结束，目标留给那次滚动的落页（finally 不清除）。
-                    landing = date
-                    completed = true
-                } else {
-                    // 静止在今天所在月：没有新的滚动、不会有属于本次请求的落页回调，直接选中今天且不留目标。
-                    landing = null
-                    callbacks.onSelect(date)
-                }
-            } else {
-                // 跨页：只负责滑动，选中今天由落页回调完成；被手势接管时按普通翻页处理。
-                landing = date
-                pagerState.animateScrollToPage(page, animationSpec = tween(260, easing = FastOutSlowInEasing))
-                // 正常滑到目标页：立刻按本次请求上报落页并消费目标（拖动接管已把目标清掉，这里带回的就是普通翻页）。
-                // 落页回调的首参是落定月首日（锚点），不是今天：今天落在首/末页的溢出格时二者不同；
-                // 落稳监听随后的普通上报不会改变结果，也不重复加载。
-                val target = landing
-                landing = null
-                onSettled(PagerEpoch.monthFor(page), target)
-                completed = true
-            }
-        } finally {
-            // 滑动没能开始或没能正常结束（切换视图 / 改周首日使本 Pager 被替换、协程在赋值与滑动之间被取消）就丢弃目标；
-            // 依附已有滚动的分支正常结束（completed 为 true）：目标留给那次滚动的落页。
-            if (!completed) landing = null
-            onJumpConsumed()
-        }
-    }
+    ApplyPagerJump(
+        pagerState = pagerState,
+        jump = jump,
+        pageFor = PagerEpoch::pageForMonth,
+        landing = landing,
+        onSamePage = { date ->
+            callbacks.onSelect(date)
+            reveal = RevealRequest(++revealSeq, date)
+        },
+        onPageSettled = { page, target ->
+            onSettled(PagerEpoch.monthFor(page), target)
+            if (target != null) reveal = RevealRequest(++revealSeq, target)
+        },
+        onJumpConsumed = onJumpConsumed,
+    )
+    val weekStart = state.weekStartDay()
     HorizontalPager(state = pagerState, beyondViewportPageCount = 1, key = { it }, modifier = modifier) { page ->
         val month = YearMonth.from(PagerEpoch.monthFor(page))
         val weeks = remember(month, weekStart) { MonthGrid.cells(month, weekStart) }
+        val current = page == pagerState.settledPage
+        val request = reveal?.takeIf { current && YearMonth.from(it.date) == month }
         MonthView(
             month = month,
             weeks = weeks,
@@ -166,6 +189,10 @@ internal fun MonthPager(
             colorOf = { id -> state.calendarById(id)?.effectiveColor ?: CalendarColors.DEFAULT_HEX_TEXT },
             calendarNameOf = { id -> state.calendarById(id)?.displayName.orEmpty() },
             callbacks = callbacks,
+            reveal = request,
+            onRevealed = { if (reveal === request) reveal = null },
+            reportTodayRow = current,
+            onTodayRowVisible = onTodayRowVisible,
             modifier = Modifier.fillMaxSize().testTag("月历页-$month"),
         )
     }
@@ -183,321 +210,291 @@ internal fun MonthView(
     colorOf: (calendarId: String) -> String,
     calendarNameOf: (calendarId: String) -> String,
     callbacks: MonthCallbacks,
+    reveal: RevealRequest?,
+    onRevealed: () -> Unit,
+    reportTodayRow: Boolean,
+    onTodayRowVisible: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val gridStart = weeks.first().first()
-    val gridEnd = weeks.last().last().plusDays(1)
-    val byDate = remember(items, gridStart, gridEnd, zone) {
-        items.flatMap { scheduled ->
-            scheduled.datesIn(gridStart, gridEnd, zone).map { date -> date to scheduled }
-        }.groupBy({ it.first }, { it.second })
-    }
-    val dayItems = remember(byDate, selectedDate) {
-        byDate[selectedDate].orEmpty().sortedWith(
-            compareByDescending<EventSchedule.Scheduled> { it.occurrence.allDay }
-                .thenBy { it.occurrence.start }
-                .thenBy { it.event.summary }
-                .thenBy { it.event.id },
-        )
-    }
-    val rowHeight = if (showLunar) 48.dp else 38.dp
-    Column(modifier) {
-        CalSectionCard(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
-            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
-        ) {
-            WeekdayHeader(weeks.first())
-            Spacer(Modifier.height(4.dp))
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                weeks.forEach { week ->
-                    Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min).heightIn(min = rowHeight)) {
-                        week.forEach { date ->
-                            MonthCell(
-                                date = date,
-                                inMonth = YearMonth.from(date) == month,
-                                isToday = date == today,
-                                isSelected = date == selectedDate,
-                                lunar = if (showLunar) Lunar.label(date, zone) else null,
-                                items = byDate[date].orEmpty(),
-                                colorOf = colorOf,
-                                onClick = { callbacks.onSelect(date) },
-                                modifier = Modifier.weight(1f).fillMaxHeight(),
-                            )
-                        }
-                    }
+    val weekStarts = weeks.map { it.first() }
+    val grid = DateWindow(weekStarts.first(), weekStarts.last().plusDays(6))
+    val entries = remember(items, grid, zone) { CalendarProjection.dayEntries(items, grid, zone) }
+    val blocksByWeek = remember(entries, weekStarts, zone) { weekStarts.map { CalendarProjection.weekBlocks(entries, it, zone) } }
+    val scroll = rememberScrollState()
+    BoxWithConstraints(modifier) {
+        val density = LocalDensity.current
+        val measurer = rememberTextMeasurer()
+        val gutterPx = with(density) { GUTTER.toPx() }
+        val bandPx = with(density) { BAND_HEIGHT.toPx() }
+        val padHPx = with(density) { CHIP_PAD_H.toPx() }
+        val padVPx = with(density) { CHIP_PAD_V.toPx() }
+        val gapPx = with(density) { CHIP_GAP.toPx() }
+        val overflowPx = with(density) { OVERFLOW_HEIGHT.toPx() }
+        val headerPx = with(density) { HEADER_HEIGHT.toPx() }
+        val clearancePx = with(density) { FAB_CLEARANCE.toPx() }
+        val colWidth = (constraints.maxWidth - gutterPx) / 7f
+        // 行的最低高度让空闲月铺满屏幕（扣除星期表头与悬浮按钮留白）；日程把行撑高，最多到 1.6 倍，再放不下就整层折算成「+N」。
+        val rowBase = ((constraints.maxHeight - headerPx - clearancePx) / weeks.size).coerceAtLeast(with(density) { ROW_MIN_DP.dp.toPx() })
+        val rowCap = rowBase * ROW_CAP_FACTOR
+        val plan = remember(blocksByWeek, colWidth, density, zone, rowCap) {
+            blocksByWeek.map { blocks ->
+                val heights = blocks.map { b ->
+                    // 预测量的宽度比实际窄 1px：得到的高度只会偏大，不会出现放不下的行。
+                    val textWidth = (b.span * colWidth - 2 * padHPx).roundToInt().minus(1).coerceAtLeast(1)
+                    val text = measurer.measure(
+                        AnnotatedString(weekBlockText(b, zone)),
+                        MonthChipStyle,
+                        overflow = TextOverflow.Ellipsis,
+                        maxLines = 3,
+                        constraints = Constraints(maxWidth = textWidth),
+                    ).size.height
+                    text + 2 * padVPx
+                }
+                val fit = fitWeekBlocks(blocks, heights, rowCap - bandPx, gapPx, overflowPx)
+                MonthRowPlan(blocks, fit, maxOf(rowBase, bandPx + fit.chipAreaHeight))
+            }
+        }
+        val rowHeights = plan.map { with(density) { it.height.toDp() } }
+        val rowTops = ArrayList<Float>(plan.size)
+        var top = 0f
+        rowHeights.forEach { rowTops += top; top += with(density) { it.toPx() } }
+        // 悬浮按钮占住底部一带：可见区域按扣除它之后的范围算，今天所在行要整行露在按钮上方才算可见。
+        val viewportPx = constraints.maxHeight - headerPx
+        val visiblePx = viewportPx - clearancePx
+        val todayIndex = weekStarts.indexOfFirst { today >= it && today <= it.plusDays(6) }
+        fun todayRowBottom() = rowTops[todayIndex] + with(density) { rowHeights[todayIndex].toPx() }
+        // 让今天所在行整行露在悬浮按钮上方的滚动位置（0 表示已在顶部可见）。
+        fun revealTarget(): Int = (todayRowBottom() - visiblePx).roundToInt().coerceAtLeast(0)
+        val todayRowVisible by remember(scroll, rowTops, rowHeights, todayIndex, visiblePx) {
+            derivedStateOf {
+                if (todayIndex < 0) {
+                    true
+                } else {
+                    rowTops[todayIndex] >= scroll.value && todayRowBottom() <= scroll.value + visiblePx + 1f
                 }
             }
         }
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            val label = "${EventText.monthDay(selectedDate)} ${EventText.weekday(selectedDate)}"
-            Text(
-                if (selectedDate == today) "今天 · $label" else label,
-                style = MaterialTheme.typography.titleSmall,
-                modifier = Modifier.weight(1f),
-            )
-            if (dayItems.isNotEmpty()) {
-                Surface(shape = CircleShape, color = MaterialTheme.colorScheme.secondaryContainer) {
-                    Text(
-                        "${dayItems.size} 项",
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                        style = MaterialTheme.typography.labelSmall,
-                    )
-                }
-            }
+        // 用户尚未手动滚动时，今天所在行一旦不在可见区（数据到达后行撑高、页面重建）就自动滚到它可见，不等用户点「今」；
+        // 手动滚动过之后尊重用户的位置。只有用户滚动造成的不可见才上报，避免数据到达前后「今」按钮闪现。
+        var userScrolled by remember { mutableStateOf(false) }
+        LaunchedEffect(scroll) {
+            scroll.interactionSource.interactions.collect { if (it is DragInteraction.Start) userScrolled = true }
         }
-
-        if (dayItems.isEmpty()) {
-            Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Icon(
-                        Icons.Outlined.EventAvailable,
-                        contentDescription = null,
-                        modifier = Modifier.size(32.dp),
-                        tint = MaterialTheme.colorScheme.primary,
-                    )
-                    Text("当日暂无日程", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
+        LaunchedEffect(todayRowVisible, userScrolled, reportTodayRow) {
+            if (!reportTodayRow || userScrolled || todayRowVisible) return@LaunchedEffect
+            snapshotFlow { scroll.maxValue }.first { it > 0 }
+            scroll.scrollTo(revealTarget().coerceAtMost(scroll.maxValue))
+        }
+        LaunchedEffect(todayRowVisible, reportTodayRow, userScrolled) {
+            if (reportTodayRow) onTodayRowVisible(todayRowVisible || !userScrolled)
+        }
+        // 「今」落月后把今天所在周滚入视口。
+        LaunchedEffect(reveal) {
+            val request = reveal ?: return@LaunchedEffect
+            val index = weekStarts.indexOfFirst { request.date >= it && request.date <= it.plusDays(6) }
+            if (index == todayIndex && !todayRowVisible) {
+                snapshotFlow { scroll.maxValue }.first { it > 0 }
+                scroll.animateScrollTo(revealTarget().coerceAtMost(scroll.maxValue))
             }
-        } else {
-            LazyColumn(
-                Modifier.fillMaxWidth().weight(1f),
-                contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 140.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                items(dayItems, key = { it.event.id + "|" + it.occurrence.start }) { scheduled ->
-                    val calendarId = scheduled.event.calendarId
-                    MonthListRow(
-                        scheduled = scheduled,
-                        day = selectedDate,
+            onRevealed()
+        }
+        Column(Modifier.fillMaxSize()) {
+            WeekdayHeader(weekStarts.first().dayOfWeek)
+            Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(scroll).testTag("月历滚动-$month")) {
+                plan.forEachIndexed { index, row ->
+                    MonthWeekRow(
+                        weekStart = weekStarts[index],
+                        plan = row,
+                        rowHeight = rowHeights[index],
+                        today = today,
+                        selectedDate = selectedDate,
+                        showLunar = showLunar,
                         zone = zone,
-                        color = CalendarColors.parse(colorOf(calendarId)),
-                        calendarName = calendarNameOf(calendarId),
-                    ) {
-                        callbacks.onOpenDetail(scheduled.event.id, scheduled.occurrence.start.toEpochMilli())
-                    }
+                        colorOf = colorOf,
+                        calendarNameOf = calendarNameOf,
+                        callbacks = callbacks,
+                    )
                 }
+                HorizontalDivider(thickness = 0.5.dp, color = CalWidgetColors.gridLine)
+                Spacer(Modifier.height(FAB_CLEARANCE))
             }
         }
     }
 }
 
-private fun EventSchedule.Scheduled.datesIn(start: LocalDate, end: LocalDate, zone: ZoneId): List<LocalDate> {
-    val o = occurrence
-    if (!o.coversDateRange(start, end, zone)) return emptyList()
-    val from = maxOf(start, if (o.allDay) o.allDayStart!! else o.start.atZone(zone).toLocalDate())
-    val to = minOf(end.minusDays(1), if (o.allDay) o.allDayEndExcl!!.minusDays(1) else o.end.minusNanos(1).atZone(zone).toLocalDate())
-    return generateSequence(from) { it.plusDays(1) }.takeWhile { !it.isAfter(to) }.toList()
-}
-
-private fun Occurrence.coversDateRange(start: LocalDate, end: LocalDate, zone: ZoneId): Boolean =
-    if (allDay) allDayStart!!.isBefore(end) && allDayEndExcl!!.isAfter(start)
-    else this.start < end.atStartOfDay(zone).toInstant() && this.end > start.atStartOfDay(zone).toInstant()
-
 @Composable
-private fun WeekdayHeader(dates: List<LocalDate>) {
-    Row(Modifier.fillMaxWidth()) {
-        dates.forEach { date ->
+private fun WeekdayHeader(weekStart: DayOfWeek) {
+    Row(Modifier.fillMaxWidth().height(HEADER_HEIGHT)) {
+        Spacer(Modifier.width(GUTTER))
+        MonthGrid.fullWeekdayHeaders(weekStart).forEachIndexed { index, name ->
             Text(
-                EventText.weekdayShort(date),
+                name,
                 style = MaterialTheme.typography.labelMedium,
-                color = if (date.dayOfWeek.value >= 6) CalWidgetColors.weekendTint else MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.weight(1f).padding(vertical = 4.dp),
+                color = if (weekStart.plus(index.toLong()).value >= 6) CalWidgetColors.weekendTint else MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
+                maxLines = 1,
+                modifier = Modifier.weight(1f).wrapContentHeight(Alignment.CenterVertically),
             )
         }
     }
 }
 
+/** 一周一行：周数槽 + 七个日期格。色块按层堆叠，跨日色块横跨多列；纵线画在色块下方，跨列处没有断线。 */
 @Composable
-private fun MonthCell(
-    date: LocalDate,
-    inMonth: Boolean,
-    isToday: Boolean,
-    isSelected: Boolean,
-    lunar: String?,
-    items: List<EventSchedule.Scheduled>,
+private fun MonthWeekRow(
+    weekStart: LocalDate,
+    plan: MonthRowPlan,
+    rowHeight: Dp,
+    today: LocalDate,
+    selectedDate: LocalDate,
+    showLunar: Boolean,
+    zone: ZoneId,
     colorOf: (calendarId: String) -> String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
+    calendarNameOf: (calendarId: String) -> String,
+    callbacks: MonthCallbacks,
 ) {
-    val colors = items.map { colorOf(it.event.calendarId) }.distinct()
-    val scheme = MaterialTheme.colorScheme
-    val cellShape = RoundedCornerShape(10.dp)
-    val cellBackground by animateColorAsState(when {
-        isSelected && isToday -> scheme.primary
-        isSelected -> scheme.primaryContainer
-        isToday -> scheme.primary.copy(alpha = 0.10f)
-        else -> Color.Transparent
-    }, tween(160))
-    val cellForeground by animateColorAsState(when {
-        isSelected && isToday -> scheme.onPrimary
-        isSelected -> scheme.onPrimaryContainer
-        isToday -> scheme.primary
-        inMonth -> scheme.onSurface
-        else -> scheme.onSurfaceVariant.copy(alpha = 0.5f)
-    }, tween(160))
-    val cellBorder = when {
-        isSelected && !isToday -> Modifier.border(1.dp, scheme.primary.copy(alpha = 0.45f), cellShape)
-        !isSelected && isToday -> Modifier.border(1.25.dp, scheme.primary, cellShape)
-        else -> Modifier
-    }
-    Column(
-        modifier
-            .padding(horizontal = 2.dp)
-            .clip(cellShape)
-            .background(cellBackground, cellShape)
-            .then(cellBorder)
-            .testTag("日期格-$date")
-            .selectable(selected = isSelected, role = Role.Button, onClick = onClick)
-            .padding(vertical = 3.dp, horizontal = 2.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
-    ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(0.dp),
-        ) {
-            Text(
-                date.dayOfMonth.toString(),
-                style = MaterialTheme.typography.bodyMedium,
-                fontSize = 15.sp,
-                lineHeight = 17.sp,
-                fontWeight = if (isSelected || isToday) FontWeight.Bold else FontWeight.Normal,
-                color = cellForeground,
-                maxLines = 1,
-            )
-            if (lunar != null) {
-                val lunarColor by animateColorAsState(when {
-                    isSelected && isToday -> scheme.onPrimary.copy(alpha = 0.88f)
-                    isSelected -> if (Lunar.isMonthName(lunar)) scheme.primary else scheme.onPrimaryContainer.copy(alpha = 0.80f)
-                    !inMonth -> (if (Lunar.isMonthName(lunar)) scheme.primary else scheme.onSurfaceVariant).copy(alpha = 0.5f)
-                    Lunar.isMonthName(lunar) -> scheme.primary
-                    else -> scheme.onSurfaceVariant
-                }, tween(160))
-                Text(
-                    lunar,
-                    style = MaterialTheme.typography.labelSmall,
-                    fontSize = 10.sp,
-                    lineHeight = 12.sp,
-                    color = lunarColor,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+    val density = LocalDensity.current
+    val dates = remember(weekStart) { weekDates(weekStart) }
+    val gutterPx = with(density) { GUTTER.toPx() }
+    val bandPx = with(density) { BAND_HEIGHT.toPx() }
+    val padHPx = with(density) { CHIP_PAD_H.toPx() }
+    val overflowPx = with(density) { OVERFLOW_HEIGHT.toPx() }
+    val gridLine = CalWidgetColors.gridLine
+    val rowMonth = remember(weekStart) { YearMonth.from(rowThursday(weekStart)) }
+    val weekNumber = remember(weekStart) { EventText.isoWeekOfYear(rowThursday(weekStart)).toString() }
+    Layout(
+        content = {
+            // 日期格点击区（最底层）：点空白处 = 选中该日并新建日程。色块在上层自行消费点击。
+            dates.forEach { date ->
+                Box(
+                    Modifier
+                        .testTag("日期格-$date")
+                        .selectable(selected = date == selectedDate, role = Role.Button) {
+                            callbacks.onSelect(date)
+                            callbacks.onCreateAt(date)
+                        }
+                        .semantics { contentDescription = "${EventText.monthDay(date)} ${EventText.weekday(date)}" },
                 )
             }
+            Box(Modifier.clearAndSetSemantics { }) { Text(weekNumber, style = WeekNumberStyle, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            dates.forEach { date ->
+                DayBand(
+                    date = date,
+                    isToday = date == today,
+                    isSelected = date == selectedDate,
+                    inMonth = YearMonth.from(date) == rowMonth,
+                    lunar = if (showLunar) Lunar.label(date, zone) else null,
+                )
+            }
+            plan.fit.placed.forEach { placed ->
+                val block = placed.block
+                CompactEventBlock(
+                    text = weekBlockText(block, zone),
+                    color = CalendarColors.parse(colorOf(block.item.event.calendarId)),
+                    singleLine = false,
+                    onClick = { callbacks.onOpenDetail(block.item.event.id, block.item.occurrence.start.toEpochMilli()) },
+                    description = chipDescription(block.entry, zone, calendarNameOf(block.item.event.calendarId)),
+                )
+            }
+            plan.fit.hiddenByColumn.forEachIndexed { col, hidden ->
+                if (hidden > 0) {
+                    OverflowBlock(
+                        count = hidden,
+                        singleLine = false,
+                        onClick = { callbacks.onOverflow(dates[col]) },
+                        modifier = Modifier.testTag("月溢出-${dates[col]}"),
+                    )
+                }
+            }
+        },
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(rowHeight)
+            .drawBehind {
+                val line = 0.5.dp.toPx()
+                val colWidth = (size.width - gutterPx) / 7f
+                drawLine(gridLine, Offset(0f, line / 2), Offset(size.width, line / 2), line)
+                for (col in 0..7) {
+                    val x = gutterPx + col * colWidth
+                    drawLine(gridLine.copy(alpha = 0.6f), Offset(x, 0f), Offset(x, size.height), line)
+                }
+            },
+    ) { measurables, constraints ->
+        val width = constraints.maxWidth
+        val height = constraints.maxHeight
+        val colWidth = (width - gutterPx) / 7f
+        fun edge(col: Int) = (gutterPx + col * colWidth).roundToInt()
+        val placements = ArrayList<Pair<Placeable, Offset>>(measurables.size)
+        var index = 0
+        fun place(measurable: Measurable, x: Int, y: Int, w: Int, h: Int) {
+            placements += measurable.measure(Constraints.fixed(w, h)) to Offset(x.toFloat(), y.toFloat())
+            index++
         }
-        Spacer(Modifier.height(2.dp))
-        DotRow(colors, items.size, isSelected = isSelected, isToday = isToday)
+        for (col in 0 until 7) place(measurables[index], edge(col), 0, edge(col + 1) - edge(col), height)
+        place(measurables[index], 0, 0, gutterPx.roundToInt(), height)
+        for (col in 0 until 7) place(measurables[index], edge(col), 0, edge(col + 1) - edge(col), bandPx.roundToInt())
+        for (placed in plan.fit.placed) {
+            val block = placed.block
+            val left = (gutterPx + block.firstCol * colWidth + padHPx).roundToInt()
+            val right = (gutterPx + block.endColExclusive * colWidth - padHPx).roundToInt()
+            place(measurables[index], left, (bandPx + placed.top).roundToInt(), right - left, placed.height.roundToInt())
+        }
+        plan.fit.hiddenByColumn.forEachIndexed { col, hidden ->
+            if (hidden > 0) {
+                val left = (gutterPx + col * colWidth + padHPx).roundToInt()
+                val right = (gutterPx + (col + 1) * colWidth - padHPx).roundToInt()
+                place(measurables[index], left, (bandPx + plan.fit.overflowTop!!).roundToInt(), right - left, overflowPx.roundToInt())
+            }
+        }
+        check(index == measurables.size) { "周行子项数量不符: $index / ${measurables.size}" }
+        layout(width, height) {
+            placements.forEach { (placeable, at) -> placeable.placeRelative(at.x.roundToInt(), at.y.roundToInt()) }
+        }
     }
 }
 
-/** 最多 3 个颜色各异的圆点，其余日程显示数量。 */
+/** 日期带：日号（今天红字加粗，选中加下划线）+ 内联农历。语义由外层日期格提供，这里的文字对读屏隐藏。 */
 @Composable
-private fun DotRow(colorsHex: List<String>, total: Int, isSelected: Boolean, isToday: Boolean) {
+private fun DayBand(date: LocalDate, isToday: Boolean, isSelected: Boolean, inMonth: Boolean, lunar: String?) {
     val scheme = MaterialTheme.colorScheme
-    val onSolidPrimary = isSelected && isToday
-    val extraColor = when {
-        onSolidPrimary -> scheme.onPrimary.copy(alpha = 0.88f)
-        isSelected -> scheme.onPrimaryContainer.copy(alpha = 0.78f)
-        else -> scheme.onSurfaceVariant
+    val numberColor = when {
+        isToday -> CalWidgetColors.weekendTint
+        inMonth -> scheme.onSurface
+        else -> scheme.onSurface.copy(alpha = 0.38f)
     }
     Row(
-        Modifier.height(8.dp),
+        Modifier.clearAndSetSemantics { }.padding(horizontal = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        val dots = colorsHex.take(3)
-        dots.forEach { hex ->
-            Box(
-                Modifier
-                    .size(4.dp)
-                    .background(CalendarColors.parse(hex), CircleShape)
-                    .then(
-                        if (onSolidPrimary) Modifier.border(0.5.dp, scheme.onPrimary.copy(alpha = 0.7f), CircleShape)
-                        else Modifier,
-                    ),
-            )
-        }
-        val extra = total - dots.size
-        if (extra > 0) {
+        Box {
             Text(
-                "+$extra",
-                style = MaterialTheme.typography.labelSmall,
-                fontSize = 8.sp,
-                lineHeight = 8.sp,
-                color = extraColor,
+                date.dayOfMonth.toString(),
+                style = DayNumberStyle,
+                fontWeight = if (isToday || isSelected) FontWeight.Bold else FontWeight.Normal,
+                color = numberColor,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
             )
-        }
-    }
-}
-
-@Composable
-private fun MonthListRow(
-    scheduled: EventSchedule.Scheduled,
-    day: LocalDate,
-    zone: ZoneId,
-    color: Color,
-    calendarName: String,
-    onClick: () -> Unit,
-) {
-    CalSectionCard(
-        shape = RoundedCornerShape(14.dp),
-        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-        onClick = onClick,
-    ) {
-        Row(
-            Modifier.fillMaxWidth().height(IntrinsicSize.Min),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Box(Modifier.width(4.dp).fillMaxHeight().background(color, RoundedCornerShape(2.dp)))
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    scheduled.event.summary.ifBlank { "(无标题)" },
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
+            if (isSelected) {
+                Box(
+                    Modifier
+                        .align(Alignment.BottomStart)
+                        .offset(y = 1.dp)
+                        .width(14.dp)
+                        .height(2.dp)
+                        .background(scheme.primary, RoundedCornerShape(1.dp)),
                 )
-                val time = EventText.shortRange(scheduled.occurrence, day, zone)
-                Text(
-                    if (calendarName.isBlank()) time else "$time · $calendarName",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (scheduled.event.syncStatus != SyncStatus.CLEAN) {
-                    EventSyncBadge(scheduled.event.syncStatus)
-                }
             }
         }
-    }
-}
-
-@Composable
-private fun EventSyncBadge(status: SyncStatus) {
-    val colors = MaterialTheme.colorScheme
-    val hasProblem = status == SyncStatus.ERROR || status == SyncStatus.CONFLICT
-    val label = when (status) {
-        SyncStatus.NEW_LOCAL, SyncStatus.MODIFIED_LOCAL -> "待上传"
-        SyncStatus.DELETED_LOCAL -> "待删除"
-        SyncStatus.CONFLICT -> "冲突"
-        SyncStatus.ERROR -> "同步错误"
-        SyncStatus.CLEAN -> return
-    }
-    Surface(
-        shape = CircleShape,
-        color = if (hasProblem) colors.errorContainer else colors.tertiaryContainer,
-        contentColor = if (hasProblem) colors.onErrorContainer else colors.onTertiaryContainer,
-    ) {
-        Text(label, style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp))
+        if (lunar != null) {
+            Text(
+                lunar,
+                style = LunarStyle,
+                color = if (inMonth) scheme.onSurfaceVariant else scheme.onSurfaceVariant.copy(alpha = 0.5f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+        }
     }
 }

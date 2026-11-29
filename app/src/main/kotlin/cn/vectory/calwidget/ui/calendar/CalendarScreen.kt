@@ -71,8 +71,8 @@ class CalendarActions(
 )
 
 /**
- * 日历主界面：顶栏、可翻页的四种日历视图与快捷新建入口。
- * 点击事件 → 叠加的查看模式 sheet；点击空白格 → 快捷创建（预填日期与半小时时刻）。
+ * 日历主界面：顶栏、三种视图（月 / 周 / 列表，胶囊循环切换）与快捷新建入口。
+ * 点击色块 → 叠加的查看模式 sheet；点击月 / 周网格的空白处 → 快捷创建（预填该日期）。
  */
 @Composable
 fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
@@ -91,7 +91,7 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
         vm.refresh()
         onPauseOrDispose { }
     }
-    val dates = remember(state.mode, state.anchorDate, state.weekStart) { state.timelineDates() }
+    val dates = remember(state.mode, state.anchorDate, state.weekStart) { state.pageDates() }
     // 今天随状态变化重新取值，并在午夜刷新一次：页面长时间停在今天所在月时「今」按钮的显隐不会停留在前一天。
     var dayTick by remember { mutableIntStateOf(0) }
     LaunchedEffect(zone) {
@@ -102,17 +102,15 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
         }
     }
     val today = remember(dayTick, state) { LocalDate.now(zone) }
-    val (title, subtitle) = topBarTitle(state.mode, dates, showLunar = state.showLunar, zone = zone)
+    val (title, subtitle) = topBarTitle(state.mode, dates)
 
-    val timelineCallbacks = remember(actions) {
-        TimelineCallbacks(
-            onOpenDetail = { id, occ -> detail = id to occ },
-            onCreateAt = { date, time -> quickCreate.open(QuickCreateRequest(date.toString(), time.toString(), null)) },
-        )
-    }
     val openDetail: (String, Long?) -> Unit = remember(actions) { { id, occ -> detail = id to occ } }
+    // 月 / 周网格点空白处：以该日期新建日程（不预填时间，由快捷创建按今天 / 其他日期的规则给出默认时间）。
+    val createAt: (LocalDate) -> Unit = remember(actions) { { date -> quickCreate.open(QuickCreateRequest(date.toString(), null, null)) } }
+    // 月视图可纵向滚动：当前页里今天所在周是否整行在视口内，由月 Pager 回报。
+    var monthTodayRowVisible by remember { mutableStateOf(true) }
     val topBar = TopBarCallbacks(
-        onMode = vm::setMode,
+        onMode = { vm.cycleMode() },
         onSyncTap = {
             val first = sync.firstConflictId
             when {
@@ -131,6 +129,7 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
         selectedDate = state.selectedDate,
         dates = dates,
         today = today,
+        todayRowVisible = monthTodayRowVisible,
     ) && state.canPageTo(today)
 
     Scaffold(
@@ -191,14 +190,7 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
                     }
                 }
                 FloatingActionButton(
-                    onClick = {
-                        val date = when (state.mode) {
-                            CalendarViewMode.MONTH -> state.selectedDate
-                            CalendarViewMode.WEEK, CalendarViewMode.THREE_DAY -> if (today in dates) today else dates.first()
-                            CalendarViewMode.DAY -> state.anchorDate
-                        }
-                        quickCreate.open(QuickCreateRequest(date.toString(), null, null))
-                    },
+                    onClick = { quickCreate.open(QuickCreateRequest(state.selectedDate.toString(), null, null)) },
                     shape = CircleShape,
                     containerColor = MaterialTheme.colorScheme.primaryContainer,
                     contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
@@ -212,18 +204,39 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
             key(state.mode, state.weekStart, state.pagerGeneration) {
                 // 落页与选中回调带上 Pager 的身份：切换视图 / 改周首日的同一帧内，旧 Pager 仍可能落页或补选。
                 val pager = PagerIdentity(state.mode, state.weekStart, state.pagerGeneration)
-                val monthCallbacks = remember(openDetail, pager) {
-                    MonthCallbacks(onSelect = { date -> vm.selectMonthDate(pager, date) }, onOpenDetail = openDetail)
-                }
-                if (state.mode == CalendarViewMode.MONTH) {
-                    MonthPager(
+                val select: (LocalDate) -> Unit = remember(pager) { { date -> vm.selectPageDate(pager, date) } }
+                val onSettled: (LocalDate, LocalDate?) -> Unit = remember(pager) { { date, landing -> vm.onPageSettled(pager, date, landing) } }
+                when (state.mode) {
+                    CalendarViewMode.MONTH -> MonthPager(
                         state = state, zone = zone, today = today, jump = jump, onJumpConsumed = { jump = null },
-                        onSettled = { date, landing -> vm.onPageSettled(pager, date, landing) }, callbacks = monthCallbacks,
+                        onSettled = onSettled, onTodayRowVisible = { monthTodayRowVisible = it },
+                        callbacks = MonthCallbacks(
+                            onSelect = select,
+                            onCreateAt = createAt,
+                            onOpenDetail = openDetail,
+                            onOverflow = { date -> vm.openDateIn(CalendarViewMode.LIST, date) },
+                        ),
                     )
-                } else {
-                    TimelinePager(
-                        state = state, zone = zone, jump = jump, onJumpConsumed = { jump = null },
-                        onSettled = { date -> vm.onPageSettled(pager, date) }, callbacks = timelineCallbacks, showLunar = state.showLunar,
+                    CalendarViewMode.WEEK -> WeekPager(
+                        state = state, zone = zone, today = today, jump = jump, onJumpConsumed = { jump = null },
+                        onSettled = onSettled,
+                        callbacks = WeekCallbacks(
+                            onSelect = select,
+                            onCreateAt = createAt,
+                            onOpenDetail = openDetail,
+                            onOverflow = { date -> vm.openDateIn(CalendarViewMode.LIST, date) },
+                            onJump = { date -> if (jump == null) jump = date },
+                            onOpenMonth = { date -> vm.openDateIn(CalendarViewMode.MONTH, date) },
+                        ),
+                    )
+                    CalendarViewMode.LIST -> AgendaList(
+                        state = state, zone = zone, today = today, jump = jump, onJumpConsumed = { jump = null },
+                        callbacks = AgendaCallbacks(
+                            onOpenDetail = openDetail,
+                            onVisibleDay = { date -> vm.onAgendaVisibleDay(pager, date) },
+                            onReachEdge = { towardPast, towardFuture -> vm.extendAgenda(pager, towardPast, towardFuture) },
+                            onJumpTo = { date -> vm.showDate(date) },
+                        ),
                     )
                 }
             }

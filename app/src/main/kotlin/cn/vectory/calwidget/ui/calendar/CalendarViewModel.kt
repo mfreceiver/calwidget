@@ -2,9 +2,10 @@ package cn.vectory.calwidget.ui.calendar
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import cn.vectory.calwidget.core.domain.MonthGrid
+import cn.vectory.calwidget.core.domain.AgendaWindow
+import cn.vectory.calwidget.core.domain.CalendarProjection
+import cn.vectory.calwidget.core.domain.DateWindow
 import cn.vectory.calwidget.core.ical.EventSchedule
-import cn.vectory.calwidget.core.ical.Occurrence
 import cn.vectory.calwidget.core.ical.IcsEditor
 import cn.vectory.calwidget.core.model.Calendar
 import cn.vectory.calwidget.core.model.WeekStart
@@ -31,15 +32,18 @@ import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.YearMonth
 import java.time.ZoneId
-import java.time.temporal.TemporalAdjusters
 import javax.inject.Inject
 
-/** 视图模式：单日 / 三天 / 周 / 月。 */
-enum class CalendarViewMode(val label: String, val days: Int) {
-    DAY("单日", 1),
-    THREE_DAY("三天", 3),
-    WEEK("周", 7),
-    MONTH("月", 0),
+/**
+ * 视图模式：月 / 周 / 列表。顶栏胶囊每点一次切到 [next]（月 → 周 → 列表 → 月），不使用下拉菜单（docs/REQUIREMENTS.md §3.1）。
+ */
+enum class CalendarViewMode(val label: String) {
+    MONTH("月"),
+    WEEK("周"),
+    LIST("列表"),
+    ;
+
+    val next: CalendarViewMode get() = entries[(ordinal + 1) % entries.size]
 }
 
 /**
@@ -47,6 +51,9 @@ enum class CalendarViewMode(val label: String, val days: Int) {
  * 切换视图、改周首日（含同帧内改回原值）后旧 Pager 仍可能到达的回调一律丢弃。
  */
 internal data class PagerIdentity(val mode: CalendarViewMode, val weekStart: WeekStart, val generation: Int)
+
+/** 列表视图向某一方向扩展加载后待核对的区间：加载完成时若其中没有日程，标记该方向已探明，停止自动扩展。 */
+data class AgendaProbe(val towardFuture: Boolean, val added: DateWindow)
 
 /** 冷启动的初始状态：月视图落在包含 [today] 的页；[today] 超出可翻页范围时与切换视图一样夹到范围内最近的日期（周首日决定首末月网格能否容纳它）。
  * 设置里的周首日到达前先用默认周首日；到货时状态仍是冷启动原样则按真实周首日重建（见 [isInitial]）。 */
@@ -79,10 +86,13 @@ internal fun CalendarUiState.withSettings(
     return anchored.copy(showLunar = showLunar)
 }
 
-/** 日历页数据状态。[window] 为当前已加载的日期区间（含翻页余量），[items] 为该区间内的实例。 */
+/**
+ * 日历页数据状态。[windowStart]…[windowEnd] 为当前已加载的日期区间（含翻页余量），[items] 为该区间内的实例。
+ * 列表视图另有自己的加载窗口 [agendaStart]…[agendaEnd]（随滚动扩展），与月 / 周视图按锚点计算的窗口无关。
+ */
 data class CalendarUiState(
     val mode: CalendarViewMode = CalendarViewMode.MONTH,
-    /** 当前可见窗口的首日（月视图为当月 1 日）。 */
+    /** 当前页的首日：月视图为当月 1 日，周视图为周首日；列表视图即当前阅读日期。 */
     val anchorDate: LocalDate = LocalDate.now(),
     val selectedDate: LocalDate = LocalDate.now(),
     val weekStart: WeekStart = WeekStart.MONDAY,
@@ -94,6 +104,16 @@ data class CalendarUiState(
     val windowStart: LocalDate = LocalDate.now(),
     val windowEnd: LocalDate = LocalDate.now(),
     val loading: Boolean = false,
+    /** 列表视图的加载窗口（含两端）；其余视图忽略。 */
+    val agendaStart: LocalDate = anchorDate,
+    val agendaEnd: LocalDate = anchorDate,
+    /** 列表视图的显式定位目标（进入列表、「今」、外部跳转）：该日没有日程时显示一行提示，保证有处可落。 */
+    val agendaTarget: LocalDate? = null,
+    /** 该方向扩展后仍没有日程：停止自动扩展，改为显示「查看更早 / 更晚」入口。 */
+    val agendaStartReached: Boolean = false,
+    val agendaEndReached: Boolean = false,
+    /** 待核对的扩展区间（见 [AgendaProbe]）。 */
+    internal val agendaProbes: List<AgendaProbe> = emptyList(),
 ) {
     val visibleCalendars: List<Calendar> get() = calendars.filter { it.isVisible }
 
@@ -105,28 +125,16 @@ data class CalendarUiState(
     internal fun acceptsCallbacksFrom(page: PagerIdentity): Boolean =
         page.mode == mode && page.weekStart == weekStart && page.generation == pagerGeneration
 
-    /** 当前视图所覆盖的日期（时间线视图）；月视图为当月 1 日。 */
-    fun timelineDates(): List<LocalDate> = datesFor(anchorDate, mode, weekStartDay())
+    /** 当前页的日期：月视图为当月 1 日，周视图为一周七天，列表为当前阅读日期。 */
+    fun pageDates(): List<LocalDate> = pageDatesFor(anchorDate, mode)
 
     /**
-     * 当前分页下能否翻到 [date] 所在页。三日视图的分页起点由锚点决定，纪元附近比首页更早的日期不在任何页内；
-     * 月视图的可翻页月份有限，末页网格之后的日期同样翻不到。「今」按钮此时无从定位，不应显示。
+     * 当前视图下能否定位到 [date]：月视图为可翻页月份的全部网格（末页网格之后的日期翻不到），周视图与列表为同一日期范围。
+     * 「今」按钮此时无从定位，不应显示。
      */
-    fun canPageTo(date: LocalDate): Boolean {
-        if (mode == CalendarViewMode.MONTH) {
-            val first = MonthGrid.cells(YearMonth.from(PagerEpoch.DATE), weekStartDay()).first().first()
-            val last = MonthGrid.cells(YearMonth.from(PagerEpoch.monthFor(PagerEpoch.MONTH_PAGES - 1)), weekStartDay()).last().last()
-            return date in first..last
-        }
-        val paging = TimelinePaging.of(mode, anchorDate, weekStartDay())
-        return date in datesFor(paging.dateFor(paging.pageFor(date)), mode, weekStartDay())
-    }
+    fun canPageTo(date: LocalDate): Boolean = date in pageableRange(mode, weekStartDay())
 
-    /**
-     * 切换到 [mode]：新视图以选中日为锚点，首屏页包含选中日；
-     * 选中日超出 [mode] 的可翻页范围时夹到范围内最近的日期，保证标题与首屏一致。
-     */
-    /** 切换到 [mode]：以选中日为锚点落到包含它的页面。模式不变时不动（重选当前视图不重新定位）。 */
+    /** 切换到 [mode]：以选中日为锚点落到包含它的页。模式不变时不动（状态原样返回）。 */
     fun switchedTo(mode: CalendarViewMode): CalendarUiState =
         if (mode == this.mode) this else anchoredOn(mode, selectedDate).copy(pagerGeneration = pagerGeneration + 1)
 
@@ -134,77 +142,155 @@ data class CalendarUiState(
     fun showingDate(date: LocalDate): CalendarUiState = anchoredOn(mode, date)
 
     /**
-     * 切到 [mode] 并定位到含 [date] 的页：月视图锚点为 [date] 所在月（夹到可翻页月份）并保留其网格内的选中日，
-     * 否则夹到网格内最近的日期；时间轴视图锚点为含 [date]（夹到可翻页范围）的页首日。
+     * 切到 [mode] 并定位到含 [date] 的页：月视图锚点为 [date] 所在月（夹到可翻页月份）并选中其网格内最近的日期，
+     * 周视图锚点为它所在周（夹到可翻页范围）的周首日，列表视图以它为阅读起点并重建加载窗口。
      */
     internal fun anchoredOn(mode: CalendarViewMode, date: LocalDate): CalendarUiState {
         val weekStart = weekStartDay()
-        val anchor = pageStartFor(mode, date.coerceIn(pageableRange(mode, weekStart)), weekStart)
-        val target = if (mode == CalendarViewMode.MONTH) {
-            val weeks = MonthGrid.cells(YearMonth.from(anchor), weekStart)
-            date.coerceIn(weeks.first().first(), weeks.last().last())
+        val anchor: LocalDate
+        val selected: LocalDate
+        if (mode == CalendarViewMode.MONTH) {
+            val months = PagerEpoch.DATE.withDayOfMonth(1)..YearMonth.from(PagerEpoch.monthFor(PagerEpoch.MONTH_PAGES - 1)).atEndOfMonth()
+            anchor = pageStartFor(CalendarViewMode.MONTH, date.coerceIn(months), weekStart)
+            selected = date.coerceIn(monthGridRange(anchor, weekStart))
         } else {
-            // 夹到新视图首屏内最近的日期：三日视图的页纪元随锚点偏移，末页可能比固定纪元的范围多出一两天，
-            // 夹取后的原日期仍在首屏内就保留它，超出末页则取末页最后一天。
-            val dates = datesFor(anchor, mode, weekStart)
-            when {
-                date in dates -> date
-                date > dates.last() -> dates.last()
-                else -> dates.first()
-            }
+            val clamped = date.coerceIn(pageableRange(mode, weekStart))
+            anchor = pageStartFor(mode, clamped, weekStart)
+            selected = clamped
         }
-        return copy(mode = mode, anchorDate = anchor, selectedDate = target)
+        val base = copy(mode = mode, anchorDate = anchor, selectedDate = selected)
+        return if (mode == CalendarViewMode.LIST) base.withAgendaWindow(selected) else base
     }
 
     /**
      * 周首日改为 [weekStart]：Pager 随之重建。按新周首日重排后选中日仍在当前页（月视图为当前网格）时停留原页，
-     * 否则以选中日重新定位，避免选中日被挤出可见页。
+     * 否则以选中日重新定位，避免选中日被挤出可见页；列表视图不依赖周首日，日期不变。
      */
     fun withWeekStart(weekStart: WeekStart): CalendarUiState {
         if (weekStart == this.weekStart) return this
         val next = copy(weekStart = weekStart, pagerGeneration = pagerGeneration + 1)
-        val page = if (mode == CalendarViewMode.MONTH) {
-            val weeks = MonthGrid.cells(YearMonth.from(anchorDate), next.weekStartDay())
-            listOf(weeks.first().first(), weeks.last().last())
-        } else {
-            // 与重建后的 Pager 同一套规则：按新周首日重排后实际显示的页（页码已夹到有效范围）。
-            val paging = TimelinePaging.of(mode, anchorDate, next.weekStartDay())
-            datesFor(paging.dateFor(paging.pageFor(anchorDate)), mode, next.weekStartDay())
+        val day = next.weekStartDay()
+        val page: ClosedRange<LocalDate>? = when (mode) {
+            CalendarViewMode.MONTH -> monthGridRange(next.anchorDate, day)
+            CalendarViewMode.WEEK -> {
+                // 与重建后的 Pager 同一套规则：按新周首日重排后实际显示的页（页码已夹到有效范围）。
+                val paging = WeekPaging.of(day)
+                val start = paging.dateFor(paging.pageFor(next.anchorDate))
+                start..start.plusDays(6)
+            }
+            CalendarViewMode.LIST -> null
         }
-        return when {
-            selectedDate !in page.first()..page.last() -> next.anchoredOn(mode, next.selectedDate)
-            mode == CalendarViewMode.MONTH -> next
-            else -> next.copy(anchorDate = page.first())
-        }
+        if (page != null && selectedDate !in page) return next.anchoredOn(mode, next.selectedDate)
+        return if (mode == CalendarViewMode.WEEK) next.copy(anchorDate = page!!.start) else next
     }
 
-    /** 月历格点选：只接受当前代次 Pager、且仍在锚点月网格内的日期；翻页中途露出的相邻页格子不属于当前页，不选。 */
-    internal fun selectMonthDate(page: PagerIdentity, date: LocalDate): CalendarUiState {
-        if (!acceptsCallbacksFrom(page) || mode != CalendarViewMode.MONTH) return this
-        val weeks = MonthGrid.cells(YearMonth.from(anchorDate), weekStartDay())
-        return if (date in weeks.first().first()..weeks.last().last()) copy(selectedDate = date) else this
+    /**
+     * 日期点选：只接受当前代次 Pager、且仍在当前页内的日期（月视图为锚点月网格，周视图为锚点周；翻页中途露出的相邻页格子不属于当前页，不选）。
+     * 列表视图的选中日由可见首日回报（[agendaShowing]），这里只接受加载窗口内的日期。
+     */
+    internal fun selectPageDate(page: PagerIdentity, date: LocalDate): CalendarUiState {
+        if (!acceptsCallbacksFrom(page)) return this
+        val range: ClosedRange<LocalDate> = when (mode) {
+            CalendarViewMode.MONTH -> monthGridRange(anchorDate, weekStartDay())
+            CalendarViewMode.WEEK -> anchorDate..anchorDate.plusDays(6)
+            CalendarViewMode.LIST -> agendaStart..agendaEnd
+        }
+        if (date !in range) return this
+        return if (mode == CalendarViewMode.LIST) copy(selectedDate = date, anchorDate = date) else copy(selectedDate = date)
     }
 
     /**
      * 翻页落定在首日为 [pageStart] 的页面。月视图保留仍在新网格内的选中日，否则选中新月首日；[landing] 是「今」点击时记下的
      * 目标日期，落页正是「今」要翻到的那一页（`PagerEpoch.pageForMonth(目标)`，末页网格能容纳下一年初的今天）且网格内有它时选中它
      * （跨页动画正常落到今天所在月，或已有滚动恰好停在今天所在月；动画 / 滚动被手势带到别的月份——即使那个月的网格溢出格里也有今天——
-     * 都按普通翻页处理）；时间轴视图没有可见的选中态：页内有今天时选中今天，否则选中页首日。
+     * 都按普通翻页处理）。周视图：有效的「今」目标优先，否则保留仍在本周的选中日，否则选中今天，否则周首日。列表视图没有翻页。
      */
     fun settledOn(pageStart: LocalDate, today: LocalDate, landing: LocalDate? = null): CalendarUiState {
-        val selected = if (mode == CalendarViewMode.MONTH) {
-            val weeks = MonthGrid.cells(YearMonth.from(pageStart), weekStartDay())
-            val grid = weeks.first().first()..weeks.last().last()
-            landing?.takeIf { it in grid && PagerEpoch.pageForMonth(it) == PagerEpoch.pageForMonth(pageStart) }
-                ?: selectedDate.takeIf { it in grid } ?: pageStart
-        } else {
-            datesFor(pageStart, mode, weekStartDay()).firstOrNull { it == today } ?: pageStart
+        val selected = when (mode) {
+            CalendarViewMode.MONTH -> {
+                val grid = monthGridRange(pageStart, weekStartDay())
+                landing?.takeIf { it in grid && PagerEpoch.pageForMonth(it) == PagerEpoch.pageForMonth(pageStart) }
+                    ?: selectedDate.takeIf { it in grid } ?: pageStart
+            }
+            CalendarViewMode.WEEK -> {
+                val dates = weekDates(pageStart)
+                landing?.takeIf { it in dates } ?: selectedDate.takeIf { it in dates } ?: today.takeIf { it in dates } ?: pageStart
+            }
+            CalendarViewMode.LIST -> selectedDate
         }
         return copy(anchorDate = pageStart, selectedDate = selected)
     }
 
-    fun itemsOn(date: LocalDate, zone: ZoneId): List<EventSchedule.Scheduled> = items.filter { it.occurrence.covers(date, zone) }
+    /** 列表视图：加载窗口以 [target] 为中心重建，它就是显式定位目标。 */
+    private fun withAgendaWindow(target: LocalDate): CalendarUiState {
+        val range = pageableRange(CalendarViewMode.LIST, weekStartDay())
+        val window = AgendaWindow.initial(target, DateWindow(range.start, range.endInclusive))
+        return copy(
+            agendaStart = window.start,
+            agendaEnd = window.end,
+            agendaTarget = target,
+            agendaStartReached = false,
+            agendaEndReached = false,
+            agendaProbes = emptyList(),
+        )
+    }
 
+    /** 列表可见首日回报：阅读位置即选中日（FAB 与视图切换以它为准），不触发重新加载。 */
+    internal fun agendaShowing(date: LocalDate): CalendarUiState = copy(selectedDate = date, anchorDate = date)
+
+    /**
+     * 列表滚动到边缘：向对应方向扩展加载窗口。已到边界，或该方向已探明没有日程（[force] 为「查看更早 / 更晚」入口，不受此限）时返回 null。
+     */
+    internal fun agendaExtended(towardPast: Boolean, towardFuture: Boolean, force: Boolean = false): CalendarUiState? {
+        if (mode != CalendarViewMode.LIST || loading) return null
+        if (!force && (!towardPast || agendaStartReached) && (!towardFuture || agendaEndReached)) return null
+        val range = pageableRange(CalendarViewMode.LIST, weekStartDay())
+        val bounds = DateWindow(range.start, range.endInclusive)
+        var window = DateWindow(agendaStart, agendaEnd)
+        val probes = ArrayList<AgendaProbe>(2)
+        if (towardFuture && (force || !agendaEndReached)) {
+            val next = AgendaWindow.shift(window, towardFuture = true, bounds)
+            if (next != window) {
+                probes += AgendaProbe(towardFuture = true, added = DateWindow(window.end.plusDays(1), next.end))
+                window = next
+            }
+        }
+        if (towardPast && (force || !agendaStartReached)) {
+            val next = AgendaWindow.shift(window, towardFuture = false, bounds)
+            if (next != window) {
+                probes += AgendaProbe(towardFuture = false, added = DateWindow(next.start, window.start.minusDays(1)))
+                window = next
+            }
+        }
+        if (probes.isEmpty()) return null
+        return copy(
+            agendaStart = window.start,
+            agendaEnd = window.end,
+            agendaProbes = probes,
+            agendaStartReached = if (probes.any { !it.towardFuture }) false else agendaStartReached,
+            agendaEndReached = if (probes.any { it.towardFuture }) false else agendaEndReached,
+        )
+    }
+
+    /** 扩展加载完成：新增区间里没有日程则标记该方向已探明，之后不再自动扩展。 */
+    internal fun agendaProbed(items: List<EventSchedule.Scheduled>, zone: ZoneId): CalendarUiState {
+        val probes = agendaProbes
+        if (probes.isEmpty()) return this
+        fun found(probe: AgendaProbe): Boolean =
+            items.any { s -> CalendarProjection.coveredDays(s.occurrence, probe.added, zone) != null }
+        return copy(
+            agendaProbes = emptyList(),
+            agendaStartReached = probes.any { !it.towardFuture && !found(it) } || agendaStartReached,
+            agendaEndReached = probes.any { it.towardFuture && !found(it) } || agendaEndReached,
+        )
+    }
+}
+
+/** 当前页覆盖的日期（与 [CalendarUiState.pageDates] 同一规则，供标题与单测使用）：月视图为锚点月首日，周视图为一周七天，列表为阅读日期。 */
+internal fun pageDatesFor(anchorDate: LocalDate, mode: CalendarViewMode): List<LocalDate> = when (mode) {
+    CalendarViewMode.MONTH -> listOf(anchorDate)
+    CalendarViewMode.WEEK -> weekDates(anchorDate)
+    CalendarViewMode.LIST -> listOf(anchorDate)
 }
 
 /** 顶栏同步指示器的状态。 */
@@ -289,6 +375,9 @@ class CalendarViewModel @Inject constructor(
     /** 「今」被点击时现取今天（ViewModel 跨午夜保留时仍正确）；目标日期由发起它的 Pager 自己持有并随落页回调带回。 */
     fun today(): LocalDate = LocalDate.now(zone)
 
+    /** 顶栏胶囊：切到下一个视图。 */
+    fun cycleMode() = setMode(_state.value.mode.next)
+
     /** 切换视图：以当前选中日为锚点，[mode] 与 [CalendarUiState.anchorDate] 同一次更新写入，首帧即落在含选中日的页。 */
     fun setMode(mode: CalendarViewMode) {
         if (_state.value.mode == mode) return
@@ -297,30 +386,20 @@ class CalendarViewModel @Inject constructor(
         reload()
     }
 
-    fun goToToday() = showDate(LocalDate.now(zone))
-
-    /** 翻页落定：新的窗口首日。[page] 是发出回调的 Pager 建立时的身份；切换视图 / 改周首日（含同帧内改回原值）后旧 Pager 的过期回调丢弃。
-     * [landing] 是该 Pager 自己持有的「今」目标（只随「今」发起的那次滚动的落页回调带回一次，之后为空）。 */
-    internal fun onPageSettled(page: PagerIdentity, date: LocalDate, landing: LocalDate? = null) {
-        val before = _state.value
-        _state.update { current -> if (current.acceptsCallbacksFrom(page)) current.settledOn(date, today, landing) else current }
-        val after = _state.value
-        if (!after.acceptsCallbacksFrom(page)) return
-        // 当前代次 Pager 的任何滚动结束（含拖动后回弹到原页）都算用户操作过。
+    /** 在 [mode] 中打开 [date]（周视图小月历的整格入口）。已是该视图时只更新锚点与选中日，由界面驱动滚动到它。 */
+    fun openDateIn(mode: CalendarViewMode, date: LocalDate) {
+        if (mode == _state.value.mode) {
+            showDate(date)
+            return
+        }
         userTouched = true
-        // 只看锚点与选中日是否变化（落回原页时状态不变，不重复加载同一窗口）；后台加载写入 loading 不算用户翻页。
-        if (before.anchorDate != after.anchorDate || before.selectedDate != after.selectedDate) reload()
+        _state.update { it.anchoredOn(mode, date).copy(pagerGeneration = it.pagerGeneration + 1) }
+        reload()
     }
 
-    /** 月历格选中（含「今」已在今天所在月时的直接选中）；只接受仍挂载的那一代月 Pager 的回调，迟到的回调丢弃。 */
-    internal fun selectMonthDate(page: PagerIdentity, date: LocalDate) {
-        val current = _state.value
-        if (current.acceptsCallbacksFrom(page) && current.mode == CalendarViewMode.MONTH) userTouched = true
-        _state.update { it.selectMonthDate(page, date) }
-    }
-
-    /** 跳转到指定日期（例如从「今天」或外部 deep link）。 */
+    /** 跳转到指定日期（列表「今」、外部 deep link）：列表视图会以它为中心重建加载窗口。 */
     fun showDate(date: LocalDate) {
+        userTouched = true
         _state.update { it.showingDate(date) }
         reload()
     }
@@ -364,7 +443,12 @@ class CalendarViewModel @Inject constructor(
 
     private fun reload(): Job {
         val s = _state.value
-        val (start, end) = windowFor(s.mode, s.anchorDate, s.weekStart)
+        // 月：当月 1 日前后各留 7 天（网格含相邻月溢出格）；周：前一周到后一周（Pager 预组合相邻页）；列表：当前加载窗口。
+        val (start, end) = when (s.mode) {
+            CalendarViewMode.MONTH -> s.anchorDate.withDayOfMonth(1).minusDays(7) to s.anchorDate.withDayOfMonth(1).plusMonths(1).plusDays(7)
+            CalendarViewMode.WEEK -> s.anchorDate.minusDays(7) to s.anchorDate.plusDays(14)
+            CalendarViewMode.LIST -> s.agendaStart to s.agendaEnd
+        }
         reloadJob?.cancel()
         return viewModelScope.launch(Dispatchers.IO) {
             _state.update { it.copy(loading = true) }
@@ -376,27 +460,46 @@ class CalendarViewModel @Inject constructor(
             }
             val items = schedule.occurrences(rows, start.atStartOfDay(zone).toInstant(), end.plusDays(1).atStartOfDay(zone).toInstant(), zone)
             withContext(Dispatchers.Main.immediate) {
-                _state.update { it.copy(items = items, windowStart = start, windowEnd = end, loading = false) }
+                _state.update { it.copy(items = items, windowStart = start, windowEnd = end, loading = false).agendaProbed(items, zone) }
             }
         }.also { reloadJob = it }
     }
 
-    private fun windowFor(mode: CalendarViewMode, anchor: LocalDate, weekStart: WeekStart): Pair<LocalDate, LocalDate> = when (mode) {
-        CalendarViewMode.MONTH -> anchor.withDayOfMonth(1).minusDays(7) to anchor.withDayOfMonth(1).plusMonths(1).plusDays(7)
-        CalendarViewMode.WEEK -> {
-            val start = anchor.with(TemporalAdjusters.previousOrSame(weekStart.dayOfWeek()))
-            start.minusDays(7) to start.plusDays(14)
-        }
-        else -> anchor.minusDays(3) to anchor.plusDays(mode.days + 3L)
+    /** 翻页落定：新的窗口首日。[page] 是发出回调的 Pager 建立时的身份；切换视图 / 改周首日（含同帧内改回原值）后旧 Pager 的过期回调丢弃。
+     * [landing] 是该 Pager 自己持有的「今」目标（只随「今」发起的那次滚动的落页回调带回一次，之后为空）。 */
+    internal fun onPageSettled(page: PagerIdentity, date: LocalDate, landing: LocalDate? = null) {
+        val before = _state.value
+        _state.update { current -> if (current.acceptsCallbacksFrom(page)) current.settledOn(date, today, landing) else current }
+        val after = _state.value
+        if (!after.acceptsCallbacksFrom(page)) return
+        // 当前代次 Pager 的任何滚动结束（含拖动后回弹到原页）都算用户操作过。
+        userTouched = true
+        // 只看锚点与选中日是否变化（落回原页时状态不变，不重复加载同一窗口）；后台加载写入 loading 不算用户翻页。
+        if (before.anchorDate != after.anchorDate || before.selectedDate != after.selectedDate) reload()
     }
-}
 
-private fun Occurrence.covers(date: LocalDate, zone: ZoneId): Boolean {
-    val o = this
-    if (o.allDay) return !o.allDayStart!!.isAfter(date) && o.allDayEndExcl!!.isAfter(date)
-    val dayStart = date.atStartOfDay(zone).toInstant()
-    val dayEnd = date.plusDays(1).atStartOfDay(zone).toInstant()
-    return o.start < dayEnd && o.end > dayStart
+    /** 月 / 周网格里点选日期（含「今」已在今天所在页时的直接选中）；只接受仍挂载的那一代 Pager 的回调，迟到的回调丢弃。 */
+    internal fun selectPageDate(page: PagerIdentity, date: LocalDate) {
+        val current = _state.value
+        if (current.acceptsCallbacksFrom(page)) userTouched = true
+        _state.update { it.selectPageDate(page, date) }
+    }
+
+    /** 列表可见首日回报：阅读位置决定 FAB 与视图切换的目标日期。 */
+    internal fun onAgendaVisibleDay(page: PagerIdentity, date: LocalDate) {
+        val current = _state.value
+        if (!current.acceptsCallbacksFrom(page) || current.mode != CalendarViewMode.LIST || current.selectedDate == date) return
+        _state.update { it.agendaShowing(date) }
+    }
+
+    /** 列表滚动到边缘（或点击「查看更早 / 更晚」）：扩展加载窗口并重新加载。 */
+    internal fun extendAgenda(page: PagerIdentity, towardPast: Boolean, towardFuture: Boolean, force: Boolean = false) {
+        val current = _state.value
+        if (!current.acceptsCallbacksFrom(page) || current.mode != CalendarViewMode.LIST) return
+        var extended = false
+        _state.update { it.agendaExtended(towardPast, towardFuture, force)?.also { extended = true } ?: it }
+        if (extended) reload()
+    }
 }
 
 private fun WeekStart.dayOfWeek(): DayOfWeek = when (this) {
