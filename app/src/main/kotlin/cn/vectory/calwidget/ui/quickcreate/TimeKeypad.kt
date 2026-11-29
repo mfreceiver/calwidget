@@ -34,9 +34,9 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.dp
 import cn.vectory.calwidget.core.domain.QuickTimeInputParser
+import cn.vectory.calwidget.ui.theme.CalTypography
 import cn.vectory.calwidget.ui.theme.CalWidgetColors
 import java.time.LocalTime
 
@@ -82,7 +82,7 @@ fun EmbeddedTimeKeypad(
                                     else Text("清空", style = style, softWrap = false)
                                 }
                                 '⌫' -> Icon(Icons.AutoMirrored.Outlined.Backspace, contentDescription = "退格")
-                                else -> Text(key.toString(), style = MaterialTheme.typography.titleLarge, fontSize = 22.sp)
+                                else -> Text(key.toString(), style = CalTypography.keypadDigit)
                             }
                         }
                     }

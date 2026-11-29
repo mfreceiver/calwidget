@@ -36,6 +36,13 @@ data class QuickTimeInputParser(
             else -> digits
         }
 
+    /**
+     * 控件里的定宽文本：编辑态把缓冲右侧补「-」到 4 位再插入冒号（`1-:--`、`12:--`、`12:4-`、`12:45`），
+     * 始终与 `HH:mm` 等宽，输入时逐位替换、宽度不变；未编辑态与 [displayText] 相同。
+     */
+    val maskText: String
+        get() = if (!editing) displayText else digits.padEnd(4, '-').let { it.substring(0, 2) + ":" + it.substring(2) }
+
     /** 数字键（0..9）；无效按键忽略并返回自身。 */
     fun onDigit(digit: Int): QuickTimeInputParser {
         if (digit !in 0..9) return this

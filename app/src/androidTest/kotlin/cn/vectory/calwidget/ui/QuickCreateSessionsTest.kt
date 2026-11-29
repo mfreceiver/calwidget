@@ -48,6 +48,7 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import cn.vectory.calwidget.MainActivity
+import cn.vectory.calwidget.core.domain.MonthGrid
 import cn.vectory.calwidget.core.domain.QuickTimeInputParser
 import cn.vectory.calwidget.core.model.Account
 import cn.vectory.calwidget.core.model.Calendar
@@ -169,7 +170,7 @@ class QuickCreateSessionsTest {
             val expand = compose.onNodeWithContentDescription("完整模式")
             repeat(2) {
                 expand.performClick()
-                compose.onNodeWithText("07:3").assertIsDisplayed()
+                compose.onNodeWithText("07:3-").assertIsDisplayed()
                 compose.onNodeWithContentDescription("结束时间 待补全").assertIsDisplayed()
                 compose.onNodeWithText(QuickTimeInputParser.INCOMPLETE_MESSAGE).assertIsDisplayed()
             }
@@ -398,10 +399,13 @@ class QuickCreateSessionsTest {
     fun blankDateCellOpensPresetKeypadAndBackClosesSheet() {
         grantNotifications()
         val today = LocalDate.now()
-        val date = today.plusDays(1)
+        // 取当前月页网格里紧邻今天的那一天；页标签按今天所在月取（月末时「明天」是本月页 6 行网格里的溢出格，不属于它自己的月份页）。
+        val pageMonth = YearMonth.from(today)
+        val grid = MonthGrid.cells(pageMonth).flatten()
+        val date = grid.firstOrNull { it == today.plusDays(1) } ?: grid.first { it == today.minusDays(1) }
         ActivityScenario.launch(MainActivity::class.java).use {
             // 月视图点日期格的空白处：以该日期打开快捷创建，拨盘直接展开，输入法不弹出。
-            compose.onNode(hasTestTag("日期格-$date") and hasAnyAncestor(hasTestTag("月历页-${YearMonth.from(date)}")))
+            compose.onNode(hasTestTag("日期格-$date") and hasAnyAncestor(hasTestTag("月历页-$pageMonth")))
                 .assertIsDisplayed().performClick()
             compose.onNodeWithContentDescription("开始日期，${EventText.monthDay(date)}").assertIsDisplayed()
             compose.onNodeWithContentDescription("退格").assertIsDisplayed()
@@ -436,7 +440,7 @@ class QuickCreateSessionsTest {
             waitForKeypadAfterIme()
             for (digit in "73") compose.onNode(hasTextExactly(digit.toString())).performClick()
             scenario.recreate()
-            assertPresetKeypad(date, "07:3")
+            assertPresetKeypad(date, "07:3-")
             title.assertTextContains("预填深链草稿")
             compose.onNodeWithContentDescription("结束时间 待补全").assertIsDisplayed()
             compose.onNodeWithText("全天").performClick()
@@ -447,7 +451,7 @@ class QuickCreateSessionsTest {
             title.assertTextContains("预填深链草稿").assertIsNotFocused()
             assertFalse(imeShown())
             compose.onNodeWithText("全天").performClick()
-            assertPresetKeypad(date, "07:3")
+            assertPresetKeypad(date, "07:3-")
             compose.onNode(hasTextExactly("0")).performClick()
             compose.onNodeWithContentDescription("完整模式").performClick()
             title.assertTextContains("预填深链草稿")

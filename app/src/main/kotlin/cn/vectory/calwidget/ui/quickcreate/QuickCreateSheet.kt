@@ -84,14 +84,15 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import cn.vectory.calwidget.core.domain.AllDayDurationOption
 import cn.vectory.calwidget.core.domain.QuickTimeInputParser
@@ -101,6 +102,7 @@ import cn.vectory.calwidget.core.model.ReminderSpec
 import cn.vectory.calwidget.ui.common.CalendarColors
 import cn.vectory.calwidget.ui.common.EventText
 import cn.vectory.calwidget.ui.editor.DraftHandoff
+import cn.vectory.calwidget.ui.theme.CalTypography
 import cn.vectory.calwidget.ui.theme.CalWidgetColors
 import java.time.Instant
 import java.time.LocalDate
@@ -189,7 +191,7 @@ internal fun ColumnScope.QuickCreateSheetContent(
         QuickDatePicker(state.date, onSelect = vm::onDateChange, onDismiss = { showDatePicker = false })
     }
 
-    val titleStyle = MaterialTheme.typography.titleMedium.copy(fontSize = 18.sp)
+    val titleStyle = CalTypography.sheetTitle
     val keypadVisible = !state.allDay && state.keypadActive && !titleFocused && !imeVisible
     val onTitleFocused: (Boolean) -> Unit = { focused ->
         titleFocused = focused
@@ -551,10 +553,8 @@ private fun TimePreview(state: QuickCreateUiState, vm: QuickCreateViewModel, key
         return
     }
     val endConfirm = state.endParser.confirm()
-    val endText = when (endConfirm) {
-        is QuickTimeInputParser.Confirm.Incomplete -> "待补全"
-        else -> state.endParser.displayText
-    }
+    // 控件用定宽掩码文本：未输入的数位显示为「-」，宽度与 HH:mm 相同，逐位输入时不撑开。
+    val endText = state.endParser.maskText
     val nextDay = state.endDateTime.toLocalDate() == state.date.plusDays(1)
     // 开始 → 结束：放得下时同行；行宽不足（大字号、日历下拉占了右端）时结束时间换到下一行，而不是被裁掉。
     FlowRow(
@@ -562,7 +562,7 @@ private fun TimePreview(state: QuickCreateUiState, vm: QuickCreateViewModel, key
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         itemVerticalAlignment = Alignment.CenterVertically,
     ) {
-        TimeField(state.timeParser.displayText, active = keypadVisible && !state.editingEnd, "开始时间") {
+        TimeField(state.timeParser.maskText, active = keypadVisible && !state.editingEnd, "开始时间") {
             onEdit(); vm.onEditStart()
         }
         // 起止之间用一枚细线箭头图标（文字「→」在等宽时间字之间显得突兀），用辅助色弱化。
@@ -571,26 +571,42 @@ private fun TimePreview(state: QuickCreateUiState, vm: QuickCreateViewModel, key
             tint = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.size(22.dp).testTag("时间箭头"),
         )
-        TimeField(if (nextDay && endConfirm !is QuickTimeInputParser.Confirm.Incomplete) "次日 $endText" else endText,
+        TimeField(if (nextDay && endConfirm is QuickTimeInputParser.Confirm.Ok) "次日 $endText" else endText,
             active = keypadVisible && state.editingEnd, "结束时间", small = nextDay) {
             onEdit(); vm.onEditEnd()
         }
     }
 }
 
-/** 开始 / 结束时间：拨盘正在编辑的字段以主色和浅底标出。 */
+/**
+ * 开始 / 结束时间：拨盘正在编辑的字段以主色和浅底标出。未输入的数位显示为弱化的「-」占位，与数字同字体同字号，
+ * 因此行高、宽度在输入过程中都不变。完全未输入（`--:--`）时无障碍描述仍读作「待补全」。
+ */
 @Composable
 private fun TimeField(text: String, active: Boolean, label: String, small: Boolean = false, onClick: () -> Unit) {
     val clickLabel = "输入$label"
+    val scheme = MaterialTheme.colorScheme
+    val textColor = if (active) scheme.primary else scheme.onSurface
+    val placeholderColor = if (active) scheme.primary.copy(alpha = 0.45f) else scheme.onSurface.copy(alpha = 0.40f)
+    val styled = remember(text, textColor, placeholderColor) {
+        // 还有未输入的数位时，占位「-」连同它两侧的冒号一起弱化（冒号若保持深色，在「- - : - -」里会显得突兀）。
+        val hasPlaceholder = text.contains('-')
+        buildAnnotatedString {
+            for (ch in text) {
+                if (hasPlaceholder && (ch == '-' || ch == ':')) withStyle(SpanStyle(color = placeholderColor)) { append(ch) } else append(ch)
+            }
+        }
+    }
+    val description = if (text == "--:--") "待补全" else text
     Text(
-        text, fontSize = if (small) 18.sp else 28.sp, fontFamily = FontFamily.Monospace, softWrap = false,
-        color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+        styled, style = if (small) CalTypography.timeFieldSmall else CalTypography.timeField, softWrap = false,
+        color = textColor,
         modifier = Modifier
             .clip(RoundedCornerShape(8.dp))
-            .background(if (active) MaterialTheme.colorScheme.primary.copy(alpha = 0.12f) else Color.Transparent, RoundedCornerShape(8.dp))
+            .background(if (active) scheme.primary.copy(alpha = 0.12f) else Color.Transparent, RoundedCornerShape(8.dp))
             .clickable(role = Role.Button, onClickLabel = clickLabel, onClick = onClick)
             .padding(horizontal = 4.dp, vertical = 4.dp)
-            .semantics { contentDescription = "$label $text" },
+            .semantics { contentDescription = "$label $description" },
     )
 }
 
@@ -636,8 +652,8 @@ private fun CompactKeypadWorkspace(
             verticalArrangement = Arrangement.SpaceBetween,
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(CompactSpacing)) {
-                StartDateMenu(state, vm, onDatePicker)
-                ReminderMenu(state, vm)
+                StartDateMenu(state, vm, onDatePicker, Modifier.fillMaxWidth(), alignEnd = true)
+                ReminderMenu(state, vm, Modifier.fillMaxWidth(), alignEnd = true)
                 errors.forEach { QuickError(it) }
             }
             SaveButton(state, vm, canDismiss, Modifier.fillMaxWidth().padding(top = CompactSpacing))
@@ -653,18 +669,31 @@ private fun CompactKeypadWorkspace(
 
 /** 开始日期菜单；[block] 为竖屏拨盘态的设置块样式（与拨盘按键同高同圆角的底色块）。 */
 @Composable
-private fun StartDateMenu(state: QuickCreateUiState, vm: QuickCreateViewModel, onDatePicker: () -> Unit, block: Boolean = false) {
-    QuickMenu(EventText.monthDayInYear(state.date, LocalDate.now()), "开始日期", caption = "开始", block = block) { close ->
+private fun StartDateMenu(
+    state: QuickCreateUiState,
+    vm: QuickCreateViewModel,
+    onDatePicker: () -> Unit,
+    modifier: Modifier = Modifier,
+    block: Boolean = false,
+    alignEnd: Boolean = false,
+) {
+    QuickMenu(EventText.monthDayInYear(state.date, LocalDate.now()), "开始日期", modifier, caption = "开始", block = block, alignEnd = block || alignEnd) { close ->
         DateOptions(vm::onDateChange, onDatePicker, close)
     }
 }
 
 /** 提醒控件：定时事件为 不提醒 / 准时 / 5、10、15、30、60 分钟（提前量），全天事件为 不提醒 / 当天 09:00 / 前一天 21:00。 */
 @Composable
-private fun ReminderMenu(state: QuickCreateUiState, vm: QuickCreateViewModel, block: Boolean = false) {
+private fun ReminderMenu(
+    state: QuickCreateUiState,
+    vm: QuickCreateViewModel,
+    modifier: Modifier = Modifier,
+    block: Boolean = false,
+    alignEnd: Boolean = false,
+) {
     val current = state.reminder
     val label = reminderLabel(current, state.allDay)
-    QuickMenu(label, "提醒", caption = "提醒", block = block) { close ->
+    QuickMenu(label, "提醒", modifier, caption = "提醒", block = block, alignEnd = block || alignEnd) { close ->
         DropdownMenuItem(text = { Text("不提醒") }, onClick = { vm.onReminderChange(null); close() })
         if (state.allDay) {
             ALL_DAY_REMINDERS.forEach { spec ->
@@ -803,6 +832,8 @@ private fun QuickMenu(
     leading: (@Composable () -> Unit)? = null,
     /** 设置块样式：带底色的圆角块，占满可用宽度（竖屏拨盘态左列）。 */
     block: Boolean = false,
+    /** 带说明文字时取值与箭头靠右对齐（说明文字占满剩余宽度），让同一列里各块的箭头对齐。 */
+    alignEnd: Boolean = false,
     options: @Composable (() -> Unit) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
@@ -831,8 +862,8 @@ private fun QuickMenu(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    OptionCaption(caption!!, Modifier.clearAndSetSemantics {})
-                    value(Modifier.weight(1f, fill = false), 1)
+                    OptionCaption(caption!!, (if (alignEnd) Modifier.weight(1f) else Modifier).clearAndSetSemantics {})
+                    value(if (alignEnd) Modifier else Modifier.weight(1f, fill = false), 1)
                     arrow()
                 }
             } else {

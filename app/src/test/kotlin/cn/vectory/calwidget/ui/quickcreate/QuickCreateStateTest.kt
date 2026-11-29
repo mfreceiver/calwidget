@@ -160,4 +160,18 @@ class QuickCreateStateTest {
         assertEquals(188.dp, compactKeypadHeight(44.dp, 4.dp))
         assertEquals(172.dp, compactKeypadHeight(40.dp, 4.dp))
     }
+
+    @Test
+    fun `控件掩码文本定宽 逐位替换占位不撑开`() {
+        val parser = QuickTimeInputParser(LocalTime.of(14, 30))
+        // 未编辑态与预填时间一致
+        assertEquals("14:30", parser.maskText)
+        val masks = listOf(parser.onDigit(1), parser.onDigit(1).onDigit(2), parser.onDigit(1).onDigit(2).onDigit(4), parser.onDigit(1).onDigit(2).onDigit(4).onDigit(5))
+            .map { it.maskText }
+        assertEquals(listOf("1-:--", "12:--", "12:4-", "12:45"), masks)
+        assertTrue(masks.all { it.length == 5 })
+        // 一位数小时自动补前导零；删空后回到空掩码
+        assertEquals("09:--", parser.onDigit(9).maskText)
+        assertEquals("--:--", parser.onDigit(1).onBackspace().maskText)
+    }
 }
