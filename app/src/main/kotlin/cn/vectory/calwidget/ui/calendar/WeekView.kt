@@ -71,7 +71,6 @@ internal class WeekCallbacks(
 
 // 周视图尺寸（docs/REQUIREMENTS.md §3.4）
 private val CELL_HEADER_HEIGHT = 24.dp
-private val WEEK_CHIP_HEIGHT = 20.dp
 private val WEEK_CHIP_GAP = 2.dp
 private val WEEK_OVERFLOW_HEIGHT = 18.dp
 private val MINI_MIN_WIDTH = 98.dp
@@ -219,7 +218,7 @@ private fun WeekDayCell(
 ) {
     BoxWithConstraints(modifier) {
         // n 个色块需要 n×高 + (n−1)×间距 ≤ 内容区高度
-        val capacity = floor((maxHeight - CELL_HEADER_HEIGHT + WEEK_CHIP_GAP) / (WEEK_CHIP_HEIGHT + WEEK_CHIP_GAP)).toInt().coerceAtLeast(0)
+        val capacity = floor((maxHeight - CELL_HEADER_HEIGHT + WEEK_CHIP_GAP) / (CalendarChipHeight + WEEK_CHIP_GAP)).toInt().coerceAtLeast(0)
         val fit = CalendarProjection.visibleAndHidden(entries.size, capacity)
         val scheme = MaterialTheme.colorScheme
         Column(
@@ -268,16 +267,16 @@ private fun WeekDayCell(
                     CompactEventBlock(
                         text = entryText(entry, zone),
                         color = CalendarColors.parse(colorOf(entry.item.event.calendarId)),
-                        singleLine = true,
+                        style = WeekChipStyle,
                         onClick = { callbacks.onOpenDetail(entry.item.event.id, entry.item.occurrence.start.toEpochMilli()) },
-                        modifier = Modifier.fillMaxWidth().height(WEEK_CHIP_HEIGHT),
+                        modifier = Modifier.fillMaxWidth().height(CalendarChipHeight),
                         description = chipDescription(entry, zone, calendarNameOf(entry.item.event.calendarId)),
                     )
                 }
                 if (fit.hidden > 0) {
                     OverflowBlock(
                         count = fit.hidden,
-                        singleLine = true,
+                        style = WeekChipStyle,
                         onClick = { callbacks.onOverflow(date) },
                         modifier = Modifier.fillMaxWidth().height(WEEK_OVERFLOW_HEIGHT).testTag("周溢出-$date"),
                     )

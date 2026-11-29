@@ -1,6 +1,13 @@
 package cn.vectory.calwidget.ui.calendar
 
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -11,7 +18,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.wrapContentHeight
@@ -81,21 +87,18 @@ internal class MonthCallbacks(
 // 网格尺寸（docs/REQUIREMENTS.md §3.2）：周数槽、日期带、色块内距与间距、「+N」高度、星期表头、悬浮按钮留白、周行保底高度。
 private val GUTTER = 24.dp
 private val BAND_HEIGHT = 20.dp
-private val CHIP_PAD_H = 3.dp
-private val CHIP_PAD_V = 2.dp
+private val CHIP_PAD_H = 2.dp
 private val CHIP_GAP = 2.dp
-private val OVERFLOW_HEIGHT = 16.dp
+private val OVERFLOW_HEIGHT = 18.dp
 private val HEADER_HEIGHT = 24.dp
 private val FAB_CLEARANCE = 72.dp
-/** 月视图色块固定显示的行数（名称优先，长名称省略，不撑高色块）。 */
-private const val CHIP_MAX_LINES = 2
 
 private val DayNumberStyle = TextStyle(fontSize = 14.sp, lineHeight = 18.sp, fontWeight = FontWeight.Medium, fontFeatureSettings = "tnum")
 private val LunarStyle = TextStyle(fontSize = 9.sp, lineHeight = 11.sp, fontFeatureSettings = "tnum")
 private val WeekNumberStyle = TextStyle(fontSize = 11.sp, lineHeight = 14.sp, fontWeight = FontWeight.Medium, fontFeatureSettings = "tnum")
 
-/** 一周行的排布结果（像素）：色块位置、各列隐藏数与行高。[lines] 为色块的固定行数（默认两行；行太矮时降为一行）。 */
-private class MonthRowPlan(val blocks: List<WeekBlock>, val fit: WeekFit, val height: Float, val lines: Int)
+/** 一周行的排布结果（像素）：色块位置、各列隐藏数与行高。 */
+private class MonthRowPlan(val blocks: List<WeekBlock>, val fit: WeekFit, val height: Float)
 
 /** 月视图：横向翻月，每页一个月（周数槽 + 七列网格，色块直接显示日程），严格一屏、不纵向滚动。 */
 @Composable
@@ -190,24 +193,19 @@ internal fun MonthView(
         val density = LocalDensity.current
         val gutterPx = with(density) { GUTTER.toPx() }
         val bandPx = with(density) { BAND_HEIGHT.toPx() }
-        val padVPx = with(density) { CHIP_PAD_V.toPx() }
         val gapPx = with(density) { CHIP_GAP.toPx() }
         val overflowPx = with(density) { OVERFLOW_HEIGHT.toPx() }
         val headerPx = with(density) { HEADER_HEIGHT.toPx() }
         val clearancePx = with(density) { FAB_CLEARANCE.toPx() }
         // 严格一屏：网格恰好用完「可用高度 − 星期表头 − 悬浮按钮留白」，不滚动；每周等高，与日程多少无关。
         val available = (constraints.maxHeight - headerPx - clearancePx).coerceAtLeast(0f)
-        // 色块高度固定为两行（名称优先，长名称省略不撑高）；行太矮、放不下「一条两行色块 + +N」时整月降为一行。
-        val linePx = with(density) { MonthChipStyle.lineHeight.toDp().toPx() }
-        val twoLinePx = linePx * CHIP_MAX_LINES + 2 * padVPx
-        val oneLinePx = linePx + 2 * padVPx
-        val plan = remember(blocksByWeek, available, twoLinePx, oneLinePx, bandPx, gapPx, overflowPx) {
+        // 色块与周视图同高（单行、字号缩小到与农历同级），名称在列宽内省略，不再有两行高的块；放不下的折算成「+N」。
+        val chipPx = with(density) { CalendarChipHeight.toPx() }
+        val plan = remember(blocksByWeek, available, chipPx, bandPx, gapPx, overflowPx) {
             val rowHeight = available / weeks.size
             val chipArea = rowHeight - bandPx
-            val lines = if (chipArea >= twoLinePx + gapPx + overflowPx) CHIP_MAX_LINES else 1
-            val chipHeight = if (lines == CHIP_MAX_LINES) twoLinePx else oneLinePx
             blocksByWeek.map { blocks ->
-                MonthRowPlan(blocks, fitWeekBlocks(blocks, List(blocks.size) { chipHeight }, chipArea, gapPx, overflowPx), rowHeight, lines)
+                MonthRowPlan(blocks, fitWeekBlocks(blocks, List(blocks.size) { chipPx }, chipArea, gapPx, overflowPx), rowHeight)
             }
         }
         Column(Modifier.fillMaxSize()) {
@@ -217,7 +215,6 @@ internal fun MonthView(
                     weekStart = weekStarts[index],
                     plan = row,
                     rowHeight = with(density) { row.height.toDp() },
-                    lines = row.lines,
                     today = today,
                     selectedDate = selectedDate,
                     showLunar = showLunar,
@@ -257,7 +254,6 @@ private fun MonthWeekRow(
     weekStart: LocalDate,
     plan: MonthRowPlan,
     rowHeight: Dp,
-    lines: Int,
     today: LocalDate,
     selectedDate: LocalDate,
     showLunar: Boolean,
@@ -275,6 +271,7 @@ private fun MonthWeekRow(
     val gridLine = CalWidgetColors.gridLine
     val rowMonth = remember(weekStart) { YearMonth.from(rowThursday(weekStart)) }
     val weekNumber = remember(weekStart) { EventText.isoWeekOfYear(rowThursday(weekStart)).toString() }
+    val selectedCol = dates.indexOf(selectedDate)
     Layout(
         content = {
             // 日期格点击区（最底层）：点空白处 = 选中该日并新建日程。色块在上层自行消费点击。
@@ -289,6 +286,8 @@ private fun MonthWeekRow(
                         .semantics { contentDescription = "${EventText.monthDay(date)} ${EventText.weekday(date)}" },
                 )
             }
+            // 选中日整格高亮：在日期格点击区之上、日期带与色块之下（不消费点击）。
+            SelectedCellHighlight(selectedCol >= 0)
             Box(Modifier.clearAndSetSemantics { }) { Text(weekNumber, style = WeekNumberStyle, color = MaterialTheme.colorScheme.onSurfaceVariant) }
             dates.forEach { date ->
                 DayBand(
@@ -304,8 +303,7 @@ private fun MonthWeekRow(
                 CompactEventBlock(
                     text = monthChipText(block),
                     color = CalendarColors.parse(colorOf(block.item.event.calendarId)),
-                    singleLine = false,
-                    maxLines = lines,
+                    style = MonthChipStyle,
                     onClick = { callbacks.onOpenDetail(block.item.event.id, block.item.occurrence.start.toEpochMilli()) },
                     description = chipDescription(block.entry, zone, calendarNameOf(block.item.event.calendarId)),
                 )
@@ -314,7 +312,7 @@ private fun MonthWeekRow(
                 if (hidden > 0) {
                     OverflowBlock(
                         count = hidden,
-                        singleLine = false,
+                        style = MonthChipStyle,
                         onClick = { callbacks.onOverflow(dates[col]) },
                         modifier = Modifier.testTag("月溢出-${dates[col]}"),
                     )
@@ -346,6 +344,11 @@ private fun MonthWeekRow(
             index++
         }
         for (col in 0 until 7) place(measurables[index], edge(col), 0, edge(col + 1) - edge(col), height)
+        if (selectedCol >= 0) {
+            place(measurables[index], edge(selectedCol), 0, edge(selectedCol + 1) - edge(selectedCol), height)
+        } else {
+            place(measurables[index], 0, 0, 0, 0)
+        }
         place(measurables[index], 0, 0, gutterPx.roundToInt(), height)
         for (col in 0 until 7) place(measurables[index], edge(col), 0, edge(col + 1) - edge(col), bandPx.roundToInt())
         for (placed in plan.fit.placed) {
@@ -369,7 +372,33 @@ private fun MonthWeekRow(
     }
 }
 
-/** 日期带：日号（今天红字加粗，选中加下划线）+ 内联农历。语义由外层日期格提供，这里的文字对读屏隐藏。 */
+/** 日期带：日号（今天红字加粗，选中日加粗；选中日的强调由整格高亮 [SelectedCellHighlight] 承担）+ 内联农历。语义由外层日期格提供，这里的文字对读屏隐藏。 */
+/**
+ * 选中日的整格高亮：淡主色填充 + 主色描边，描边透明度缓慢呼吸，让当前选中的那一天在网格里一眼可见。
+ * 本身不带点击（点击由最底层的日期格消费），只画图。测试环境会停用无限动画。
+ */
+@Composable
+private fun SelectedCellHighlight(active: Boolean, modifier: Modifier = Modifier) {
+    if (!active) {
+        Box(modifier)
+        return
+    }
+    val primary = MaterialTheme.colorScheme.primary
+    val pulse = rememberInfiniteTransition(label = "选中日描边")
+    val borderAlpha by pulse.animateFloat(
+        initialValue = 1f,
+        targetValue = 0.5f,
+        animationSpec = infiniteRepeatable(tween(1_500, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+        label = "描边透明度",
+    )
+    Box(
+        modifier
+            .padding(1.5.dp)
+            .background(primary.copy(alpha = 0.10f), RoundedCornerShape(10.dp))
+            .border(1.5.dp, primary.copy(alpha = borderAlpha), RoundedCornerShape(10.dp)),
+    )
+}
+
 @Composable
 private fun DayBand(date: LocalDate, isToday: Boolean, isSelected: Boolean, inMonth: Boolean, lunar: String?) {
     val scheme = MaterialTheme.colorScheme
@@ -391,16 +420,6 @@ private fun DayBand(date: LocalDate, isToday: Boolean, isSelected: Boolean, inMo
                 color = numberColor,
                 maxLines = 1,
             )
-            if (isSelected) {
-                Box(
-                    Modifier
-                        .align(Alignment.BottomStart)
-                        .offset(y = 1.dp)
-                        .width(14.dp)
-                        .height(2.dp)
-                        .background(scheme.primary, RoundedCornerShape(1.dp)),
-                )
-            }
         }
         if (lunar != null) {
             Text(

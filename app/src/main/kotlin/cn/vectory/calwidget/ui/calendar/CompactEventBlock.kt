@@ -31,8 +31,11 @@ import java.time.ZoneId
 /** 色块上的深色文字（日历色很浅时替代白字）。 */
 private val INK = Color(0xFF14171C)
 
-/** 月视图色块文字：11sp / 14sp，最多两行；与预测量共用同一个样式对象，保证行高与实际渲染一致。 */
-internal val MonthChipStyle = TextStyle(fontSize = 11.sp, lineHeight = 14.sp, fontWeight = FontWeight.Medium, fontFeatureSettings = "tnum")
+/** 周 / 月视图色块的统一高度：单行、紧贴文字，月视图的窄列与周视图的通栏色块同高。 */
+internal val CalendarChipHeight = 20.dp
+
+/** 月视图色块文字：10sp / 13sp，单行（与 9sp 的农历同级，名称在列宽内省略）。 */
+internal val MonthChipStyle = TextStyle(fontSize = 10.sp, lineHeight = 13.sp, fontWeight = FontWeight.Medium, fontFeatureSettings = "tnum")
 
 /** 周视图色块文字：12sp / 16sp，单行。 */
 internal val WeekChipStyle = TextStyle(fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium, fontFeatureSettings = "tnum")
@@ -105,12 +108,10 @@ internal fun chipDescription(entry: DayEntry, zone: ZoneId, calendarName: String
 internal fun CompactEventBlock(
     text: String,
     color: Color,
-    singleLine: Boolean,
+    style: TextStyle,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     description: String = text,
-    /** 多行样式下的最大行数（月视图按行的宽松程度取 2 或 1）。 */
-    maxLines: Int = 3,
 ) {
     val background = solidBlockColor(color, MaterialTheme.colorScheme.background)
     Box(
@@ -124,9 +125,9 @@ internal fun CompactEventBlock(
     ) {
         Text(
             text,
-            style = if (singleLine) WeekChipStyle else MonthChipStyle,
+            style = style,
             color = contrastingTextColor(background),
-            maxLines = if (singleLine) 1 else maxLines,
+            maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
     }
@@ -134,7 +135,7 @@ internal fun CompactEventBlock(
 
 /** 「+N」：该日期还有 [count] 项日程因空间不足未显示，点击查看列表。 */
 @Composable
-internal fun OverflowBlock(count: Int, singleLine: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier) {
+internal fun OverflowBlock(count: Int, style: TextStyle, onClick: () -> Unit, modifier: Modifier = Modifier) {
     val scheme = MaterialTheme.colorScheme
     Box(
         modifier
@@ -147,7 +148,7 @@ internal fun OverflowBlock(count: Int, singleLine: Boolean, onClick: () -> Unit,
     ) {
         Text(
             "+$count",
-            style = if (singleLine) WeekChipStyle else MonthChipStyle.copy(fontSize = 10.sp, lineHeight = 12.sp),
+            style = style.copy(fontSize = 10.sp, lineHeight = 13.sp),
             color = scheme.onSurface,
             maxLines = 1,
         )

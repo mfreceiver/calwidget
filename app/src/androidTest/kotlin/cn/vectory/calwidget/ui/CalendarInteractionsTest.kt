@@ -447,9 +447,9 @@ class CalendarInteractionsTest {
     }
 
     @Test
-    fun monthDropsToOneLineChipsWhenTheRowIsTooShort() {
-        // 高度受限（横屏、分屏）：每周等高（64dp，与日程数无关），色块区 44dp。放不下「一条两行色块 + +N」时
-        // 整月降为一行色块（仍是名称优先）；两条放得下，第三条折算进「+N」。
+    fun monthKeepsSingleLineChipsAndFoldsOverflowInShortRows() {
+        // 高度受限（横屏、分屏）：每周等高（64dp，与日程数无关），色块区 44dp。色块与周视图同高（20dp、单行、名称优先）：
+        // 两条放得下，第三条折算进「+N」。
         val today = LocalDate.of(2026, 11, 29)
         val month = YearMonth.from(today)
         val weeks = MonthGrid.cells(month, DayOfWeek.MONDAY)
@@ -485,10 +485,10 @@ class CalendarInteractionsTest {
                 )
             }
         }
-        // 一条日程的周：名称一行显示，没有「+N」。
+        // 一条日程：单行色块显示名称，没有「+N」。
         compose.onNodeWithText("会诊").assertIsDisplayed()
         compose.onNodeWithTag("月溢出-$single").assertDoesNotExist()
-        // 两条日程：一行色块两条都放得下。
+        // 两条日程：两条单行色块都放得下。
         compose.onNodeWithText("排期一").assertIsDisplayed()
         compose.onNodeWithText("排期二").assertIsDisplayed()
         compose.onNodeWithTag("月溢出-$pair").assertDoesNotExist()
