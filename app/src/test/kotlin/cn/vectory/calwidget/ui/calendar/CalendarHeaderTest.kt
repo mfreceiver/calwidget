@@ -11,7 +11,7 @@ class CalendarHeaderTest {
     fun monthShowsYearAndMonthWithoutSubtitle() {
         val date = LocalDate.of(2026, 11, 28)
 
-        assertEquals("2026年11月" to "", topBarTitle(CalendarViewMode.MONTH, listOf(date)))
+        assertEquals("2026年11月" to "", topBarTitle(CalendarViewMode.MONTH, date))
     }
 
     @Test
@@ -19,7 +19,7 @@ class CalendarHeaderTest {
         val monday = LocalDate.of(2026, 11, 23)
         val dates = List(7) { monday.plusDays(it.toLong()) }
 
-        assertEquals("2026年11月" to "第48周", topBarTitle(CalendarViewMode.WEEK, dates))
+        assertEquals("2026年11月" to "第48周", topBarTitle(CalendarViewMode.WEEK, monday))
     }
 
     @Test
@@ -27,7 +27,7 @@ class CalendarHeaderTest {
         val monday = LocalDate.of(2026, 11, 30)
         val dates = List(7) { monday.plusDays(it.toLong()) }
 
-        assertEquals("2026年12月" to "第49周", topBarTitle(CalendarViewMode.WEEK, dates))
+        assertEquals("2026年12月" to "第49周", topBarTitle(CalendarViewMode.WEEK, monday))
     }
 
     @Test
@@ -35,36 +35,31 @@ class CalendarHeaderTest {
         val sunday = LocalDate.of(2025, 12, 28)
         val dates = List(7) { sunday.plusDays(it.toLong()) }
 
-        assertEquals("2025年12月" to "第1周", topBarTitle(CalendarViewMode.WEEK, dates))
+        assertEquals("2025年12月" to "第1周", topBarTitle(CalendarViewMode.WEEK, sunday))
     }
 
     @Test
     fun listShowsTheReadingDatesYearAndMonthWithoutSubtitle() {
-        assertEquals("2026年11月" to "", topBarTitle(CalendarViewMode.LIST, listOf(LocalDate.of(2026, 11, 28))))
-        assertEquals("2027年1月" to "", topBarTitle(CalendarViewMode.LIST, listOf(LocalDate.of(2027, 1, 1))))
+        assertEquals("2026年11月" to "", topBarTitle(CalendarViewMode.LIST, LocalDate.of(2026, 11, 28)))
+        assertEquals("2027年1月" to "", topBarTitle(CalendarViewMode.LIST, LocalDate.of(2027, 1, 1)))
     }
 
     @Test
-    fun returnToTodayAppearsOnlyWhenTodayIsHiddenOrUnselected() {
+    fun returnToTodayAppearsOnlyWhenTodayIsOutsideTheVisibleDates() {
         val today = LocalDate.of(2026, 11, 28)
-        assertFalse(shouldShowReturnToToday(CalendarViewMode.MONTH, today.withDayOfMonth(1), today, listOf(today), today))
-        assertTrue(shouldShowReturnToToday(CalendarViewMode.MONTH, today.withDayOfMonth(1), today.minusDays(1), listOf(today), today))
-        assertTrue(shouldShowReturnToToday(CalendarViewMode.MONTH, today.plusMonths(1).withDayOfMonth(1), today, listOf(today), today))
-        // 月页止于 2063-12：末页网格里能显示并选中下一年（翻不到）的今天时，不再显示「今」。
+        assertFalse(shouldShowReturnToToday(LocalDate.of(2026, 10, 26)..LocalDate.of(2026, 12, 6), today))
+        // 月视图严格一屏：今天所在月页里今天必然可见，选中的是不是今天无关。
+        assertTrue(shouldShowReturnToToday(LocalDate.of(2026, 11, 30)..LocalDate.of(2027, 1, 10), today))
+        // 月页止于 2063-12：末页网格里能显示下一年（翻不到）的今天时，不再显示「今」。
         val nextYearToday = LocalDate.of(2064, 1, 3)
-        assertFalse(shouldShowReturnToToday(CalendarViewMode.MONTH, LocalDate.of(2063, 12, 1), nextYearToday, listOf(nextYearToday), nextYearToday))
-        assertTrue(shouldShowReturnToToday(CalendarViewMode.MONTH, LocalDate.of(2063, 11, 1), nextYearToday, listOf(nextYearToday), nextYearToday))
-        // 停在今天所在月且选中今天，但今天所在周被纵向滚出屏幕：显示「今」把它滚回来。
-        assertTrue(shouldShowReturnToToday(CalendarViewMode.MONTH, today.withDayOfMonth(1), today, listOf(today), today, todayRowVisible = false))
-
+        assertFalse(shouldShowReturnToToday(LocalDate.of(2063, 11, 30)..LocalDate.of(2064, 1, 6), nextYearToday))
+        // 周视图整周都在页内。
         val week = List(7) { LocalDate.of(2026, 11, 23).plusDays(it.toLong()) }
-        assertFalse(shouldShowReturnToToday(CalendarViewMode.WEEK, week.first(), today, week, today))
-        // 本周已显示但选中的是别的日期：点「今」直接选中今天。
-        assertTrue(shouldShowReturnToToday(CalendarViewMode.WEEK, week.first(), week.first(), week, today))
-        assertTrue(shouldShowReturnToToday(CalendarViewMode.WEEK, week.first().plusWeeks(1), today, week.map { it.plusWeeks(1) }, today))
-
-        assertFalse(shouldShowReturnToToday(CalendarViewMode.LIST, today, today, listOf(today), today))
-        assertTrue(shouldShowReturnToToday(CalendarViewMode.LIST, today.plusDays(3), today.plusDays(3), listOf(today.plusDays(3)), today))
+        assertFalse(shouldShowReturnToToday(week.first()..week.last(), today))
+        assertTrue(shouldShowReturnToToday(week.first().plusWeeks(1)..week.last().plusWeeks(1), today))
+        // 列表：今天只要在可见范围内（哪怕不是第一个可见日期）就不显示。
+        assertFalse(shouldShowReturnToToday(LocalDate.of(2026, 11, 26)..today.plusDays(2), today))
+        assertTrue(shouldShowReturnToToday(today.plusDays(1)..today.plusDays(4), today))
     }
 
     @Test

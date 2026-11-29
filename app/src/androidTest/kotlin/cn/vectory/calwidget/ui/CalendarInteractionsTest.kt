@@ -16,6 +16,7 @@ import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
@@ -27,6 +28,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.swipeUp
@@ -89,7 +91,7 @@ class CalendarInteractionsTest {
         val title = compose.onNodeWithText("2026年11月").assertIsDisplayed().fetchSemanticsNode()
         val sync = compose.onNodeWithContentDescription("同步失败，查看原因")
             .assertIsDisplayed().assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp).fetchSemanticsNode()
-        val mode = compose.onNodeWithContentDescription("切换视图，当前月，点击切到周")
+        val mode = compose.onNodeWithContentDescription("切换到周视图")
             .assertIsDisplayed().assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp).fetchSemanticsNode()
         assertTrue(title.boundsInRoot.bottom <= sync.boundsInRoot.top)
         assertTrue(sync.boundsInRoot.right < mode.boundsInRoot.left)
@@ -103,19 +105,19 @@ class CalendarInteractionsTest {
         val weekStart = weekStartOf(today)
         ActivityScenario.launch(MainActivity::class.java).use {
             monthPage(today).assertIsDisplayed()
-            compose.onNodeWithText(topBarTitle(CalendarViewMode.MONTH, listOf(today)).first).assertIsDisplayed()
+            compose.onNodeWithText(topBarTitle(CalendarViewMode.MONTH, today.withDayOfMonth(1)).first).assertIsDisplayed()
 
-            compose.onNodeWithContentDescription("切换视图，当前月，点击切到周").performClick()
+            compose.onNodeWithContentDescription("切换到周视图").performClick()
             weekPage(weekStart).assertIsDisplayed()
-            compose.onNodeWithText(topBarTitle(CalendarViewMode.WEEK, weekDates(weekStart)).second).assertIsDisplayed()
+            compose.onNodeWithText(topBarTitle(CalendarViewMode.WEEK, weekStart).second).assertIsDisplayed()
 
-            compose.onNodeWithContentDescription("切换视图，当前周，点击切到列表").performClick()
+            compose.onNodeWithContentDescription("切换到列表视图").performClick()
             compose.onNodeWithTag("列表").assertIsDisplayed()
-            compose.onNodeWithContentDescription("切换视图，当前列表，点击切到月").assertIsDisplayed()
+            compose.onNodeWithContentDescription("切换到月视图").assertIsDisplayed()
 
-            compose.onNodeWithContentDescription("切换视图，当前列表，点击切到月").performClick()
+            compose.onNodeWithContentDescription("切换到月视图").performClick()
             monthPage(today).assertIsDisplayed()
-            compose.onNodeWithContentDescription("切换视图，当前月，点击切到周").assertIsDisplayed()
+            compose.onNodeWithContentDescription("切换到周视图").assertIsDisplayed()
         }
     }
 
@@ -123,7 +125,6 @@ class CalendarInteractionsTest {
     fun returnToTodayKeepsPrimaryFabAnchoredAndSelectsToday() {
         grantNotifications()
         val today = LocalDate.now()
-        val other = today.withDayOfMonth(if (today.dayOfMonth == 15) 16 else 15)
         val returnLabel = "回到今天，${EventText.monthDay(today)}"
         val returnButton = compose.onNodeWithContentDescription(returnLabel)
         val newEventButton = compose.onNode(hasContentDescription("新建日程") and hasClickAction())
@@ -135,12 +136,19 @@ class CalendarInteractionsTest {
             assertEquals(with(density) { 56.dp.toPx() }, anchor.width, 1f)
             assertEquals(with(density) { 56.dp.toPx() }, anchor.height, 1f)
 
-            // 点别的日期的空白处：选中它并打开快捷创建。关掉抽屉后「今」出现，FAB 不动。
-            monthCell(other).performScrollTo().performClick()
+            // 月视图严格一屏：停在今天所在月时今天必然可见，选中的不是今天也不显示「今」。
+            val other = today.withDayOfMonth(if (today.dayOfMonth == 15) 16 else 15)
+            monthCell(other).performClick()
             compose.onNodeWithContentDescription("关闭").performClick()
             compose.waitForIdle()
             monthCell(other).assertIsSelected()
-            val shown = returnButton.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            returnButton.assertDoesNotExist()
+
+            // 翻到别的月份：「今」出现在 + 按钮正上方，FAB 不动；点它回到今天所在月并选中今天。
+            val thisMonth = monthPage(today)
+            thisMonth.performTouchInput { swipeLeft() }
+            returnButton.assertIsDisplayed()
+            val shown = returnButton.fetchSemanticsNode().boundsInRoot
             assertEquals(with(density) { 44.dp.toPx() }, shown.width, 1f)
             assertEquals(with(density) { 44.dp.toPx() }, shown.height, 1f)
             assertEquals(anchor.center.x, shown.center.x, 1f)
@@ -149,10 +157,36 @@ class CalendarInteractionsTest {
 
             returnButton.performTouchInput { click() }
             compose.waitForIdle()
+            thisMonth.assertIsDisplayed()
             monthCell(today).assertIsSelected()
             monthCell(other).assertIsNotSelected()
             returnButton.assertDoesNotExist()
             assertEquals(anchor, newEventButton.fetchSemanticsNode().boundsInRoot)
+        }
+    }
+
+    @Test
+    fun monthFitsTheScreenWithoutScrolling() {
+        grantNotifications()
+        val today = LocalDate.now()
+        withTestCalendars(context, listOf("满月测试")) { ids ->
+            val calendarId = ids.single()
+            // 本月每一天都有 5 条日程：仍然一屏放完，放不下的日程折算成「+N」，网格没有纵向滚动。
+            val first = today.withDayOfMonth(1)
+            (0 until 150).forEach { index -> timed(calendarId, "排期$index", first.plusDays((index / 5).toLong()), 8 + index % 5, 0) }
+            ActivityScenario.launch(MainActivity::class.java).use {
+                monthPage(today).assertIsDisplayed()
+                // 日程异步加载：等 1 日的「+N」出现后再量几何。
+                val overflow = hasTestTag("月溢出-$first") and hasAnyAncestor(hasTestTag("月历页-${YearMonth.from(today)}"))
+                compose.waitUntil(5_000) { compose.onAllNodes(overflow).fetchSemanticsNodes().isNotEmpty() }
+                compose.waitForIdle()
+                val fab = newEventFab().getUnclippedBoundsInRoot()
+                compose.onNode(overflow).assertIsDisplayed()
+                // 日期格没有滚动动作：整月严格一屏；今天所在格完整落在悬浮按钮上方。
+                compose.onNode(hasTestTag("日期格-$today") and hasScrollAction()).assertDoesNotExist()
+                val cell = monthCell(today).assertIsDisplayed().getUnclippedBoundsInRoot()
+                assertTrue("网格应完整落在悬浮按钮上方：$cell vs $fab", cell.bottom <= fab.top + 1.dp)
+            }
         }
     }
 
@@ -185,10 +219,9 @@ class CalendarInteractionsTest {
 
                 destination.assertIsDisplayed()
                 assertEquals(base.left.value, destination.getUnclippedBoundsInRoot().left.value, 1f)
-                val dates = if (mode == CalendarViewMode.MONTH) listOf(today) else weekDates(weekStart)
-                compose.onNodeWithText(topBarTitle(mode, dates).first).assertIsDisplayed()
+                compose.onNodeWithText(topBarTitle(mode, if (mode == CalendarViewMode.MONTH) today.withDayOfMonth(1) else weekStart).first).assertIsDisplayed()
                 if (mode == CalendarViewMode.WEEK) {
-                    compose.onNodeWithText(topBarTitle(mode, dates).second).assertIsDisplayed()
+                    compose.onNodeWithText(topBarTitle(mode, weekStart).second).assertIsDisplayed()
                 }
                 monthOrWeekCellSelected(mode, today, weekStart)
                 returnButton(today).assertDoesNotExist()
@@ -209,7 +242,7 @@ class CalendarInteractionsTest {
             repeat(5) {
                 page(CalendarViewMode.WEEK, away).performTouchInput { swipeLeft() }
                 away = away.plusWeeks(1)
-                compose.onNodeWithText(topBarTitle(CalendarViewMode.WEEK, weekDates(away)).second).assertIsDisplayed()
+                compose.onNodeWithText(topBarTitle(CalendarViewMode.WEEK, away).second).assertIsDisplayed()
             }
             val settledX = page(CalendarViewMode.WEEK, away).getUnclippedBoundsInRoot().left
             compose.mainClock.autoAdvance = false
@@ -226,7 +259,7 @@ class CalendarInteractionsTest {
                 page(CalendarViewMode.WEEK, date).getUnclippedBoundsIfPresent()
                     ?.let { abs(it - settledX.value) < 1f } == true
             }
-            compose.onNodeWithText(topBarTitle(CalendarViewMode.WEEK, weekDates(userPage)).second).assertIsDisplayed()
+            compose.onNodeWithText(topBarTitle(CalendarViewMode.WEEK, userPage).second).assertIsDisplayed()
             returnButton(today).assertIsDisplayed()
 
             // 切换模式时取消旧请求：列表以仍在显示的那一周的首日为阅读起点（该日没有日程时是一行提示）。
@@ -235,13 +268,13 @@ class CalendarInteractionsTest {
                 val jumpAction = returnButton(today).fetchSemanticsNode().config[SemanticsActions.OnClick].action
                 compose.runOnUiThread { checkNotNull(jumpAction).invoke() }
                 compose.mainClock.advanceTimeBy(64)
-                compose.onNodeWithContentDescription("切换视图，当前周，点击切到列表").performClick()
+                compose.onNodeWithContentDescription("切换到列表视图").performClick()
                 compose.mainClock.advanceTimeBy(600)
             } finally {
                 compose.mainClock.autoAdvance = true
             }
             compose.waitForIdle()
-            compose.onNodeWithContentDescription("切换视图，当前列表，点击切到月").assertIsDisplayed()
+            compose.onNodeWithContentDescription("切换到月视图").assertIsDisplayed()
             compose.onNode(hasTestTag("列表提示-$userPage") or hasTestTag("列表日期-$userPage")).assertIsDisplayed()
 
             // 改周首日也重建 Pager，旧请求不能在新 Pager 上执行。
@@ -302,6 +335,35 @@ class CalendarInteractionsTest {
     }
 
     @Test
+    fun listReturnToTodayHidesWhileTodayIsStillOnScreen() {
+        grantNotifications()
+        val today = LocalDate.now()
+        withTestCalendars(context, listOf("列表可见测试")) { ids ->
+            val calendarId = ids.single()
+            // 今天之前十二天、之后九天各一条：往前翻能看到今天的日程仍在屏幕里，再往前才把它顶出屏幕。
+            (-12..9).forEach { offset -> timed(calendarId, "日程$offset", today.plusDays(offset.toLong()), 9, 0) }
+            ActivityScenario.launch(MainActivity::class.java).use {
+                cycleTo(CalendarViewMode.MONTH, CalendarViewMode.LIST)
+                compose.waitUntil(5_000) { compose.onAllNodes(hasTestTag("列表日期-$today")).fetchSemanticsNodes().isNotEmpty() }
+                compose.waitForIdle()
+                compose.onNodeWithTag("列表日期-$today").assertIsDisplayed()
+                returnButton(today).assertDoesNotExist()
+
+                // 翻到前两天的日程：今天仍在屏幕里（不在最顶），「今」不显示；再翻到十天前，今天完全离开屏幕后才出现。
+                val list = compose.onNodeWithTag("列表")
+                list.performScrollToNode(hasTestTag("列表日期-${today.minusDays(2)}"))
+                compose.waitForIdle()
+                compose.onNodeWithTag("列表日期-$today").assertIsDisplayed()
+                returnButton(today).assertDoesNotExist()
+                list.performScrollToNode(hasTestTag("列表日期-${today.minusDays(10)}"))
+                compose.waitForIdle()
+                compose.onNodeWithTag("列表日期-$today").assertDoesNotExist()
+                returnButton(today).assertIsDisplayed()
+            }
+        }
+    }
+
+    @Test
     fun monthAndWeekShowChipsAndOverflowOpensTheList() {
         grantNotifications()
         val today = LocalDate.now()
@@ -325,7 +387,7 @@ class CalendarInteractionsTest {
                 val weekTag = "周历页-${weekStartOf(today)}"
                 chip("08:00 今日会诊", weekTag).assertIsDisplayed()
                 compose.onNode(hasTestTag("周溢出-$today")).assertIsDisplayed().performClick()
-                compose.onNodeWithContentDescription("切换视图，当前列表，点击切到月").assertIsDisplayed()
+                compose.onNodeWithContentDescription("切换到月视图").assertIsDisplayed()
                 compose.onNodeWithTag("列表日期-$today").assertIsDisplayed()
 
                 // 点色块进只读查看；返回后回到月视图。
@@ -355,10 +417,10 @@ class CalendarInteractionsTest {
     private fun cycleTo(from: CalendarViewMode, to: CalendarViewMode) {
         var mode = from
         while (mode != to) {
-            compose.onNodeWithContentDescription("切换视图，当前${mode.label}", substring = true).performClick()
+            compose.onNodeWithContentDescription("切换到${mode.next.label}视图").performClick()
             mode = mode.next
         }
-        compose.onNodeWithContentDescription("切换视图，当前${to.label}", substring = true).assertIsDisplayed()
+        compose.onNodeWithContentDescription("切换到${to.next.label}视图").assertIsDisplayed()
     }
 
     private fun page(mode: CalendarViewMode, start: LocalDate) = compose.onNodeWithTag(

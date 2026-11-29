@@ -58,8 +58,8 @@ import java.time.ZoneId
 
 internal class AgendaCallbacks(
     val onOpenDetail: (eventId: String, occurrenceStart: Long?) -> Unit,
-    /** 可见首日回报：阅读位置决定 FAB 与视图切换的目标日期。 */
-    val onVisibleDay: (LocalDate) -> Unit,
+    /** 可见日期范围回报（首个与末个可见的日程条目所属日期）：阅读位置决定 FAB 与视图切换的目标日期，也决定「今」是否显示。 */
+    val onVisibleRange: (first: LocalDate, last: LocalDate) -> Unit,
     /** 滚动到列表边缘：向对应方向扩展加载窗口。 */
     val onReachEdge: (towardPast: Boolean, towardFuture: Boolean) -> Unit,
     /** 「今」/ 外部跳转：以该日期为中心重新定位（超出已加载窗口时重建窗口）。 */
@@ -164,20 +164,22 @@ internal fun AgendaList(
             pending = null
         }
     }
-    // 可见首日：定位完成前不回报（首帧还在窗口顶部，不是目标日期）。
+    // 可见日期范围：定位完成前不回报（首帧还在窗口顶部，不是目标日期）。只统计日程条目（组头、行、提示），
+    // 两端的「查看更早 / 更晚」入口与空态不算；没有任何日程条目可见时保留上一次的范围。
     LaunchedEffect(listState, items) {
         snapshotFlow {
             if (pending != null) {
                 null
             } else {
-                listState.layoutInfo.visibleItemsInfo.firstNotNullOfOrNull { v ->
+                val dates = listState.layoutInfo.visibleItemsInfo.mapNotNull { v ->
                     items.getOrNull(v.index)?.takeIf { it is AgendaItem.Heading || it is AgendaItem.Row || it is AgendaItem.Hint }?.date
                 }
+                dates.minOrNull()?.let { it to dates.maxOrNull()!! }
             }
         }
             .filterNotNull()
             .distinctUntilChanged()
-            .collect { callbacks.onVisibleDay(it) }
+            .collect { (first, last) -> callbacks.onVisibleRange(first, last) }
     }
     val nearStart by remember(listState, items) {
         derivedStateOf {

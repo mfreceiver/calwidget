@@ -40,7 +40,6 @@ data class WeekBlock(
     val firstCol: Int,
     /** 不含。 */
     val endColExclusive: Int,
-    val lane: Int,
     /** 段起点不是实例的真实起点（实例在本周之前已开始）。 */
     val continuesBefore: Boolean,
     /** 段终点不是实例的真实终点（实例在本周之后仍继续）。 */
@@ -93,8 +92,8 @@ object CalendarProjection {
     }
 
     /**
-     * 把一周（[weekStart] 起 7 天）内的日程排成色块：跨日事件在行内横跨多列；
-     * 每块放在它覆盖的所有列中最低的空闲层，占完后只更新这些列。输入顺序任意，输出按放置顺序。
+     * 把一周（[weekStart] 起 7 天）内的日程排成色块：跨日事件在行内横跨多列；按 [DAY_ENTRY_ORDER] 的放置顺序输出
+     * （全天在前，其次按开始时间），实际位置由 [fitWeekBlocks] 按列堆叠决定。
      * [entries] 应是这一周的 [dayEntries] 结果；[zone] 为设备时区，用来判断段的「续」标记。
      */
     fun weekBlocks(entries: List<DayEntry>, weekStart: LocalDate, zone: ZoneId): List<WeekBlock> {
@@ -115,14 +114,10 @@ object CalendarProjection {
             }
             runs
         }
-        val ordered = segments.sortedWith { a, b -> DAY_ENTRY_ORDER.compare(a.first, b.first) }
-        val nextFree = IntArray(7)
-        return ordered.map { seg ->
+        return segments.sortedWith { a, b -> DAY_ENTRY_ORDER.compare(a.first, b.first) }.map { seg ->
             val firstCol = ChronoUnit.DAYS.between(weekStart, seg.first.day).toInt()
             val endCol = ChronoUnit.DAYS.between(weekStart, seg.last.day).toInt() + 1
-            val lane = (firstCol until endCol).maxOf { nextFree[it] }
-            for (col in firstCol until endCol) nextFree[col] = lane + 1
-            WeekBlock(seg.first, firstCol, endCol, lane, seg.continuesBefore, seg.continuesAfter)
+            WeekBlock(seg.first, firstCol, endCol, seg.continuesBefore, seg.continuesAfter)
         }
     }
 
@@ -142,19 +137,20 @@ data class WeekFit(
     val hiddenByColumn: List<Int>,
     /** 色块区高度（不含日期带）。 */
     val chipAreaHeight: Float,
-    /** 「+N」色块的顶部位置；没有隐藏项时为 null。 */
-    val overflowTop: Float?,
+    /** 各列「+N」色块的顶部位置（色块区内）；该列没有隐藏项时为 null。 */
+    val overflowTops: List<Float?>,
 )
 
 data class PlacedBlock(val block: WeekBlock, val height: Float, val top: Float)
 
 /**
- * 月视图周行的空间裁剪：各行按层堆叠；整行放不下时从最底层起整层隐藏，被隐藏的日程按列计数交给「+N」。
- * 只隐藏完整放不下的层，不裁切单个色块。
+ * 月视图周行的排布与空间裁剪：日程按日期简单堆叠，不做时间对齐——每个色块放在它覆盖的各列当前堆叠底部的最大值处，
+ * 同一列里的色块之间只有 [gap]，没有因为别的列而留下的空隙。放不下时从那一列的下一个色块起全部隐藏，按列计数交给「+N」；
+ * 一旦某列还会溢出，就为「+N」预留高度，它紧接在该列最后一个可见色块之后。只隐藏完整放不下的色块，不裁切。
  *
  * @param heights 与 [blocks] 一一对应的色块高度
  * @param maxChipArea 色块区可用高度
- * @param gap 层间距
+ * @param gap 色块垂直间距
  * @param overflowHeight 「+N」色块高度
  */
 fun fitWeekBlocks(
@@ -165,28 +161,87 @@ fun fitWeekBlocks(
     overflowHeight: Float,
 ): WeekFit {
     require(blocks.size == heights.size) { "色块数量与高度数量不一致" }
-    val lanes = blocks.maxOfOrNull { it.lane }?.plus(1) ?: 0
-    val laneHeights = FloatArray(lanes)
-    blocks.indices.forEach { i -> laneHeights[blocks[i].lane] = maxOf(laneHeights[blocks[i].lane], heights[i]) }
-    val laneTop = FloatArray(lanes)
-    for (l in 1 until lanes) laneTop[l] = laneTop[l - 1] + laneHeights[l - 1] + gap
-    val total = if (lanes == 0) 0f else laneTop[lanes - 1] + laneHeights[lanes - 1]
-    if (total <= maxChipArea || lanes == 0) {
-        return WeekFit(blocks.indices.map { PlacedBlock(blocks[it], heights[it], laneTop[blocks[it].lane]) }, List(7) { 0 }, total, null)
+    // hasLater[i]：第 i 个色块覆盖的列之后还有色块（这一列可能溢出，需要给「+N」留位置）。
+    val seenLater = BooleanArray(7)
+    val hasLater = BooleanArray(blocks.size)
+    for (i in blocks.indices.reversed()) {
+        val block = blocks[i]
+        hasLater[i] = (block.firstCol until block.endColExclusive).any { seenLater[it] }
+        for (col in block.firstCol until block.endColExclusive) seenLater[col] = true
     }
-    // 从最底层起整层隐藏，直到剩余层 + 「+N」放得下；一层都留不下时只放「+N」。
-    var kept = lanes
-    while (kept > 0 && laneTop[kept - 1] + laneHeights[kept - 1] + gap + overflowHeight > maxChipArea) kept--
-    val hidden = IntArray(7)
-    blocks.forEach { b -> if (b.lane >= kept) for (col in b.firstCol until b.endColExclusive) hidden[col]++ }
-    val keptHeight = if (kept == 0) 0f else laneTop[kept - 1] + laneHeights[kept - 1]
-    val overflowTop = if (kept == 0) 0f else keptHeight + gap
-    return WeekFit(
-        blocks.indices.filter { blocks[it].lane < kept }.map { PlacedBlock(blocks[it], heights[it], laneTop[blocks[it].lane]) },
-        hidden.toList(),
-        overflowTop + overflowHeight,
-        overflowTop,
-    )
+    // reserveColumns 为 null 时不预留（全部放得下就没有「+N」）；否则只给这些列里后面还有色块的色块预留。
+    fun run(reserveColumns: BooleanArray?): WeekFit {
+        val bottom = FloatArray(7) // 各列下一个色块的顶部（已含上一个色块之后的间距）
+        val closed = BooleanArray(7) // 该列已溢出：之后的色块一律隐藏
+        val hidden = IntArray(7)
+        val placed = ArrayList<PlacedBlock>(blocks.size)
+        for (i in blocks.indices) {
+            val block = blocks[i]
+            val height = heights[i]
+            val cols = block.firstCol until block.endColExclusive
+            val top = cols.maxOf { bottom[it] }
+            val reserve = if (hasLater[i] && reserveColumns != null && cols.any { reserveColumns[it] }) gap + overflowHeight else 0f
+            if (cols.any { closed[it] } || top + height + reserve > maxChipArea + 0.01f) {
+                for (col in cols) {
+                    hidden[col]++
+                    closed[col] = true
+                }
+                continue
+            }
+            placed += PlacedBlock(block, height, top)
+            for (col in cols) bottom[col] = top + height + gap
+        }
+        val overflowTops = (0 until 7).map { col -> if (hidden[col] > 0) bottom[col] else null }
+        val areaHeight = (0 until 7).maxOf { col ->
+            if (hidden[col] > 0) bottom[col] + overflowHeight else (bottom[col] - gap).coerceAtLeast(0f)
+        }
+        return WeekFit(placed, hidden.toList(), areaHeight, overflowTops)
+    }
+    // 先不预留地放一遍：全部放得下就直接出结果（不为「+N」牺牲本可显示的色块）；
+    // 有列溢出时，只给这些列预留「+N」的位置再放一遍——最后一个色块给「+N」让位。
+    val plain = run(reserveColumns = null)
+    val overflow = BooleanArray(7) { plain.hiddenByColumn[it] > 0 }
+    return if (overflow.any { it }) run(overflow) else plain
+}
+
+/**
+ * 把可用高度分给各周行（月视图严格一屏、不滚动），渐进填充：每行至少 [floor]；各行需求（已按底座取大）总和不超出 [available] 时，
+ * 剩余空间平分给每一行；超出时，从需求最小的行起依次按实际需求满足——只要它和剩余各行都能至少分到同样多——
+ * 直到某一行做不到为止；其余（需求更大的）行按「超出底座的需求」比例分享剩下的空间，放不下的日程由 [fitWeekBlocks] 折算成「+N」。
+ * 返回的高度之和恰为 [available]（底座总和已超出时等分）。
+ */
+fun allocateRowHeights(needs: List<Float>, available: Float, floor: Float): FloatArray {
+    val count = needs.size
+    if (count == 0) return FloatArray(0)
+    val wanted = FloatArray(count) { maxOf(needs[it], floor) }
+    val total = wanted.sum()
+    if (total <= available) {
+        val extra = (available - total) / count
+        return FloatArray(count) { wanted[it] + extra }
+    }
+    val result = FloatArray(count) { floor }
+    var remaining = available - floor * count
+    if (remaining <= 0f) return FloatArray(count) { available / count }
+    val order = wanted.indices.sortedBy { wanted[it] }
+    var next = 0
+    while (next < order.size) {
+        val index = order[next]
+        val extra = wanted[index] - floor
+        val rowsLeft = order.size - next
+        if (extra * rowsLeft > remaining + 0.001f) break
+        result[index] = wanted[index]
+        remaining -= extra
+        next++
+    }
+    val rest = order.drop(next)
+    val deficitTotal = rest.sumOf { (wanted[it] - floor).toDouble() }
+    if (deficitTotal > 0.0) {
+        val scale = remaining / deficitTotal.toFloat()
+        rest.forEach { result[it] = floor + (wanted[it] - floor) * scale }
+    } else {
+        rest.forEach { result[it] = floor + remaining / rest.size }
+    }
+    return result
 }
 
 /** 按日分组后的清单（列表视图）。 */

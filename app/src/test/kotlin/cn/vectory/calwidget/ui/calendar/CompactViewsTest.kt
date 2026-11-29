@@ -50,6 +50,23 @@ class ChipTextTest {
     }
 
     @Test
+    fun `月视图一行模式在窄列只显示时间与全天标题`() {
+        val wide = scheduled("a", timed(at(2026, 11, 29, 9, 30), at(2026, 11, 29, 10, 0)), "会诊")
+        val entries = CalendarProjection.dayEntries(listOf(wide), DateWindow(LocalDate.of(2026, 11, 23), LocalDate.of(2026, 11, 29)), ZONE)
+        val block = CalendarProjection.weekBlocks(entries, LocalDate.of(2026, 11, 23), ZONE).single()
+        assertEquals("09:30 会诊", weekBlockText(block, ZONE, singleLine = false))
+        assertEquals("09:30", weekBlockText(block, ZONE, singleLine = true))
+
+        val holiday = scheduled("h", allDay(LocalDate.of(2026, 11, 30), 1), "休假")
+        val holidayBlock = CalendarProjection.weekBlocks(
+            CalendarProjection.dayEntries(listOf(holiday), DateWindow(LocalDate.of(2026, 11, 30), LocalDate.of(2026, 12, 6)), ZONE),
+            LocalDate.of(2026, 11, 30),
+            ZONE,
+        ).single()
+        assertEquals("休假", weekBlockText(holidayBlock, ZONE, singleLine = true))
+    }
+
+    @Test
     fun `周视图条目在跨日事件的后续日期标续`() {
         val trip = scheduled("trip", timed(at(2026, 11, 28, 20, 0), at(2026, 11, 30, 12, 0)), "旅行")
         val entries = CalendarProjection.dayEntries(listOf(trip), DateWindow(LocalDate.of(2026, 11, 27), LocalDate.of(2026, 12, 1)), ZONE)

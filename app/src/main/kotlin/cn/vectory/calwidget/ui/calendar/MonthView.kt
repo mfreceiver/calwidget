@@ -17,27 +17,24 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.Measurable
 import androidx.compose.ui.layout.Placeable
@@ -62,6 +59,7 @@ import cn.vectory.calwidget.core.domain.DateWindow
 import cn.vectory.calwidget.core.domain.MonthGrid
 import cn.vectory.calwidget.core.domain.WeekBlock
 import cn.vectory.calwidget.core.domain.WeekFit
+import cn.vectory.calwidget.core.domain.allocateRowHeights
 import cn.vectory.calwidget.core.domain.fitWeekBlocks
 import cn.vectory.calwidget.core.ical.EventSchedule
 import cn.vectory.calwidget.ui.common.CalendarColors
@@ -69,11 +67,11 @@ import cn.vectory.calwidget.ui.common.EventText
 import cn.vectory.calwidget.ui.theme.CalWidgetColors
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
-import kotlinx.coroutines.flow.first
 import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.YearMonth
 import java.time.ZoneId
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 internal class MonthCallbacks(
@@ -83,10 +81,7 @@ internal class MonthCallbacks(
     val onOverflow: (LocalDate) -> Unit,
 )
 
-/** 一次「把某日期所在周滚入视口」的请求；[seq] 使同一日期的重复请求也能触发。 */
-internal class RevealRequest(val seq: Int, val date: LocalDate)
-
-// 网格尺寸（docs/REQUIREMENTS.md §3.3）：周数槽、日期带、色块内距与间距、「+N」高度、星期表头、悬浮按钮留白。
+// 网格尺寸（docs/REQUIREMENTS.md §3.2）：周数槽、日期带、色块内距与间距、「+N」高度、星期表头、悬浮按钮留白、周行保底高度。
 private val GUTTER = 24.dp
 private val BAND_HEIGHT = 20.dp
 private val CHIP_PAD_H = 3.dp
@@ -95,21 +90,20 @@ private val CHIP_GAP = 2.dp
 private val OVERFLOW_HEIGHT = 16.dp
 private val HEADER_HEIGHT = 24.dp
 private val FAB_CLEARANCE = 72.dp
-private const val ROW_CAP_FACTOR = 1.75f
-private const val ROW_MIN_DP = 44
+/** 周行保底高度：放得下日期带和一条两行色块；没有日程的周也保留这一条的高度，不塌成细线。 */
+private val ROW_FLOOR = 64.dp
+private const val CHIP_MAX_LINES = 2
+/** 一行模式下能放下「时间 + 标题」的最小列宽；更窄的列只显示时间。 */
+private val WIDE_COLUMN = 96.dp
 
 private val DayNumberStyle = TextStyle(fontSize = 14.sp, lineHeight = 18.sp, fontWeight = FontWeight.Medium, fontFeatureSettings = "tnum")
 private val LunarStyle = TextStyle(fontSize = 9.sp, lineHeight = 11.sp, fontFeatureSettings = "tnum")
 private val WeekNumberStyle = TextStyle(fontSize = 11.sp, lineHeight = 14.sp, fontWeight = FontWeight.Medium, fontFeatureSettings = "tnum")
 
-/** 行内周四的日期：ISO 周数与行的归属月份都取它（周日起始的行里周四在下标 4，周一起始在下标 3）。 */
-internal fun rowThursday(weekStart: LocalDate): LocalDate =
-    weekStart.plusDays((DayOfWeek.THURSDAY.value - weekStart.dayOfWeek.value + 7) % 7L)
+/** 一周行的排布结果（像素）：色块位置、各列隐藏数与行高。[singleLine] 为一行色块的紧凑模式（默认两行）。 */
+private class MonthRowPlan(val blocks: List<WeekBlock>, val fit: WeekFit, val height: Float, val singleLine: Boolean)
 
-/** 一周行的排布结果（像素）。 */
-private class MonthRowPlan(val blocks: List<WeekBlock>, val fit: WeekFit, val height: Float)
-
-/** 月视图：横向翻月，每页一个月（周数槽 + 七列网格，色块直接显示日程）。 */
+/** 月视图：横向翻月，每页一个月（周数槽 + 七列网格，色块直接显示日程），严格一屏、不纵向滚动。 */
 @Composable
 internal fun MonthPager(
     state: CalendarUiState,
@@ -119,8 +113,6 @@ internal fun MonthPager(
     onJumpConsumed: () -> Unit,
     /** 落页回调：[LocalDate] 是落定月的首日；第二个参数是这次滚动由「今」发起时的目标日期（只随该次滚动的落页带回一次）。 */
     onSettled: (LocalDate, LocalDate?) -> Unit,
-    /** 当前页里今天所在周是否整行在视口内（月视图可纵向滚动，今天可能被滚出屏幕）。 */
-    onTodayRowVisible: (Boolean) -> Unit,
     callbacks: MonthCallbacks,
     modifier: Modifier = Modifier,
 ) {
@@ -142,9 +134,6 @@ internal fun MonthPager(
             onDispose { }
         }
     }
-    // 行高随内容伸缩，整月可能需要纵向滚动：「今」落月之后还要把今天所在周滚入视口。
-    var reveal by remember { mutableStateOf<RevealRequest?>(null) }
-    var revealSeq by remember { mutableIntStateOf(0) }
     LaunchedEffect(pagerState) {
         // 每次滚动结束（动画或手势）都上报落页，页码没变也上报：选中日由 ViewModel 按最终落页与「今」目标决定
         // （落页正是「今」要翻到的那一页且网格内有目标就选中它）。目标只随之后第一次被观察到的落稳带回一次并随即清除：
@@ -154,7 +143,6 @@ internal fun MonthPager(
             val target = landing.value
             landing.value = null
             onSettled(PagerEpoch.monthFor(pagerState.settledPage), target)
-            if (target != null) reveal = RevealRequest(++revealSeq, target)
         }
     }
     ApplyPagerJump(
@@ -162,22 +150,14 @@ internal fun MonthPager(
         jump = jump,
         pageFor = PagerEpoch::pageForMonth,
         landing = landing,
-        onSamePage = { date ->
-            callbacks.onSelect(date)
-            reveal = RevealRequest(++revealSeq, date)
-        },
-        onPageSettled = { page, target ->
-            onSettled(PagerEpoch.monthFor(page), target)
-            if (target != null) reveal = RevealRequest(++revealSeq, target)
-        },
+        onSamePage = callbacks.onSelect,
+        onPageSettled = { page, target -> onSettled(PagerEpoch.monthFor(page), target) },
         onJumpConsumed = onJumpConsumed,
     )
     val weekStart = state.weekStartDay()
     HorizontalPager(state = pagerState, beyondViewportPageCount = 1, key = { it }, modifier = modifier) { page ->
         val month = YearMonth.from(PagerEpoch.monthFor(page))
         val weeks = remember(month, weekStart) { MonthGrid.cells(month, weekStart) }
-        val current = page == pagerState.settledPage
-        val request = reveal?.takeIf { current && YearMonth.from(it.date) == month }
         MonthView(
             month = month,
             weeks = weeks,
@@ -189,10 +169,6 @@ internal fun MonthPager(
             colorOf = { id -> state.calendarById(id)?.effectiveColor ?: CalendarColors.DEFAULT_HEX_TEXT },
             calendarNameOf = { id -> state.calendarById(id)?.displayName.orEmpty() },
             callbacks = callbacks,
-            reveal = request,
-            onRevealed = { if (reveal === request) reveal = null },
-            reportTodayRow = current,
-            onTodayRowVisible = onTodayRowVisible,
             modifier = Modifier.fillMaxSize().testTag("月历页-$month"),
         )
     }
@@ -210,17 +186,12 @@ internal fun MonthView(
     colorOf: (calendarId: String) -> String,
     calendarNameOf: (calendarId: String) -> String,
     callbacks: MonthCallbacks,
-    reveal: RevealRequest?,
-    onRevealed: () -> Unit,
-    reportTodayRow: Boolean,
-    onTodayRowVisible: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val weekStarts = weeks.map { it.first() }
     val grid = DateWindow(weekStarts.first(), weekStarts.last().plusDays(6))
     val entries = remember(items, grid, zone) { CalendarProjection.dayEntries(items, grid, zone) }
     val blocksByWeek = remember(entries, weekStarts, zone) { weekStarts.map { CalendarProjection.weekBlocks(entries, it, zone) } }
-    val scroll = rememberScrollState()
     BoxWithConstraints(modifier) {
         val density = LocalDensity.current
         val measurer = rememberTextMeasurer()
@@ -233,91 +204,83 @@ internal fun MonthView(
         val headerPx = with(density) { HEADER_HEIGHT.toPx() }
         val clearancePx = with(density) { FAB_CLEARANCE.toPx() }
         val colWidth = (constraints.maxWidth - gutterPx) / 7f
-        // 行的最低高度让空闲月铺满屏幕（扣除星期表头与悬浮按钮留白）；日程把行撑高，最多到 1.6 倍，再放不下就整层折算成「+N」。
-        val rowBase = ((constraints.maxHeight - headerPx - clearancePx) / weeks.size).coerceAtLeast(with(density) { ROW_MIN_DP.dp.toPx() })
-        val rowCap = rowBase * ROW_CAP_FACTOR
-        val plan = remember(blocksByWeek, colWidth, density, zone, rowCap) {
-            blocksByWeek.map { blocks ->
-                val heights = blocks.map { b ->
-                    // 预测量的宽度比实际窄 1px：得到的高度只会偏大，不会出现放不下的行。
-                    val textWidth = (b.span * colWidth - 2 * padHPx).roundToInt().minus(1).coerceAtLeast(1)
-                    val text = measurer.measure(
-                        AnnotatedString(weekBlockText(b, zone)),
-                        MonthChipStyle,
-                        overflow = TextOverflow.Ellipsis,
-                        maxLines = 3,
-                        constraints = Constraints(maxWidth = textWidth),
-                    ).size.height
-                    text + 2 * padVPx
-                }
-                val fit = fitWeekBlocks(blocks, heights, rowCap - bandPx, gapPx, overflowPx)
-                MonthRowPlan(blocks, fit, maxOf(rowBase, bandPx + fit.chipAreaHeight))
-            }
-        }
-        val rowHeights = plan.map { with(density) { it.height.toDp() } }
-        val rowTops = ArrayList<Float>(plan.size)
-        var top = 0f
-        rowHeights.forEach { rowTops += top; top += with(density) { it.toPx() } }
-        // 悬浮按钮占住底部一带：可见区域按扣除它之后的范围算，今天所在行要整行露在按钮上方才算可见。
-        val viewportPx = constraints.maxHeight - headerPx
-        val visiblePx = viewportPx - clearancePx
-        val todayIndex = weekStarts.indexOfFirst { today >= it && today <= it.plusDays(6) }
-        fun todayRowBottom() = rowTops[todayIndex] + with(density) { rowHeights[todayIndex].toPx() }
-        // 让今天所在行整行露在悬浮按钮上方的滚动位置（0 表示已在顶部可见）。
-        fun revealTarget(): Int = (todayRowBottom() - visiblePx).roundToInt().coerceAtLeast(0)
-        val todayRowVisible by remember(scroll, rowTops, rowHeights, todayIndex, visiblePx) {
-            derivedStateOf {
-                if (todayIndex < 0) {
-                    true
-                } else {
-                    rowTops[todayIndex] >= scroll.value && todayRowBottom() <= scroll.value + visiblePx + 1f
-                }
-            }
-        }
-        // 用户尚未手动滚动时，今天所在行一旦不在可见区（数据到达后行撑高、页面重建）就自动滚到它可见，不等用户点「今」；
-        // 手动滚动过之后尊重用户的位置。只有用户滚动造成的不可见才上报，避免数据到达前后「今」按钮闪现。
-        var userScrolled by remember { mutableStateOf(false) }
-        LaunchedEffect(scroll) {
-            scroll.interactionSource.interactions.collect { if (it is DragInteraction.Start) userScrolled = true }
-        }
-        LaunchedEffect(todayRowVisible, userScrolled, reportTodayRow) {
-            if (!reportTodayRow || userScrolled || todayRowVisible) return@LaunchedEffect
-            snapshotFlow { scroll.maxValue }.first { it > 0 }
-            scroll.scrollTo(revealTarget().coerceAtMost(scroll.maxValue))
-        }
-        LaunchedEffect(todayRowVisible, reportTodayRow, userScrolled) {
-            if (reportTodayRow) onTodayRowVisible(todayRowVisible || !userScrolled)
-        }
-        // 「今」落月后把今天所在周滚入视口。
-        LaunchedEffect(reveal) {
-            val request = reveal ?: return@LaunchedEffect
-            val index = weekStarts.indexOfFirst { request.date >= it && request.date <= it.plusDays(6) }
-            if (index == todayIndex && !todayRowVisible) {
-                snapshotFlow { scroll.maxValue }.first { it > 0 }
-                scroll.animateScrollTo(revealTarget().coerceAtMost(scroll.maxValue))
-            }
-            onRevealed()
+        // 严格一屏：网格恰好用完「可用高度 − 星期表头 − 悬浮按钮留白」，不滚动。周行保底高度不超过等分高度。
+        val available = (constraints.maxHeight - headerPx - clearancePx).coerceAtLeast(0f)
+        val floor = min(with(density) { ROW_FLOOR.toPx() }, available / weeks.size)
+        val wide = colWidth >= with(density) { WIDE_COLUMN.toPx() }
+        val plan = remember(blocksByWeek, colWidth, density, zone, available, wide) {
+            planMonthRows(blocksByWeek, zone, measurer, colWidth, padHPx, padVPx, bandPx, gapPx, overflowPx, available, floor, wide)
         }
         Column(Modifier.fillMaxSize()) {
             WeekdayHeader(weekStarts.first().dayOfWeek)
-            Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(scroll).testTag("月历滚动-$month")) {
-                plan.forEachIndexed { index, row ->
-                    MonthWeekRow(
-                        weekStart = weekStarts[index],
-                        plan = row,
-                        rowHeight = rowHeights[index],
-                        today = today,
-                        selectedDate = selectedDate,
-                        showLunar = showLunar,
-                        zone = zone,
-                        colorOf = colorOf,
-                        calendarNameOf = calendarNameOf,
-                        callbacks = callbacks,
-                    )
-                }
-                HorizontalDivider(thickness = 0.5.dp, color = CalWidgetColors.gridLine)
-                Spacer(Modifier.height(FAB_CLEARANCE))
+            plan.forEachIndexed { index, row ->
+                MonthWeekRow(
+                    weekStart = weekStarts[index],
+                    plan = row,
+                    rowHeight = with(density) { row.height.toDp() },
+                    singleLine = row.singleLine,
+                    wide = wide,
+                    today = today,
+                    selectedDate = selectedDate,
+                    showLunar = showLunar,
+                    zone = zone,
+                    colorOf = colorOf,
+                    calendarNameOf = calendarNameOf,
+                    callbacks = callbacks,
+                )
             }
+            HorizontalDivider(thickness = 0.5.dp, color = CalWidgetColors.gridLine)
+            // 悬浮按钮留白：各行高度按像素分配后在此吸收取整误差。
+            Spacer(Modifier.weight(1f))
+        }
+    }
+}
+
+/**
+ * 各周行的排布：先按两行色块预测量每行的需求高度并分配行高（见 [allocateRowHeights]）。默认用两行色块（时间 + 标题），放不下的日程
+ * 折算成「+N」；只有两行色块连一个都放不下时，这一行才改用一行色块（[singleLine] 文案，见 [weekBlockText]）再排一次。
+ */
+private fun planMonthRows(
+    blocksByWeek: List<List<WeekBlock>>,
+    zone: ZoneId,
+    measurer: androidx.compose.ui.text.TextMeasurer,
+    colWidth: Float,
+    padHPx: Float,
+    padVPx: Float,
+    bandPx: Float,
+    gapPx: Float,
+    overflowPx: Float,
+    available: Float,
+    floor: Float,
+    wide: Boolean,
+): List<MonthRowPlan> {
+    fun heights(lines: Int, singleLine: Boolean): List<List<Float>> = blocksByWeek.map { blocks ->
+        blocks.map { block ->
+            // 预测量的宽度比实际窄 1px：得到的高度只会偏大，不会出现放不下的行。
+            val textWidth = (block.span * colWidth - 2 * padHPx).roundToInt().minus(1).coerceAtLeast(1)
+            measurer.measure(
+                AnnotatedString(weekBlockText(block, zone, singleLine = singleLine)),
+                MonthChipStyle,
+                overflow = TextOverflow.Ellipsis,
+                maxLines = lines,
+                constraints = Constraints(maxWidth = textWidth),
+            ).size.height + 2 * padVPx
+        }
+    }
+    val twoLines = heights(CHIP_MAX_LINES, singleLine = false)
+    val oneLine = heights(1, singleLine = !wide)
+    val unbounded = Float.MAX_VALUE / 8
+    val needs = blocksByWeek.indices.map { i ->
+        bandPx + fitWeekBlocks(blocksByWeek[i], twoLines[i], unbounded, gapPx, overflowPx).chipAreaHeight
+    }
+    val allocated = allocateRowHeights(needs, available, floor)
+    return blocksByWeek.mapIndexed { i, blocks ->
+        val chipArea = allocated[i] - bandPx
+        val roomy = fitWeekBlocks(blocks, twoLines[i], chipArea, gapPx, overflowPx)
+        if (roomy.placed.isNotEmpty() || blocks.isEmpty()) {
+            MonthRowPlan(blocks, roomy, allocated[i], singleLine = false)
+        } else {
+            MonthRowPlan(blocks, fitWeekBlocks(blocks, oneLine[i], chipArea, gapPx, overflowPx), allocated[i], singleLine = true)
         }
     }
 }
@@ -339,12 +302,14 @@ private fun WeekdayHeader(weekStart: DayOfWeek) {
     }
 }
 
-/** 一周一行：周数槽 + 七个日期格。色块按层堆叠，跨日色块横跨多列；纵线画在色块下方，跨列处没有断线。 */
+/** 一周一行：周数槽 + 七个日期格。色块按列紧贴堆叠，跨日色块横跨多列；纵线画在色块下方，跨列处没有断线。 */
 @Composable
 private fun MonthWeekRow(
     weekStart: LocalDate,
     plan: MonthRowPlan,
     rowHeight: Dp,
+    singleLine: Boolean,
+    wide: Boolean,
     today: LocalDate,
     selectedDate: LocalDate,
     showLunar: Boolean,
@@ -389,9 +354,10 @@ private fun MonthWeekRow(
             plan.fit.placed.forEach { placed ->
                 val block = placed.block
                 CompactEventBlock(
-                    text = weekBlockText(block, zone),
+                    text = weekBlockText(block, zone, singleLine = singleLine && !wide),
                     color = CalendarColors.parse(colorOf(block.item.event.calendarId)),
                     singleLine = false,
+                    maxLines = if (singleLine) 1 else CHIP_MAX_LINES,
                     onClick = { callbacks.onOpenDetail(block.item.event.id, block.item.occurrence.start.toEpochMilli()) },
                     description = chipDescription(block.entry, zone, calendarNameOf(block.item.event.calendarId)),
                 )
@@ -410,6 +376,7 @@ private fun MonthWeekRow(
         modifier = Modifier
             .fillMaxWidth()
             .height(rowHeight)
+            .clipToBounds()
             .drawBehind {
                 val line = 0.5.dp.toPx()
                 val colWidth = (size.width - gutterPx) / 7f
@@ -440,10 +407,11 @@ private fun MonthWeekRow(
             place(measurables[index], left, (bandPx + placed.top).roundToInt(), right - left, placed.height.roundToInt())
         }
         plan.fit.hiddenByColumn.forEachIndexed { col, hidden ->
-            if (hidden > 0) {
+            val top = plan.fit.overflowTops[col]
+            if (hidden > 0 && top != null) {
                 val left = (gutterPx + col * colWidth + padHPx).roundToInt()
                 val right = (gutterPx + (col + 1) * colWidth - padHPx).roundToInt()
-                place(measurables[index], left, (bandPx + plan.fit.overflowTop!!).roundToInt(), right - left, overflowPx.roundToInt())
+                place(measurables[index], left, (bandPx + top).roundToInt(), right - left, overflowPx.roundToInt())
             }
         }
         check(index == measurables.size) { "周行子项数量不符: $index / ${measurables.size}" }
@@ -498,3 +466,7 @@ private fun DayBand(date: LocalDate, isToday: Boolean, isSelected: Boolean, inMo
         }
     }
 }
+
+/** 行内周四的日期：ISO 周数与行的归属月份都取它（周日起始的行里周四在下标 4，周一起始在下标 3）。 */
+internal fun rowThursday(weekStart: LocalDate): LocalDate =
+    weekStart.plusDays((DayOfWeek.THURSDAY.value - weekStart.dayOfWeek.value + 7) % 7L)

@@ -19,12 +19,15 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.CalendarViewMonth
+import androidx.compose.material.icons.outlined.CalendarViewWeek
 import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.CloudDone
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.SyncProblem
+import androidx.compose.material.icons.outlined.ViewAgenda
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -36,6 +39,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -82,7 +86,7 @@ internal fun CalendarTopBar(
                 .padding(start = 16.dp, end = 8.dp),
         ) {
             val titleWidth = maxOf(width(title, typography.titleLarge), width(subtitle, typography.labelMedium))
-            val modeWidth = maxOf(48.dp, 16.dp + width(mode.label, labelStyle))
+            val modeWidth = 48.dp
             val fixedActions = modeWidth + 48.dp + 8.dp
             val fullWidth = status.full?.let { maxOf(48.dp, 36.dp + width(it, labelStyle)) } ?: 48.dp
             val shortWidth = status.short?.let { maxOf(48.dp, 36.dp + width(it, labelStyle)) } ?: 48.dp
@@ -147,48 +151,44 @@ private fun TopBarActions(
     }
 }
 
-internal fun shouldShowReturnToToday(
-    mode: CalendarViewMode,
-    anchorDate: LocalDate,
-    selectedDate: LocalDate,
-    dates: List<LocalDate>,
-    today: LocalDate,
-    /** 月视图里今天所在周是否整行在视口内（行高随内容伸缩，整月可能需要纵向滚动）。 */
-    todayRowVisible: Boolean = true,
-): Boolean = when (mode) {
-    // 月视图按可翻到的月页比较：末页网格里能显示并选中下一年度（翻不到）的今天时，无需再显示「今」。
-    CalendarViewMode.MONTH -> selectedDate != today || PagerEpoch.pageForMonth(anchorDate) != PagerEpoch.pageForMonth(today) || !todayRowVisible
-    // 周视图整周都在页内：今天不在本周，或本周已显示但选中的不是今天（点「今」直接选中今天）时显示。
-    CalendarViewMode.WEEK -> today !in dates || selectedDate != today
-    // 列表以阅读位置为准：首个可见日期不是今天时显示。
-    CalendarViewMode.LIST -> selectedDate != today
-}
-
-/** 顶栏标题与副标题：月、列表为 `YYYY年M月`；周视图取本周第 4 天的月份 + ISO `第W周`（跨月、跨年口径与周数一致）。 */
-internal fun topBarTitle(mode: CalendarViewMode, dates: List<LocalDate>): Pair<String, String> = when (mode) {
-    CalendarViewMode.MONTH -> "${dates.first().year}年${dates.first().monthValue}月" to ""
-    CalendarViewMode.WEEK -> {
-        val ref = dates[dates.size / 2]
-        "${ref.year}年${ref.monthValue}月" to "第${EventText.isoWeekOfYear(ref)}周"
-    }
-    CalendarViewMode.LIST -> "${dates.first().year}年${dates.first().monthValue}月" to ""
+/**
+ * 顶栏标题与副标题，由锚点日期得出：月视图（锚点为当月 1 日）与列表视图（锚点为阅读日期）为 `YYYY年M月`；
+ * 周视图（锚点为周首日）取本周周四所在月 + ISO `第W周`（跨月、跨年口径与周数一致）。
+ */
+internal fun topBarTitle(mode: CalendarViewMode, anchorDate: LocalDate): Pair<String, String> {
+    val ref = if (mode == CalendarViewMode.WEEK) anchorDate.plusDays(3) else anchorDate
+    val title = "${ref.year}年${ref.monthValue}月"
+    return if (mode == CalendarViewMode.WEEK) title to "第${EventText.isoWeekOfYear(ref)}周" else title to ""
 }
 
 private val capsuleStyle: TextStyle
     @Composable get() = MaterialTheme.typography.labelLarge.copy(fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium)
 
-/** 视图胶囊：显示当前视图，点击切到下一个（月 → 周 → 列表 → 月）。 */
+/** 胶囊点击后切到的下一个视图的图标：不标注当前模式（当前是什么视图从内容一眼可辨），只提示点击会切到哪。 */
+internal fun CalendarViewMode.nextIcon(): ImageVector = when (next) {
+    CalendarViewMode.WEEK -> Icons.Outlined.CalendarViewWeek
+    CalendarViewMode.LIST -> Icons.Outlined.ViewAgenda
+    CalendarViewMode.MONTH -> Icons.Outlined.CalendarViewMonth
+}
+
+/** 图标按钮的无障碍描述。 */
+internal fun CalendarViewMode.switchDescription(): String = "切换到${next.label}视图"
+
+/** 视图胶囊：显示下一个视图的图标，点击循环切换（月 → 周 → 列表 → 月）。 */
 @Composable
 private fun ViewModeButton(mode: CalendarViewMode, height: Dp, onMode: () -> Unit) {
     StatusCapsule(
-        label = mode.label,
-        description = "切换视图，当前${mode.label}，点击切到${mode.next.label}",
+        label = null,
+        description = mode.switchDescription(),
         height = height,
         container = CalWidgetColors.controlContainer,
         content = MaterialTheme.colorScheme.onSurface,
         onClick = onMode,
-    ) { }
+    ) { Icon(mode.nextIcon(), contentDescription = null, modifier = Modifier.size(20.dp)) }
 }
+
+/** 「今」按钮的显隐：今天不在当前可视范围内时才显示。月、周视图传入当前页覆盖的日期范围，列表传入可见的日期范围。 */
+internal fun shouldShowReturnToToday(visible: ClosedRange<LocalDate>, today: LocalDate): Boolean = today !in visible
 
 private data class SyncLabels(val full: String?, val short: String?, val description: String)
 

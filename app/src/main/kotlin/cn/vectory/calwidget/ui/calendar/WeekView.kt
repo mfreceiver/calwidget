@@ -74,8 +74,6 @@ private val CELL_HEADER_HEIGHT = 24.dp
 private val WEEK_CHIP_HEIGHT = 20.dp
 private val WEEK_CHIP_GAP = 2.dp
 private val WEEK_OVERFLOW_HEIGHT = 18.dp
-/** 右下角悬浮按钮占用的宽度：56dp 按钮 + 16dp 边距；「今」与它同轴。 */
-private val FAB_STRIP = 72.dp
 private val MINI_MIN_WIDTH = 98.dp
 private val MINI_MIN_HEIGHT = 110.dp
 /** 逐日可点的最小目标宽度；更小时整格退化为「打开本月」。 */
@@ -300,8 +298,8 @@ internal fun chineseMonth(value: Int): String {
 }
 
 /**
- * 末格小月历：与顶栏同月（本周周四所在月），六行含相邻月，当前周轻底色，今天红字。
- * 右下角被悬浮按钮占住，只画在按钮左侧；放不下六行七列时整格退化为「打开本月」入口，日期目标不足 20dp 宽时同样不逐日响应。
+ * 末格小月历：与顶栏同月（本周周四所在月），六行含相邻月，当前周轻底色，今天红字。占满整格，不为悬浮按钮让位；
+ * 放不下六行七列时整格退化为「打开本月」入口，日期目标不足 20dp 宽时同样不逐日响应。
  */
 @Composable
 private fun MiniMonth(
@@ -318,9 +316,9 @@ private fun MiniMonth(
     val todayColor = CalWidgetColors.weekendTint
     val currentWeekBackground = scheme.secondaryContainer.copy(alpha = 0.55f)
     BoxWithConstraints(modifier) {
-        // 右下角被悬浮按钮占住：小月历只画在按钮左侧的区域里。左右各留 4dp 内边距，七列平分其余宽度。
-        val padH = 4.dp
-        val miniWidth = minOf(maxWidth, (maxWidth - FAB_STRIP).coerceAtLeast(0.dp))
+        // 小月历占满末格（不为右下角的悬浮按钮让位）：左右各留 8dp 内边距，七列平分其余宽度。
+        val padH = 8.dp
+        val miniWidth = maxWidth
         val colWidth = (miniWidth - padH * 2) / 7
         val fits = miniWidth >= MINI_MIN_WIDTH && maxHeight >= MINI_MIN_HEIGHT
         val perDay = fits && colWidth >= MINI_DAY_TAP
@@ -338,7 +336,7 @@ private fun MiniMonth(
                 Modifier
                     .width(miniWidth)
                     .then(if (perDay) Modifier else Modifier.clickable(onClick = openMonth))
-                    .padding(horizontal = padH, vertical = 6.dp),
+                    .padding(horizontal = padH, vertical = 8.dp),
             ) {                Text(chineseMonth(month.monthValue), style = MiniTitleStyle, color = scheme.onSurface)
                 Row(Modifier.padding(top = 2.dp)) {
                     headerChars.forEach { name ->

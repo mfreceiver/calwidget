@@ -125,8 +125,8 @@ data class CalendarUiState(
     internal fun acceptsCallbacksFrom(page: PagerIdentity): Boolean =
         page.mode == mode && page.weekStart == weekStart && page.generation == pagerGeneration
 
-    /** 当前页的日期：月视图为当月 1 日，周视图为一周七天，列表为当前阅读日期。 */
-    fun pageDates(): List<LocalDate> = pageDatesFor(anchorDate, mode)
+    /** 当前页覆盖的日期：月视图为网格里的全部日期（含相邻月溢出格），周视图为一周七天，列表为当前阅读日期。 */
+    fun pageDates(): List<LocalDate> = pageDatesFor(anchorDate, mode, weekStartDay())
 
     /**
      * 当前视图下能否定位到 [date]：月视图为可翻页月份的全部网格（末页网格之后的日期翻不到），周视图与列表为同一日期范围。
@@ -286,9 +286,11 @@ data class CalendarUiState(
     }
 }
 
-/** 当前页覆盖的日期（与 [CalendarUiState.pageDates] 同一规则，供标题与单测使用）：月视图为锚点月首日，周视图为一周七天，列表为阅读日期。 */
-internal fun pageDatesFor(anchorDate: LocalDate, mode: CalendarViewMode): List<LocalDate> = when (mode) {
-    CalendarViewMode.MONTH -> listOf(anchorDate)
+/** 当前页覆盖的日期（与 [CalendarUiState.pageDates] 同一规则，供标题与「今」的显隐判断使用）。 */
+internal fun pageDatesFor(anchorDate: LocalDate, mode: CalendarViewMode, weekStart: DayOfWeek): List<LocalDate> = when (mode) {
+    CalendarViewMode.MONTH -> monthGridRange(anchorDate, weekStart).let { grid ->
+        generateSequence(grid.start) { d -> d.plusDays(1) }.takeWhile { d -> d <= grid.endInclusive }.toList()
+    }
     CalendarViewMode.WEEK -> weekDates(anchorDate)
     CalendarViewMode.LIST -> listOf(anchorDate)
 }

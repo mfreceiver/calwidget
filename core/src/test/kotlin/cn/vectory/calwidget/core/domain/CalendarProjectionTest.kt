@@ -134,38 +134,37 @@ class WeekBlocksTest {
     private fun col(date: LocalDate) = java.time.temporal.ChronoUnit.DAYS.between(MONDAY, date).toInt()
 
     @Test
-    fun `单日日程都在第 0 层`() {
+    fun `单日日程各占一列并按开始时间排列`() {
         val entries = CalendarProjection.dayEntries(
             listOf(
-                scheduled("a", timed(at(2026, 11, 23, 9, 0), at(2026, 11, 23, 10, 0))),
-                scheduled("b", timed(at(2026, 11, 27, 9, 0), at(2026, 11, 27, 10, 0))),
+                scheduled("late", timed(at(2026, 11, 27, 9, 0), at(2026, 11, 27, 10, 0))),
+                scheduled("early", timed(at(2026, 11, 23, 9, 0), at(2026, 11, 23, 10, 0))),
             ),
             WEEK,
             ZONE,
         )
         val blocks = CalendarProjection.weekBlocks(entries, MONDAY, ZONE)
+        assertEquals(listOf("early", "late"), blocks.map { it.key.eventId })
         assertEquals(listOf(0 to 1, 4 to 5), blocks.map { it.firstCol to it.endColExclusive })
-        assertTrue(blocks.all { it.lane == 0 && !it.continuesBefore && !it.continuesAfter })
+        assertTrue(blocks.all { !it.continuesBefore && !it.continuesAfter })
     }
 
     @Test
-    fun `跨日事件横跨多列并把它覆盖的日子推到下一层`() {
+    fun `跨日事件横跨多列且全天排在定时事件之前`() {
         val entries = CalendarProjection.dayEntries(
             listOf(
-                // 周五全天 A、周五到周日定时 B、周六晚于 B 的 C
-                scheduled("A", allDay(MONDAY.plusDays(4), 1)),
                 scheduled("B", timed(at(2026, 11, 27, 10, 0), at(2026, 11, 29, 18, 0))),
+                scheduled("A", allDay(MONDAY.plusDays(4), 1)),
                 scheduled("C", timed(at(2026, 11, 28, 19, 0), at(2026, 11, 28, 20, 0))),
             ),
             WEEK,
             ZONE,
         )
-        val blocks = CalendarProjection.weekBlocks(entries, MONDAY, ZONE).associateBy { it.key.eventId }
-        assertEquals(0, blocks.getValue("A").lane)
-        assertEquals(1, blocks.getValue("B").lane)
-        assertEquals(4 to 7, blocks.getValue("B").firstCol to blocks.getValue("B").endColExclusive)
-        // B 把周五到周日的下一层都推到 2，周六的 C 只能落在第 2 层。
-        assertEquals(2, blocks.getValue("C").lane)
+        val blocks = CalendarProjection.weekBlocks(entries, MONDAY, ZONE)
+        assertEquals(listOf("A", "B", "C"), blocks.map { it.key.eventId })
+        val b = blocks.first { it.key.eventId == "B" }
+        assertEquals(4 to 7, b.firstCol to b.endColExclusive)
+        assertEquals(3, b.span)
     }
 
     @Test
@@ -186,72 +185,71 @@ class WeekBlocksTest {
     }
 
     @Test
-    fun `两条跨列色块相撞时后者降层且放置顺序为全天优先`() {
-        val entries = CalendarProjection.dayEntries(
-            listOf(
-                scheduled("ab", timed(at(2026, 11, 23, 9, 0), at(2026, 11, 24, 18, 0))),
-                scheduled("bc", timed(at(2026, 11, 24, 9, 0), at(2026, 11, 25, 18, 0))),
-                scheduled("c", timed(at(2026, 11, 25, 8, 0), at(2026, 11, 25, 9, 0))),
-                scheduled("allday", allDay(MONDAY, 1)),
-            ),
-            WEEK,
-            ZONE,
-        )
-        val blocks = CalendarProjection.weekBlocks(entries, MONDAY, ZONE)
-        // 全天优先放置；ab 占周一、周二的第 1 层；bc 跨周二、周三只能降到第 2 层；周三的 c 被 bc 压到第 3 层。
-        assertEquals(listOf("allday", "ab", "bc", "c"), blocks.map { it.key.eventId })
-        assertEquals(listOf(0, 1, 2, 3), blocks.map { it.lane })
-    }
-
-    @Test
-    fun `同列日程按层叠放且下一周重新从第 0 层开始`() {
+    fun `周外的日期不进入本周`() {
         val items = (0 until 3).map { i -> scheduled("e$i", timed(at(2026, 11, 23, 8 + i, 0), at(2026, 11, 23, 8 + i, 30))) }
         val twoWeeks = window(MONDAY, 14)
         val entries = CalendarProjection.dayEntries(items, twoWeeks, ZONE)
-        val thisWeek = CalendarProjection.weekBlocks(entries, MONDAY, ZONE)
-        assertEquals(listOf(0, 1, 2), thisWeek.map { it.lane })
+        assertEquals(3, CalendarProjection.weekBlocks(entries, MONDAY, ZONE).size)
         assertTrue(CalendarProjection.weekBlocks(entries, MONDAY.plusWeeks(1), ZONE).isEmpty())
-        val mondayNext = scheduled("m", timed(at(2026, 11, 30, 9, 0), at(2026, 11, 30, 10, 0)))
-        val nextWeek = CalendarProjection.weekBlocks(CalendarProjection.dayEntries(listOf(mondayNext) + items, twoWeeks, ZONE), MONDAY.plusWeeks(1), ZONE)
-        assertEquals(listOf("m"), nextWeek.map { it.key.eventId })
-        assertEquals(0, nextWeek.single().lane)
     }
 }
 
 class FitWeekBlocksTest {
-    private fun block(id: String, firstCol: Int, endCol: Int, lane: Int) =
-        WeekBlock(DayEntry(MONDAY, scheduled(id, allDay(MONDAY, 1)), InstanceKey(id, MONDAY.atStartOfDay(ZONE).toInstant())), firstCol, endCol, lane, false, false)
+    private fun block(id: String, firstCol: Int, endCol: Int) = WeekBlock(
+        DayEntry(MONDAY, scheduled(id, allDay(MONDAY, 1)), InstanceKey(id, MONDAY.atStartOfDay(ZONE).toInstant())),
+        firstCol, endCol, false, false,
+    )
 
     @Test
-    fun `全部放得下时整行显示且没有隐藏`() {
-        val blocks = listOf(block("a", 0, 1, 0), block("b", 1, 2, 0), block("c", 1, 2, 1))
-        val fit = fitWeekBlocks(blocks, listOf(20f, 34f, 20f), maxChipArea = 100f, gap = 2f, overflowHeight = 16f)
-        assertEquals(listOf("a", "b", "c"), fit.placed.map { it.block.key.eventId })
-        assertEquals(listOf(0f, 0f, 36f), fit.placed.map { it.top })
-        assertEquals(56f, fit.chipAreaHeight, 0f)
-        assertNull(fit.overflowTop)
+    fun `同一列的色块紧贴堆叠 没有空隙`() {
+        // 周一三个色块高度不同；周二一个高色块。周一的堆叠不受周二影响。
+        val blocks = listOf(block("a", 0, 1), block("b", 1, 2), block("c", 0, 1), block("d", 0, 1))
+        val fit = fitWeekBlocks(blocks, listOf(20f, 60f, 34f, 20f), maxChipArea = 500f, gap = 2f, overflowHeight = 16f)
+        assertEquals(listOf("a", "b", "c", "d"), fit.placed.map { it.block.key.eventId })
+        assertEquals(listOf(0f, 0f, 22f, 58f), fit.placed.map { it.top }) // 周一：a 在 0，c 在 a + 2，d 在 c + 34 + 2
+        assertEquals(78f, fit.chipAreaHeight, 0f) // 周一 58 + 20（周二的 60 更矮）
         assertEquals(List(7) { 0 }, fit.hiddenByColumn)
+        assertTrue(fit.overflowTops.all { it == null })
     }
 
     @Test
-    fun `放不下时从最底层起整层隐藏并按列计数`() {
-        // 第 0 层 a（周一）b（周二）；第 1 层 c（周一）；第 2 层 d（周一到周三）。只放得下第 0 层 + 「+N」。
-        val blocks = listOf(block("a", 0, 1, 0), block("b", 1, 2, 0), block("c", 0, 1, 1), block("d", 0, 3, 2))
-        val fit = fitWeekBlocks(blocks, listOf(20f, 20f, 20f, 20f), maxChipArea = 20f + 2f + 16f, gap = 2f, overflowHeight = 16f)
+    fun `跨列色块对齐到覆盖列中较低的堆叠底部并推动两列`() {
+        // 周五已有一个 20 的色块，周五到周日的跨列色块从 22 开始；周六之后的色块接在跨列色块之下。
+        val blocks = listOf(block("fri", 4, 5), block("span", 4, 7), block("sat", 5, 6), block("sun", 6, 7))
+        val fit = fitWeekBlocks(blocks, listOf(20f, 30f, 20f, 20f), maxChipArea = 500f, gap = 2f, overflowHeight = 16f)
+        assertEquals(listOf(0f, 22f, 54f, 54f), fit.placed.map { it.top })
+        assertEquals(74f, fit.chipAreaHeight, 0f)
+    }
+
+    @Test
+    fun `放不下时该列之后的色块隐藏并为加号留出位置`() {
+        // 周一四个 20 的色块，可用高度 74：前两个放下（0–20、22–42），第三个本可放到 64，但要给「+N」留位置
+        // （64 + 2 + 16 > 74），于是从它起隐藏两条，「+N」紧接在第二个色块之后。
+        val blocks = listOf(block("a", 0, 1), block("b", 0, 1), block("c", 0, 1), block("d", 0, 1))
+        val fit = fitWeekBlocks(blocks, listOf(20f, 20f, 20f, 20f), maxChipArea = 74f, gap = 2f, overflowHeight = 16f)
         assertEquals(listOf("a", "b"), fit.placed.map { it.block.key.eventId })
-        // 周一隐藏 c、d 两条，周二、周三各隐藏 d 一条。
-        assertEquals(listOf(2, 1, 1, 0, 0, 0, 0), fit.hiddenByColumn)
-        assertEquals(22f, fit.overflowTop!!, 0f)
-        assertEquals(38f, fit.chipAreaHeight, 0f)
+        assertEquals(listOf(2, 0, 0, 0, 0, 0, 0), fit.hiddenByColumn)
+        assertEquals(44f, fit.overflowTops[0]!!, 0f)
+        assertEquals(60f, fit.chipAreaHeight, 0f)
     }
 
     @Test
-    fun `一层都留不下时只放加号`() {
-        val blocks = listOf(block("a", 0, 7, 0))
-        val fit = fitWeekBlocks(blocks, listOf(40f), maxChipArea = 20f, gap = 2f, overflowHeight = 16f)
+    fun `全部放得下时不为加号预留`() {
+        // 三个 20 的色块正好放到 64：不需要「+N」，一个都不隐藏（若预先给「+N」留位，第三个会被挤掉）。
+        val three = listOf(block("a", 0, 1), block("b", 0, 1), block("c", 0, 1))
+        val fit = fitWeekBlocks(three, listOf(20f, 20f, 20f), maxChipArea = 64f, gap = 2f, overflowHeight = 16f)
+        assertEquals(3, fit.placed.size)
+        assertEquals(listOf(0, 0, 0, 0, 0, 0, 0), fit.hiddenByColumn)
+        assertEquals(64f, fit.chipAreaHeight, 0f)
+        assertTrue(fit.overflowTops.all { it == null })
+    }
+
+    @Test
+    fun `第一个色块就放不下时只显示加号`() {
+        val fit = fitWeekBlocks(listOf(block("a", 0, 7), block("b", 2, 3)), listOf(40f, 40f), maxChipArea = 20f, gap = 2f, overflowHeight = 16f)
         assertTrue(fit.placed.isEmpty())
-        assertEquals(listOf(1, 1, 1, 1, 1, 1, 1), fit.hiddenByColumn)
-        assertEquals(0f, fit.overflowTop!!, 0f)
+        assertEquals(listOf(1, 1, 2, 1, 1, 1, 1), fit.hiddenByColumn)
+        assertEquals(0f, fit.overflowTops[0]!!, 0f)
         assertEquals(16f, fit.chipAreaHeight, 0f)
     }
 
@@ -269,6 +267,43 @@ class FitWeekBlocksTest {
         assertEquals(Capacity(4, 2), CalendarProjection.visibleAndHidden(6, 5))
         assertEquals(Capacity(0, 6), CalendarProjection.visibleAndHidden(6, 1))
         assertEquals(Capacity(0, 6), CalendarProjection.visibleAndHidden(6, 0))
+    }
+}
+
+class AllocateRowHeightsTest {
+    @Test
+    fun `总需求不超出时不足底座的行取底座 剩余空间平分`() {
+        // 需求 60 / 40 / 100，底座 50：按 60 / 50 / 100 计，剩余 150 平分。
+        val heights = allocateRowHeights(listOf(60f, 40f, 100f), available = 360f, floor = 50f)
+        assertEquals(listOf(110f, 100f, 150f), heights.toList())
+        assertEquals(360f, heights.sum(), 0.01f)
+    }
+
+    @Test
+    fun `超出时需求小的行先按实际满足 其余按超出部分比例分享剩余`() {
+        // 需求 80 / 40 / 160 / 300，底座 50，可用 400：底座之外剩 200。40 的行取底座；80 的行超出 30，
+        // 余下三行都至少能分到 30（30×3 ≤ 200），按需满足（剩 170）；160 的行超出 110，110×2 > 170，停；
+        // 160 与 300 两行按超出部分 110:250 分享 170。
+        val heights = allocateRowHeights(listOf(80f, 40f, 160f, 300f), available = 400f, floor = 50f)
+        assertEquals(listOf(80f, 50f, 101.94f, 168.06f), heights.map { kotlin.math.round(it * 100) / 100 })
+        assertEquals(400f, heights.sum(), 0.01f)
+    }
+
+    @Test
+    fun `剩余空间连最小的超出需求都给不起时 所有忙行按比例分享`() {
+        // 需求 300 / 300 / 300 / 60，底座 50，可用 400：60 的行按需满足（用掉 10）；三个忙行各需超出 250，190 / 3 不够，
+        // 按比例各分 50 + 63.33。
+        val heights = allocateRowHeights(listOf(300f, 300f, 300f, 60f), available = 400f, floor = 50f)
+        assertEquals(60f, heights[3], 0.01f)
+        assertEquals(listOf(113.33f, 113.33f, 113.33f), heights.take(3).map { kotlin.math.round(it * 100) / 100 })
+        assertEquals(400f, heights.sum(), 0.01f)
+    }
+
+    @Test
+    fun `底座总和已超出时等分`() {
+        val heights = allocateRowHeights(listOf(200f, 200f), available = 80f, floor = 50f)
+        assertEquals(listOf(40f, 40f), heights.toList())
+        assertTrue(allocateRowHeights(emptyList(), 100f, 10f).isEmpty())
     }
 }
 

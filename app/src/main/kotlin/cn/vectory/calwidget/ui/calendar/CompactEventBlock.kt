@@ -31,7 +31,7 @@ import java.time.ZoneId
 /** 色块上的深色文字（日历色很浅时替代白字）。 */
 private val INK = Color(0xFF14171C)
 
-/** 月视图色块文字：11sp / 14sp，最多 3 行；与预测量共用同一个样式对象，保证行高与实际渲染一致。 */
+/** 月视图色块文字：11sp / 14sp，最多两行；与预测量共用同一个样式对象，保证行高与实际渲染一致。 */
 internal val MonthChipStyle = TextStyle(fontSize = 11.sp, lineHeight = 14.sp, fontWeight = FontWeight.Medium, fontFeatureSettings = "tnum")
 
 /** 周视图色块文字：12sp / 16sp，单行。 */
@@ -65,7 +65,20 @@ internal fun blockText(item: EventSchedule.Scheduled, continued: Boolean, zone: 
     }
 }
 
-internal fun weekBlockText(block: WeekBlock, zone: ZoneId): String = blockText(block.item, block.continuesBefore, zone)
+/**
+ * 周 / 月行色块文案。[singleLine] 为月视图的紧凑一行模式：窄列放不下「时间 + 标题」时，定时事件只显示时间、全天只显示标题
+ * （延续段仍标「续」），不再带一个只剩省略号的标题。
+ */
+internal fun weekBlockText(block: WeekBlock, zone: ZoneId, singleLine: Boolean = false): String {
+    val item = block.item
+    if (!singleLine) return blockText(item, block.continuesBefore, zone)
+    val title = item.event.summary.ifBlank { "(无标题)" }
+    return when {
+        item.occurrence.allDay -> title
+        block.continuesBefore -> "续"
+        else -> EventText.time(item.occurrence.start, zone)
+    }
+}
 
 /** 周视图按日列出的条目：定时事件在首个覆盖日之后的每一天都标「续」。 */
 internal fun entryText(entry: DayEntry, zone: ZoneId): String {
@@ -102,6 +115,8 @@ internal fun CompactEventBlock(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     description: String = text,
+    /** 多行样式下的最大行数（月视图按行的宽松程度取 2 或 1）。 */
+    maxLines: Int = 3,
 ) {
     val background = solidBlockColor(color, MaterialTheme.colorScheme.background)
     Box(
@@ -117,7 +132,7 @@ internal fun CompactEventBlock(
             text,
             style = if (singleLine) WeekChipStyle else MonthChipStyle,
             color = contrastingTextColor(background),
-            maxLines = if (singleLine) 1 else 3,
+            maxLines = if (singleLine) 1 else maxLines,
             overflow = TextOverflow.Ellipsis,
         )
     }

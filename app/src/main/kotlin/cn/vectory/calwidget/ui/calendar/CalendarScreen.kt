@@ -91,7 +91,6 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
         vm.refresh()
         onPauseOrDispose { }
     }
-    val dates = remember(state.mode, state.anchorDate, state.weekStart) { state.pageDates() }
     // 今天随状态变化重新取值，并在午夜刷新一次：页面长时间停在今天所在月时「今」按钮的显隐不会停留在前一天。
     var dayTick by remember { mutableIntStateOf(0) }
     LaunchedEffect(zone) {
@@ -102,13 +101,13 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
         }
     }
     val today = remember(dayTick, state) { LocalDate.now(zone) }
-    val (title, subtitle) = topBarTitle(state.mode, dates)
+    val (title, subtitle) = topBarTitle(state.mode, state.anchorDate)
 
     val openDetail: (String, Long?) -> Unit = remember(actions) { { id, occ -> detail = id to occ } }
     // 月 / 周网格点空白处：以该日期新建日程（不预填时间，由快捷创建按今天 / 其他日期的规则给出默认时间）。
     val createAt: (LocalDate) -> Unit = remember(actions) { { date -> quickCreate.open(QuickCreateRequest(date.toString(), null, null)) } }
-    // 月视图可纵向滚动：当前页里今天所在周是否整行在视口内，由月 Pager 回报。
-    var monthTodayRowVisible by remember { mutableStateOf(true) }
+    // 列表的可见日期范围由列表回报（首次回报前按阅读目标算）；月、周视图整页都在屏幕里，直接用当前页覆盖的日期。
+    var listVisible by remember(state.mode, state.weekStart, state.pagerGeneration) { mutableStateOf<ClosedRange<LocalDate>?>(null) }
     val topBar = TopBarCallbacks(
         onMode = { vm.cycleMode() },
         onSyncTap = {
@@ -123,14 +122,12 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
         },
         onSettings = actions.onOpenSettings,
     )
-    val showReturnToToday = shouldShowReturnToToday(
-        mode = state.mode,
-        anchorDate = state.anchorDate,
-        selectedDate = state.selectedDate,
-        dates = dates,
-        today = today,
-        todayRowVisible = monthTodayRowVisible,
-    ) && state.canPageTo(today)
+    val visibleRange = when (state.mode) {
+        CalendarViewMode.MONTH -> monthGridRange(state.anchorDate, state.weekStartDay())
+        CalendarViewMode.WEEK -> state.anchorDate..state.anchorDate.plusDays(6)
+        CalendarViewMode.LIST -> listVisible ?: (state.selectedDate..state.selectedDate)
+    }
+    val showReturnToToday = shouldShowReturnToToday(visibleRange, today) && state.canPageTo(today)
 
     Scaffold(
         modifier = modifier,
@@ -209,7 +206,7 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
                 when (state.mode) {
                     CalendarViewMode.MONTH -> MonthPager(
                         state = state, zone = zone, today = today, jump = jump, onJumpConsumed = { jump = null },
-                        onSettled = onSettled, onTodayRowVisible = { monthTodayRowVisible = it },
+                        onSettled = onSettled,
                         callbacks = MonthCallbacks(
                             onSelect = select,
                             onCreateAt = createAt,
@@ -233,7 +230,10 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
                         state = state, zone = zone, today = today, jump = jump, onJumpConsumed = { jump = null },
                         callbacks = AgendaCallbacks(
                             onOpenDetail = openDetail,
-                            onVisibleDay = { date -> vm.onAgendaVisibleDay(pager, date) },
+                            onVisibleRange = { first, last ->
+                                listVisible = first..last
+                                vm.onAgendaVisibleDay(pager, first)
+                            },
                             onReachEdge = { towardPast, towardFuture -> vm.extendAgenda(pager, towardPast, towardFuture) },
                             onJumpTo = { date -> vm.showDate(date) },
                         ),
