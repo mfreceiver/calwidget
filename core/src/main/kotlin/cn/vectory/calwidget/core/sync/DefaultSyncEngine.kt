@@ -14,6 +14,7 @@ import cn.vectory.calwidget.core.ical.IcsEditor
 import cn.vectory.calwidget.core.ical.IcsSemantic
 import cn.vectory.calwidget.core.model.Account
 import cn.vectory.calwidget.core.model.Calendar
+import cn.vectory.calwidget.core.model.CalendarColor
 import cn.vectory.calwidget.core.model.Event
 import cn.vectory.calwidget.core.model.OutboxEntry
 import cn.vectory.calwidget.core.model.OutboxOpKind
@@ -122,7 +123,7 @@ class DefaultSyncEngine(
                     accountId = Account.SINGLE_ACCOUNT_ID,
                     remoteUrl = collection.href,
                     displayName = collection.displayName ?: defaultName(collection.href),
-                    remoteColor = collection.color,
+                    remoteColor = CalendarColor.fromCalDav(collection.color),
                     localColor = null,
                     isVisible = true,
                     isLocalReadonly = collection.permission == RemoteCalendarPermission.READ_ONLY,
@@ -140,7 +141,8 @@ class DefaultSyncEngine(
             calendars.updateRemoteMeta(
                 id = existing.id,
                 displayName = collection.displayName ?: existing.displayName,
-                remoteColor = collection.color ?: existing.remoteColor,
+                // 远端给出颜色时按存储约定转换；缺失或无法解析时保留已有颜色。
+                remoteColor = collection.color?.let(CalendarColor::fromCalDav) ?: existing.remoteColor,
                 remoteReadonly = when (collection.permission) {
                     RemoteCalendarPermission.UNKNOWN -> existing.remoteReadonly
                     RemoteCalendarPermission.READ_ONLY -> true

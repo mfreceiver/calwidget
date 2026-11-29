@@ -1,5 +1,6 @@
 package cn.vectory.calwidget.ui.settings
 
+import cn.vectory.calwidget.ui.common.CalendarColors
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -12,10 +13,12 @@ class ColorPaletteTest {
     fun `解析 RRGGBB 与 AARRGGBB 并忽略大小写与井号`() {
         assertEquals(0xFF2F6BFFL, ColorPalette.parseColor("#2F6BFF"))
         assertEquals(0xFF2F6BFFL, ColorPalette.parseColor("2f6bff"))
-        // 8 位写法按 RFC 7986 为 RRGGBBAA（alpha 在末尾）。
-        assertEquals(0xFF802F6BL, ColorPalette.parseColor("#802F6BFF"))
-        assertEquals(0x802F6BFFL, ColorPalette.parseColor("#2F6BFF80"))
-        assertEquals(0xFF2F6BFFL, ColorPalette.parseColor("#2F6BFFFF"))
+        // 8 位写法按存储约定为 AARRGGBB（alpha 在前），与月 / 周网格、提醒通知同一规则；
+        // CalDAV 的 #RRGGBBAA 写法在入库前已由 CalendarColor.fromCalDav 归一化为不透明的 #RRGGBB。
+        assertEquals(0x802F6BFFL, ColorPalette.parseColor("#802F6BFF"))
+        assertEquals(0x2F6BFF80L, ColorPalette.parseColor("#2F6BFF80"))
+        assertEquals(0xFF2F6BFFL, ColorPalette.parseColor("#FF2F6BFF"))
+        assertEquals(ColorPalette.parseColor("#802F6BFF"), CalendarColors.parseArgb("#802F6BFF"))
     }
 
     @Test

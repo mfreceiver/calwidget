@@ -642,6 +642,24 @@ class DefaultSyncEngineTest {
     }
 
     @Test
+    fun `发现到的 CalDAV 颜色按存储约定入库并保留已有颜色`() = runBlocking {
+        seedCalendar("a", "/user/a/", "A")
+        fake.addCalendar("/user/b/", "B", color = "#2F6BFF80")
+        fake.addCalendar("/user/a/", "A", color = "#802F6BFF")
+        assertFalse(sync().hasProblems)
+        // 新日历与已有日历都归一化为不透明的大写 #RRGGBB（远端 alpha 丢弃）。
+        assertEquals("#2F6BFF", calendars.getByRemoteUrl("/user/b/")!!.remoteColor)
+        assertEquals("#802F6B", calendars.get("a")!!.remoteColor)
+        // 远端不再给出颜色、或给出无法解析的颜色：保留已有颜色，不抹成默认。
+        fake.addCalendar("/user/a/", "A", color = null)
+        assertFalse(sync().hasProblems)
+        assertEquals("#802F6B", calendars.get("a")!!.remoteColor)
+        fake.addCalendar("/user/a/", "A", color = "not-a-color")
+        assertFalse(sync().hasProblems)
+        assertEquals("#802F6B", calendars.get("a")!!.remoteColor)
+    }
+
+    @Test
     fun `HTTP 鉴权拒绝保留本地操作且不会退避重试或回显服务器内容`() = runBlocking {
         seedCalendar("a", "/user/a/", "日历私密名")
         val event = events.create("a", draft("事件私密名"))

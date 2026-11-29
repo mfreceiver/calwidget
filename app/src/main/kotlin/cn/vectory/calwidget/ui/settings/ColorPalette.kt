@@ -1,6 +1,7 @@
 package cn.vectory.calwidget.ui.settings
 
 import cn.vectory.calwidget.core.model.Calendar
+import cn.vectory.calwidget.core.model.CalendarColor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
@@ -9,7 +10,7 @@ import kotlin.math.pow
  * 日历调色板（docs/REQUIREMENTS.md §7「12 种以上高对比颜色」）与颜色解析。
  *
  * 纯 Kotlin，不依赖 `android.graphics.Color`（JVM 单测不可用）：颜色以 `0xAARRGGBB` 的 [Long] 表示，
- * 同时兼容 CalDAV `calendar-color` 的 `#RRGGBB` / `#RRGGBBAA` 两种写法。
+ * 解析规则来自 [CalendarColor]（存储格式 `#RRGGBB` / `#AARRGGBB`；CalDAV 的 `#RRGGBBAA` 在入库前已转换）。
  */
 object ColorPalette {
     /** 与 [Calendar.DEFAULT_COLOR] 一致，始终排在调色板首位。 */
@@ -30,26 +31,19 @@ object ColorPalette {
     )
 
     /**
-     * 解析 `#RRGGBB` 或 `#RRGGBBAA`（`#` 可省略，大小写不敏感）为 `0xAARRGGBB`；无法解析返回 null。
-     * 8 位写法按 RFC 7986 `calendar-color` 解释为 RRGGBBAA（alpha 在末尾）。
+     * 解析存储格式 `#RRGGBB` 或 `#AARRGGBB`（`#` 可省略，大小写不敏感）为 `0xAARRGGBB`；无法解析返回 null。
+     * 规则与月 / 周网格、提醒通知一致（[CalendarColor.parseArgb]）。
      */
     fun parseColor(text: String?): Long? {
         if (text == null) return null
         val hex = text.trim().removePrefix("#")
         if (hex.length != 6 && hex.length != 8) return null
         if (hex.any { it.digitToIntOrNull(16) == null }) return null
-        return when (hex.length) {
-            6 -> 0xFF000000L or hex.toLong(16)
-            else -> {
-                val rgba = hex.toLong(16)
-                val alpha = rgba and 0xFFL
-                (alpha shl 24) or (rgba ushr 8)
-            }
-        }
+        return CalendarColor.parseArgb(hex)
     }
 
     /** `0xAARRGGBB` → `#RRGGBB`（大写）。 */
-    fun formatHex(argb: Long): String = "#" + (argb and 0xFFFFFFL).toString(16).uppercase().padStart(6, '0')
+    fun formatHex(argb: Long): String = CalendarColor.formatHex(argb)
 
     /** 是否为调色板中的颜色（忽略 alpha）。 */
     fun isPaletteColor(argb: Long): Boolean = HEXES.any { parseColor(it) == (argb or 0xFF000000L) }

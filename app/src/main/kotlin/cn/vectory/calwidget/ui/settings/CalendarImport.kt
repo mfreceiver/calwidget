@@ -4,6 +4,7 @@ import cn.vectory.calwidget.core.caldav.DiscoveredCalendar
 import cn.vectory.calwidget.core.caldav.RemoteCalendarPermission
 import cn.vectory.calwidget.core.model.Account
 import cn.vectory.calwidget.core.model.Calendar
+import cn.vectory.calwidget.core.model.CalendarColor
 import cn.vectory.calwidget.core.storage.CalendarRepository
 import java.util.UUID
 
@@ -21,7 +22,8 @@ object CalendarImport {
         accountId = Account.SINGLE_ACCOUNT_ID,
         remoteUrl = discovered.href,
         displayName = displayNameOf(discovered),
-        remoteColor = discovered.color,
+        // CalDAV 的 #RRGGBBAA 写法在入库前转成存储约定 #RRGGBB / #AARRGGBB。
+        remoteColor = CalendarColor.fromCalDav(discovered.color),
         localColor = null,
         isVisible = true,
         isLocalReadonly = discovered.permission == RemoteCalendarPermission.READ_ONLY,

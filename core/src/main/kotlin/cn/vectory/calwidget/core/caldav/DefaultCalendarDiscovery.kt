@@ -7,6 +7,7 @@ import javax.net.ssl.SSLException
 import kotlinx.coroutines.CancellationException
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import cn.vectory.calwidget.core.model.CalendarColor
 
 private const val WELL_KNOWN_CALDAV_PATH = "/.well-known/caldav"
 
@@ -22,23 +23,8 @@ private const val CALENDAR_PROPS_PROPFIND =
 
 /** 出现任一即视为远端可写的权限 local name。 */
 private val WRITABLE_PRIVILEGES = listOf("write", "write-content", "all")
-
-/**
- * 把远端 `calendar-color` 归一化为大写 `#RRGGBB`。
- * 接受 `#RRGGBB`、`#RRGGBBAA`（丢弃 alpha）、无 `#`、3 位缩写（`#F0A` → `#FF00AA`）与 4 位缩写；无法解析返回 null。
- */
-fun normalizeCalendarColor(raw: String?): String? {
-    val hex = raw?.trim()?.removePrefix("#") ?: return null
-    if (hex.isEmpty() || hex.length > 8 || !hex.all { it.isDigit() || it.lowercaseChar() in 'a'..'f' }) return null
-    val rrggbb = when (hex.length) {
-        3 -> hex.map { "$it$it" }.joinToString("")
-        4 -> hex.take(3).map { "$it$it" }.joinToString("")
-        6 -> hex
-        8 -> hex.take(6)
-        else -> return null
-    }
-    return "#$rrggbb".uppercase()
-}
+/** 把远端 `calendar-color` 归一化为大写 `#RRGGBB`（规则见 [CalendarColor.fromCalDav]，那是唯一来源）。 */
+fun normalizeCalendarColor(raw: String?): String? = CalendarColor.fromCalDav(raw)
 
 /** 账户向导与同步引擎共用日历发现链。 */
 class DefaultCalendarDiscovery(

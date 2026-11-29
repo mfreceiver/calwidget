@@ -29,6 +29,6 @@ data class Calendar(
     val effectiveColor: String get() = localColor ?: remoteColor ?: DEFAULT_COLOR
 
     companion object {
-        const val DEFAULT_COLOR = "#2F6BFF"
+        const val DEFAULT_COLOR = CalendarColor.DEFAULT_HEX
     }
 }
