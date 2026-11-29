@@ -372,7 +372,7 @@ CREATE UNIQUE INDEX uniq_events_cal_href ON events(calendar_id, remote_href) WHE
 
 以下为按本设计实现时做出的、设计正文未明确的决策，供后续维护参照：
 
-1. **本地新建定时事件以 UTC 写入**（`DTSTART/DTEND …Z`）；仅在事件原本为 floating 时保留 floating；其他客户端写入的 `TZID` 事件经 `TimezoneResolver` 读取，编辑时保持原 TZID 并在该时区重写墙上时间。
+1. **本地新建定时事件以 UTC 写入**（`DTSTART/DTEND …Z`）；仅在事件原本为 floating 时保留 floating；其他客户端写入的 `TZID` 事件经 `TimezoneResolver` 读取，编辑时保持原 TZID 并在该时区重写墙上时间。**决定保持 UTC，不改 `TZID`**（2026-11-29）：作者在固定时区使用、不考虑跨时区旅行，中国无夏令时，两种写法日常等价而 UTC 更简单；托管端 Radicale 用 vobject 解析后重新序列化落盘，UTC 值原样往返（`…Z` → 带时区时刻 → `…Z`），`TZID` 则依赖嵌入的 `VTIMEZONE` 或 IANA 名称被正确解析，多一个环节。读取与编辑仍兼容两种写法，以后若改主意不影响已有事件。
 2. **全天事件提醒**：`当天 09:00` → `TRIGGER;RELATED=START:PT9H`，`前一天 21:00` → `TRIGGER;RELATED=START:-PT3H`；编辑时 CalWidget 接管该 VEVENT 内全部 `ACTION:DISPLAY` VALARM（按草稿整体替换），`AUDIO`/`EMAIL` VALARM 原样保留。
 3. **每周预设写入 `WKST=MO`**；`UNTIL` 对全天事件用 `DATE` 值、对定时事件用 `…T235959Z`；预设之外的 RRULE 在 UI 中显示为「自定义（保留原规则）」，编辑时逐字保留。
 4. **日历发现时不写入 ctag / sync-token**（置空），保证首次拉取一定走全量；同步引擎仅在「ctag 未变且已有 sync-token」时走捷径。
