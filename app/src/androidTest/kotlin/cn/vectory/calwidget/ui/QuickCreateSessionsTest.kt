@@ -278,15 +278,28 @@ class QuickCreateSessionsTest {
                 val intent = Intent(context, WidgetQuickCreateActivity::class.java)
                     .putExtra(WidgetQuickCreateActivity.EXTRA_CALENDAR_ID, ids.firstOrNull())
                 ActivityScenario.launch<WidgetQuickCreateActivity>(intent).use {
-                    val title = compose.onNodeWithContentDescription("日程标题").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
-                    val toggle = compose.onNodeWithText("全天").assertHeightIsAtLeast(48.dp).fetchSemanticsNode().boundsInRoot
-                    val time = compose.onNodeWithText("→", substring = true).fetchSemanticsNode().boundsInRoot
-                    assertTrue(time.right <= toggle.left)
+                    // 首帧 window 尺寸未稳定时可能先按紧凑布局排一次：等「全天」落到时间预览下方（竖屏布局）再量几何。
+                    compose.waitUntil(5_000) {
+                        runCatching {
+                            compose.onNodeWithText("全天").getUnclippedBoundsInRoot().top >
+                                compose.onNodeWithText("→", substring = true).getUnclippedBoundsInRoot().bottom
+                        }.getOrDefault(false)
+                    }
+                    compose.waitForIdle()
+                    val title = compose.onNodeWithContentDescription("日程标题").assertIsDisplayed().getUnclippedBoundsInRoot()
+                    val toggle = compose.onNodeWithText("全天").assertHeightIsAtLeast(48.dp).getUnclippedBoundsInRoot()
+                    val time = compose.onNodeWithText("→", substring = true).getUnclippedBoundsInRoot()
+                    val keyOne = compose.onNode(hasTextExactly("1")).getUnclippedBoundsInRoot()
+                    // 竖屏拨盘态：「全天」在左列「时长」之下（与拨盘同列、不与按键重叠），时间预览在它上方。
+                    val start = compose.onNodeWithContentDescription("开始日期，", substring = true).getUnclippedBoundsInRoot()
+                    val duration = compose.onNodeWithContentDescription("时长，", substring = true).getUnclippedBoundsInRoot()
                     assertTrue(title.bottom <= time.top)
+                    assertTrue("$time / $start", time.bottom <= start.top)
+                    assertTrue("$start / $duration", start.bottom <= duration.top)
+                    assertTrue("$duration / $toggle", duration.bottom <= toggle.top)
+                    assertTrue("$toggle / $keyOne", toggle.right <= keyOne.left)
+                    assertTrue("$start / $keyOne", start.right <= keyOne.left)
                     assertEquals(1, compose.onAllNodesWithText("全天").fetchSemanticsNodes().size)
-                    assertTrue(compose.onNodeWithContentDescription("开始日期，", substring = true)
-                        .fetchSemanticsNode().boundsInRoot.right <= compose.onNode(hasTextExactly("1"))
-                        .fetchSemanticsNode().boundsInRoot.left)
                     when (count) {
                         0 -> {
                             compose.onNodeWithText("当前没有可编辑的日历").assertIsDisplayed()
@@ -300,9 +313,9 @@ class QuickCreateSessionsTest {
                             compose.onNodeWithContentDescription("选择日历，${names.last()}").assertIsDisplayed()
                         }
                         else -> {
-                            val first = compose.onNodeWithContentDescription("工作").assertIsSelected().fetchSemanticsNode().boundsInRoot
+                            val first = compose.onNodeWithContentDescription("工作").assertIsSelected().getUnclippedBoundsInRoot()
                             assertTrue(title.right <= first.left)
-                            assertTrue(first.center.y in title.top..title.bottom)
+                            assertTrue((first.top + first.bottom) / 2 in title.top..title.bottom)
                             names.take(count).forEach { compose.onNodeWithContentDescription(it).assertIsDisplayed() }
                         }
                     }
@@ -349,7 +362,8 @@ class QuickCreateSessionsTest {
                 for (digit in "2330") compose.onNode(hasTextExactly(digit.toString())).performClick()
                 val start = compose.onNodeWithText("23:30", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
                 val end = compose.onNodeWithText("→ 次日 00:30", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
-                assertTrue("开始 $start，结束 $end", start.bottom <= end.top)
+                // 「全天」移到左列后时间预览占满整行：两倍字号下开始与结束时间同行排开（放不下时才上下堆叠），两者不重叠。
+                assertTrue("开始 $start，结束 $end", start.right <= end.left || start.bottom <= end.top)
                 compose.onNodeWithText("全天").performClick()
                 compose.onNodeWithText("12月31日 · 全天").assertIsDisplayed()
                 compose.onNodeWithText("2天").performClick()
@@ -375,17 +389,18 @@ class QuickCreateSessionsTest {
             compose.onNodeWithContentDescription("退格").assertIsDisplayed()
             compose.onNodeWithContentDescription("日程标题").assertIsNotFocused()
             assertFalse(imeShown())
-            systemBack()
+            // 用抽屉自己的关闭图标（返回键在抽屉入场动画期间可能落到主界面）。
+            compose.onNodeWithContentDescription("关闭").performClick()
             compose.onNodeWithContentDescription("完整模式").assertDoesNotExist()
-            compose.onNodeWithContentDescription("切换视图，当前月", substring = true).assertIsDisplayed()
+            compose.onNodeWithContentDescription("切换到周视图").assertIsDisplayed()
 
             // 周视图同理。
-            compose.onNodeWithContentDescription("切换视图，当前月", substring = true).performClick()
+            compose.onNodeWithContentDescription("切换到周视图").performClick()
             compose.onNodeWithTag("周格-$date").assertIsDisplayed().performClick()
             compose.onNodeWithContentDescription("开始日期，${EventText.monthDay(date)}").assertIsDisplayed()
-            systemBack()
+            compose.onNodeWithContentDescription("关闭").performClick()
             compose.onNodeWithContentDescription("完整模式").assertDoesNotExist()
-            compose.onNodeWithContentDescription("切换视图，当前周", substring = true).assertIsDisplayed()
+            compose.onNodeWithContentDescription("切换到列表视图").assertIsDisplayed()
         }
     }
 
@@ -437,6 +452,10 @@ class QuickCreateSessionsTest {
     }
 
     private fun assertPresetKeypad(date: LocalDate, time: String) {
+        // 抽屉每次打开都有入场动画（重建、输入法收起后重新展开）：等拨盘与开始日期就位再断言，避免抢在动画中途。
+        compose.waitUntil(5_000) {
+            runCatching { compose.onNodeWithContentDescription("开始日期，${EventText.monthDay(date)}").isDisplayed() }.getOrDefault(false)
+        }
         compose.onNodeWithContentDescription("开始日期，${EventText.monthDay(date)}").assertIsDisplayed()
         compose.onNodeWithText(time).assertIsDisplayed()
         compose.onNodeWithContentDescription("退格").assertIsDisplayed()

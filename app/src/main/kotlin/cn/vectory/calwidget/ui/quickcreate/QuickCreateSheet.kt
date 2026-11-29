@@ -27,6 +27,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
@@ -58,6 +59,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -112,10 +114,15 @@ internal fun QuickCreateSheet(
     val saved by vm.saved.collectAsStateWithLifecycle()
     val canDismiss = !state.saving && saved == null
     val dismissAllowed by rememberUpdatedState(canDismiss)
-    val sheet = rememberModalBottomSheetState(
-        skipPartiallyExpanded = true,
-        confirmValueChange = { it != SheetValue.Hidden || dismissAllowed },
-    )
+    // 抽屉状态经 rememberSaveable 恢复：配置变化（旋转 / 字体 / 主题、进程重建）后新 Activity 会恢复成「已展开」，
+    // 但新实例的锚点尚未建立，Material3 不会重新展开，抽屉会停在屏幕外。按 Activity 实例换存储槽，
+    // 重建时以全新的隐藏状态重新展开一次（与首次打开一致）。
+    val sheet = key(LocalView.current) {
+        rememberModalBottomSheetState(
+            skipPartiallyExpanded = true,
+            confirmValueChange = { it != SheetValue.Hidden || dismissAllowed },
+        )
+    }
     val savedCallback by rememberUpdatedState(onSaved)
     LaunchedEffect(saved) { if (saved != null) savedCallback() }
 
@@ -195,7 +202,9 @@ internal fun ColumnScope.QuickCreateSheetContent(
     //（分屏、带底部导航栏的自由窗口）把输入法高度加回来会随输入法动画越过阈值来回切换布局，重建标题输入节点而丢失焦点。
     // 容器高度不含输入法，横屏手机约 410dp、竖屏与平板 800dp 以上，阈值两侧余量都超过 70dp。
     val windowHeight = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.height.toDp() }
-    val compact = windowHeight < CompactHeightThreshold
+    // 窗口高度首帧可能还是 0（尚未测量 / 重建中）：按竖屏常规布局处理，避免先排一次紧凑布局再切回来——
+    // 抽屉内容高度这样跳变会让 SheetState 停在旧锚点上（状态已展开、内容却在屏幕外）。
+    val compact = windowHeight > 0.dp && windowHeight < CompactHeightThreshold
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         if (compact) {
             CompactSheetBody(
@@ -274,8 +283,12 @@ private fun RegularSheetBody(
         if (state.loading) {
             CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally).padding(12.dp))
         } else {
+            // 回到拨盘态（输入法收起、界面重建）时正文回到顶部：时间预览与「开始 / 时长 / 全天」+ 拨盘从头可见，
+            // 不保留标题输入态下被输入法挤出的滚动偏移。
+            val bodyScroll = rememberScrollState()
+            LaunchedEffect(keypadVisible) { if (keypadVisible) bodyScroll.scrollTo(0) }
             Column(
-                Modifier.weight(1f, fill = false).fillMaxWidth().verticalScroll(rememberScrollState())
+                Modifier.weight(1f, fill = false).fillMaxWidth().verticalScroll(bodyScroll)
                     .padding(horizontal = 12.dp, vertical = 4.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -283,11 +296,15 @@ private fun RegularSheetBody(
                     TitleField(state, vm, titleStyle, titleFocus, canDismiss, onTitleFocused, onEditTime, modifier)
                 }
                 if (state.candidates.isEmpty()) QuickError("当前没有可编辑的日历")
-                TimeRow(state, vm, keypadVisible, Modifier.fillMaxWidth(), onEditTime)
-                if (keypadVisible) KeypadWorkspace(state, vm, onDatePicker = onShowDatePicker)
-                else FlowSettings(state, vm, onDatePicker = onShowDatePicker)
+                TimeRow(state, vm, keypadVisible, Modifier.fillMaxWidth(), onEditTime, withToggle = false)
+                if (keypadVisible) {
+                    // 拨盘态的出错信息显示在左列「全天」之下（拨盘第四行的高度），与「开始 / 时长 / 全天」同列。
+                    KeypadWorkspace(state, vm, listOfNotNull(state.visibleError()), onDatePicker = onShowDatePicker)
+                } else {
+                    FlowSettings(state, vm, onDatePicker = onShowDatePicker)
+                    state.visibleError()?.let { message -> QuickError(message) }
+                }
             }
-            state.visibleError()?.let { message -> QuickError(message, Modifier.padding(horizontal = 12.dp)) }
             SaveButton(state, vm, canDismiss, Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp))
         }
     }
@@ -345,7 +362,7 @@ private fun CompactSheetBody(
                 if (keypadVisible) {
                     CompactKeypadWorkspace(state, vm, canDismiss, keyHeight, compactErrors, onShowDatePicker)
                 } else {
-                    FlowSettings(state, vm, onDatePicker = onShowDatePicker)
+                    FlowSettings(state, vm, allDayToggle = false, onDatePicker = onShowDatePicker)
                     compactErrors.forEach { QuickError(it, Modifier.fillMaxWidth()) }
                     SaveButton(state, vm, canDismiss, Modifier.fillMaxWidth())
                 }
@@ -391,7 +408,13 @@ private fun TimeRow(
     keypadVisible: Boolean,
     modifier: Modifier,
     onEditTime: () -> Unit,
+    /** 紧凑布局把「全天」开关放在时间行右端；竖屏布局把它放进左列「时长」之下，时间行只有预览。 */
+    withToggle: Boolean = true,
 ) {
+    if (!withToggle) {
+        TimePreview(state, keypadVisible, modifier, onEditTime)
+        return
+    }
     Row(
         modifier,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -515,12 +538,23 @@ private fun TimePreview(state: QuickCreateUiState, keypadVisible: Boolean, modif
     }
 }
 
+/**
+ * 竖屏拨盘工作区：左列是「开始 / 时长 / 全天」三个设置块，与右侧拨盘按键同高（48dp）、同间距（6dp）、同圆角，
+ * 读起来是一张完整的键盘；出错信息接在左列第四格（拨盘「清空 / 0 / 退格」那一行的高度）。
+ */
 @Composable
-private fun KeypadWorkspace(state: QuickCreateUiState, vm: QuickCreateViewModel, onDatePicker: () -> Unit) {
+private fun KeypadWorkspace(
+    state: QuickCreateUiState,
+    vm: QuickCreateViewModel,
+    errors: List<String>,
+    onDatePicker: () -> Unit,
+) {
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Column(Modifier.weight(0.38f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            StartDateMenu(state, vm, onDatePicker)
-            DurationMenu(state, vm)
+        Column(Modifier.weight(0.38f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            StartDateMenu(state, vm, onDatePicker, block = true)
+            DurationMenu(state, vm, block = true)
+            AllDayBlock(state.allDay, vm::onAllDayChange)
+            errors.forEach { QuickError(it, Modifier.padding(horizontal = 6.dp, vertical = 4.dp)) }
         }
         EmbeddedTimeKeypad(state.timeParser, vm::onKeypadChange, Modifier.weight(0.62f), compact = true)
     }
@@ -561,25 +595,35 @@ private fun CompactKeypadWorkspace(
     }
 }
 
+/** 开始日期菜单；[block] 为竖屏拨盘态的设置块样式（与拨盘按键同高同圆角的底色块）。 */
 @Composable
-private fun StartDateMenu(state: QuickCreateUiState, vm: QuickCreateViewModel, onDatePicker: () -> Unit) {
-    QuickMenu(EventText.monthDayInYear(state.date, LocalDate.now()), "开始日期", caption = "开始") { close ->
+private fun StartDateMenu(state: QuickCreateUiState, vm: QuickCreateViewModel, onDatePicker: () -> Unit, block: Boolean = false) {
+    QuickMenu(EventText.monthDayInYear(state.date, LocalDate.now()), "开始日期", caption = "开始", block = block) { close ->
         DateOptions(vm::onDateChange, onDatePicker, close)
     }
 }
 
 @Composable
-private fun DurationMenu(state: QuickCreateUiState, vm: QuickCreateViewModel) {
-    QuickMenu(state.duration.label, "时长", caption = "时长") { close ->
+private fun DurationMenu(state: QuickCreateUiState, vm: QuickCreateViewModel, block: Boolean = false) {
+    QuickMenu(state.duration.label, "时长", caption = "时长", block = block) { close ->
         QuickDurationOption.entries.forEach { option ->
             DropdownMenuItem(text = { Text(option.label) }, onClick = { vm.onDurationChange(option); close() })
         }
     }
 }
 
+/**
+ * 非拨盘态（全天、标题输入中）的流式选项：开始 / 时长 两组胶囊；竖屏布局末尾再放一枚「全天」开关（与拨盘态左列顺序一致），
+ * 紧凑布局的开关已在时间行右端，不再重复（[allDayToggle] 为 false）。
+ */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun FlowSettings(state: QuickCreateUiState, vm: QuickCreateViewModel, onDatePicker: () -> Unit) {
+private fun FlowSettings(
+    state: QuickCreateUiState,
+    vm: QuickCreateViewModel,
+    allDayToggle: Boolean = true,
+    onDatePicker: () -> Unit,
+) {
     val today = LocalDate.now()
     val dates = quickDates(today)
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
@@ -608,6 +652,17 @@ private fun FlowSettings(state: QuickCreateUiState, vm: QuickCreateViewModel, on
             }
         }
     }
+    if (allDayToggle) {
+        // 「全天」开关同样放在「时长」之下，与拨盘态左列的顺序一致；说明文字与「开始」「时长」同一样式。
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(state.allDay, role = Role.Switch, onValueChange = vm::onAllDayChange),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text("全天", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Switch(checked = state.allDay, onCheckedChange = null)
+        }
+    }
 }
 
 @Composable
@@ -619,6 +674,26 @@ private fun AllDayToggle(checked: Boolean, onChange: (Boolean) -> Unit) {
     ) {
         Text("全天", style = MaterialTheme.typography.labelLarge)
         Switch(checked = checked, onCheckedChange = null)
+    }
+}
+
+/**
+ * 竖屏拨盘态的「全天」设置块：与「开始 / 时长」同一样式，位于「时长」之下；右侧是开关。
+ */
+@Composable
+private fun AllDayBlock(checked: Boolean, onChange: (Boolean) -> Unit) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            Modifier.heightIn(min = 48.dp).toggleable(checked, role = Role.Switch, onValueChange = onChange).padding(start = 10.dp, end = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("全天", Modifier.weight(1f), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Switch(checked = checked, onCheckedChange = null)
+        }
     }
 }
 
@@ -634,6 +709,8 @@ private fun QuickMenu(
     modifier: Modifier = Modifier,
     caption: String? = null,
     leading: (@Composable () -> Unit)? = null,
+    /** 设置块样式：带底色的圆角块，占满可用宽度（竖屏拨盘态左列）。 */
+    block: Boolean = false,
     options: @Composable (() -> Unit) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
@@ -649,14 +726,51 @@ private fun QuickMenu(
             overflow = TextOverflow.Ellipsis,
         )
     }
+    // 「说明 + 取值 + 箭头」一行放得下就并排；放不下（窄屏、大字号）时说明与箭头在上、取值换到下一行。
+    val captioned: @Composable (Modifier) -> Unit = { anchor ->
+        BoxWithConstraints(anchor, contentAlignment = Alignment.CenterStart) {
+            val measurer = rememberTextMeasurer()
+            val inlineWidth = with(LocalDensity.current) {
+                (measurer.measure(caption!!, captionStyle).size.width +
+                    measurer.measure(label, valueStyle).size.width).toDp()
+            } + 24.dp
+            if (inlineWidth <= maxWidth) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    OptionCaption(caption!!, Modifier.clearAndSetSemantics {})
+                    value(Modifier.weight(1f, fill = false), 1)
+                    arrow()
+                }
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        OptionCaption(caption!!, Modifier.clearAndSetSemantics {})
+                        arrow()
+                    }
+                    value(Modifier, Int.MAX_VALUE)
+                }
+            }
+        }
+    }
     Box(modifier) {
         val anchor = Modifier.heightIn(min = 48.dp)
             .clickable(role = Role.Button, onClickLabel = action) { expanded = true }
             .semantics { contentDescription = "$action，$label" }
-            .padding(horizontal = 4.dp)
-        if (caption == null) {
+        if (block) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                modifier = Modifier.fillMaxWidth(),
+            ) { captioned(anchor.padding(start = 10.dp, end = 6.dp)) }
+        } else if (caption == null) {
+            val plain = anchor.padding(horizontal = 4.dp)
             Row(
-                Modifier.clip(CircleShape).then(anchor),
+                Modifier.clip(CircleShape).then(plain),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
@@ -665,34 +779,7 @@ private fun QuickMenu(
                 arrow()
             }
         } else {
-            BoxWithConstraints(anchor, contentAlignment = Alignment.CenterStart) {
-                val measurer = rememberTextMeasurer()
-                val inlineWidth = with(LocalDensity.current) {
-                    (measurer.measure(caption, captionStyle).size.width +
-                        measurer.measure(label, valueStyle).size.width).toDp()
-                } + 24.dp
-                if (inlineWidth <= maxWidth) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        OptionCaption(caption, Modifier.clearAndSetSemantics {})
-                        value(Modifier, 1)
-                        arrow()
-                    }
-                } else {
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            OptionCaption(caption, Modifier.clearAndSetSemantics {})
-                            arrow()
-                        }
-                        value(Modifier, Int.MAX_VALUE)
-                    }
-                }
-            }
+            captioned(anchor.padding(horizontal = 4.dp))
         }
         DropdownMenu(expanded, onDismissRequest = { expanded = false }) { options { expanded = false } }
     }
