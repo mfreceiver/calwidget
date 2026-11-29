@@ -301,7 +301,7 @@ CREATE UNIQUE INDEX uniq_events_cal_href ON events(calendar_id, remote_href) WHE
 ### 7.4 设置页隐私与单行日历管理
 - `SettingsHomeViewModel` 对外仅暴露 `hasAccount`、`lastSyncAtMs`、`syncHadProblems` 汇总的脱敏状态文案（`未配置` / `已配置` / `已同步` / `已配置 · 同步异常`），不展示服务器 URL。
 - `AccountSettingsViewModel` 读取已保存账户时不将明文密码加载到 UI 状态（`password = ""`），界面提示「如需修改请填写，留空则不修改」，仅当用户输入新密码时才启用显示切换与更新；测试/保存时若密码留空则在 IO 线程读取加密存储的原密码，并与 `AccountForm.savedPasswordFingerprint` 校验隔离。
-- `CalendarManagementScreen` 将全部日历收敛进单组紧凑单行列表：前置 42dp 颜色圆点+编辑角标点击打开调色板（内置「恢复远端颜色」按钮），尾部提供显隐（眼睛）与只读（锁）图标按钮，顶部右上角以刷新图标触发重新发现。
+- `CalendarManagementScreen` 将全部日历收敛进单组紧凑单行列表：前置 42dp 颜色圆点+编辑角标点击打开调色板（内置「恢复远端颜色」按钮），尾部提供显隐（眼睛）与只读（锁）图标按钮，顶部右上角以刷新图标触发重新发现。颜色字符串约定见 §11 第 10 条。
 
 ---
 
@@ -381,3 +381,4 @@ CREATE UNIQUE INDEX uniq_events_cal_href ON events(calendar_id, remote_href) WHE
 7. **挂件 / Worker / Receiver 通过 `AppGraph` 服务定位获取依赖**（不引入 `androidx.hilt:hilt-work`，未在依赖白名单内）；`AppGraph.widgetRerender` 在 CRUD / 日历显隐与配色变更 / 同步完成后统一触发挂件重绘与提醒重排。
 8. **WorkManager 不负责挂件重绘**：重绘由 `WidgetRerenderScheduler`（下一个定时结束 + 次日 00:00 的 `AlarmManager`）与前台操作触发；WorkManager 仅承担每小时同步。
 9. **通知 id 以「事件 + 实例开始时间」为键**：同一实例的准时提醒与稍后提醒共用一条通知，稍后提醒时立即清除旧通知。
+10. **日历颜色字符串约定**：存储统一为 `#RRGGBB`（不透明）或 `#AARRGGBB`（Android 顺序）。CalDAV `calendar-color`（RFC 7986 的 `#RRGGBB` / `#RRGGBBAA`、无 `#`、3 / 4 位缩写）在发现链路经 `CalendarColor.fromCalDav` 归一化为大写 `#RRGGBB`——远端 alpha 一律丢弃（日历颜色不透明）；发现导入（`CalendarImport`）与同步引擎阶段 A 入库前再经过它一次（幂等），远端缺失或给出无法解析的颜色时保留已有颜色。所有读取（月 / 周网格、列表、编辑器、提醒通知、桌面挂件、设置页 `ColorPalette`）只用 `CalendarColor.parseArgb`；`CalendarColors` 是它的 Compose 薄封装。
