@@ -1,5 +1,15 @@
 package cn.vectory.calwidget.ui
 
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import cn.vectory.calwidget.core.domain.MonthGrid
+import cn.vectory.calwidget.core.ical.EventSchedule
+import cn.vectory.calwidget.core.ical.Occurrence
+import cn.vectory.calwidget.core.model.Event
+import cn.vectory.calwidget.core.model.SyncStatus
+import cn.vectory.calwidget.ui.calendar.MonthCallbacks
+import cn.vectory.calwidget.ui.calendar.MonthView
+import java.time.DayOfWeek
 import android.Manifest
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.width
@@ -400,6 +410,94 @@ class CalendarInteractionsTest {
                 monthPage(today).assertIsDisplayed()
             }
         }
+    }
+
+    @Test
+    fun weekMiniMonthDayTapJumpsToThatWeek() {
+        grantNotifications()
+        val today = LocalDate.now()
+        ActivityScenario.launch(MainActivity::class.java).use {
+            cycleTo(CalendarViewMode.MONTH, CalendarViewMode.WEEK)
+            val thisWeek = weekStartOf(today)
+            weekPage(thisWeek).assertIsDisplayed()
+            // 末格小月历与顶栏同月（本周周四所在月）：点一个同月、与今天相隔一周以上的日期，翻到它所在的周并选中它。
+            val monthStart = thisWeek.plusDays(3).withDayOfMonth(1)
+            val target = generateSequence(monthStart) { it.plusDays(1) }
+                .takeWhile { it.month == monthStart.month }
+                .firstOrNull { it.isAfter(today.plusDays(6)) || it.isBefore(today.minusDays(6)) }
+                ?: monthStart
+            // 相邻周页会被 Pager 预先组合，同名日期节点不止一个：限定在当前周页内。
+            compose.onNode(
+                hasContentDescription("${EventText.monthDay(target)}，翻到该周") and hasAnyAncestor(hasTestTag("周历页-$thisWeek")),
+            ).assertIsDisplayed().performClick()
+            compose.waitForIdle()
+            val targetWeek = target.with(java.time.temporal.TemporalAdjusters.previousOrSame(thisWeek.dayOfWeek))
+            weekPage(targetWeek).assertIsDisplayed()
+            compose.onNodeWithText(topBarTitle(CalendarViewMode.WEEK, targetWeek).second).assertIsDisplayed()
+            compose.onNodeWithTag("周格-$target").assertIsSelected()
+            returnButton(today).assertIsDisplayed()
+
+            // 「今」回到本周。
+            returnButton(today).performClick()
+            compose.waitForIdle()
+            weekPage(thisWeek).assertIsDisplayed()
+            returnButton(today).assertDoesNotExist()
+        }
+    }
+
+    @Test
+    fun monthDropsToOneLineChipsWhenTheRowIsTooShort() {
+        // 高度受限（横屏、分屏）：六周各只分到保底的 64dp，色块区 44dp。一条日程的周放得下一条两行色块；
+        // 两条日程的周两行放不下（还得给「+N」留位），整行降为一行——窄列只显示时间，两条都放得下；
+        // 三条日程的周同样降为一行，第三条折算进「+N」。
+        val today = LocalDate.of(2026, 11, 29)
+        val month = YearMonth.from(today)
+        val weeks = MonthGrid.cells(month, DayOfWeek.MONDAY)
+        val zone = ZoneId.systemDefault()
+        fun scheduled(id: String, date: LocalDate, hour: Int, title: String): EventSchedule.Scheduled {
+            val start = date.atTime(hour, 0).atZone(zone).toInstant()
+            val occurrence = Occurrence(start, start.plusSeconds(3600), allDay = false, allDayStart = null, allDayEndExcl = null, zone = zone)
+            val event = Event(
+                id = id, calendarId = "cal", uid = "uid-$id", remoteHref = null, etag = null, icalendarData = "", summary = title,
+                description = null, location = null, isAllDay = false, startEpochMs = start.toEpochMilli(),
+                endEpochMs = start.toEpochMilli() + 3_600_000, allDayStartDate = null, allDayEndDateExcl = null, timezoneId = null,
+                isFloating = false, rrule = null, recurrenceId = null, reminderMinutes = null, syncStatus = SyncStatus.CLEAN,
+                conflictRemoteIcs = null, conflictRemoteEtag = null, conflictRemoteDeleted = false, lastError = null, deletedAtMs = null,
+                createdAtMs = 0, updatedAtMs = 0,
+            )
+            return EventSchedule.Scheduled(event, occurrence)
+        }
+        val single = LocalDate.of(2026, 11, 3) // 周二：第 45 周
+        val pair = LocalDate.of(2026, 11, 12) // 周四：第 46 周
+        val busy = LocalDate.of(2026, 11, 18) // 周三：第 47 周
+        val items = listOf(
+            scheduled("s", single, 9, "会诊"),
+            scheduled("p1", pair, 10, "排期一"), scheduled("p2", pair, 11, "排期二"),
+            scheduled("b1", busy, 13, "排期三"), scheduled("b2", busy, 14, "排期四"), scheduled("b3", busy, 15, "排期五"),
+        )
+        compose.setContent {
+            CalWidgetTheme(darkTheme = false) {
+                MonthView(
+                    month = month, weeks = weeks, showLunar = false, today = today, selectedDate = today, items = items, zone = zone,
+                    colorOf = { "#E8552F" }, calendarNameOf = { "工作" },
+                    callbacks = MonthCallbacks(onSelect = {}, onCreateAt = {}, onOpenDetail = { _, _ -> }, onOverflow = {}),
+                    modifier = Modifier.fillMaxWidth().height(480.dp),
+                )
+            }
+        }
+        compose.onNodeWithText("09:00 会诊", substring = true).assertIsDisplayed()
+        compose.onNodeWithTag("月溢出-$single").assertDoesNotExist()
+        // 两条日程：一行模式下都放得下，只显示时间。
+        compose.onNodeWithText("10:00").assertIsDisplayed()
+        compose.onNodeWithText("11:00").assertIsDisplayed()
+        compose.onNodeWithTag("月溢出-$pair").assertDoesNotExist()
+        // 三条日程：前两条之后放不下第三条，给「+N」留位后只剩第一条。
+        compose.onNodeWithText("13:00").assertIsDisplayed()
+        compose.onNodeWithText("14:00").assertDoesNotExist()
+        compose.onNodeWithText("15:00").assertDoesNotExist()
+        compose.onNodeWithTag("月溢出-$busy").assertIsDisplayed()
+        // 一行模式下窄列不再显示标题。
+        compose.onNode(hasText("排期", substring = true)).assertDoesNotExist()
     }
 
     private fun timed(calendarId: String, summary: String, date: LocalDate, hour: Int, minute: Int) {

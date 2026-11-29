@@ -368,6 +368,43 @@ class QuickCreateCompactLayoutTest {
         }
     }
 
+    @Test
+    fun widgetEntryOpensTheCompactLayoutInLandscape() {
+        grantNotifications()
+        // 桌面挂件的「+」入口是透明的 WidgetQuickCreateActivity：横屏时同样走紧凑布局，拨盘与「保存日程」一屏可见、无需滚动。
+        withTestCalendars(context, listOf("工作")) { ids ->
+            val intent = android.content.Intent(context, cn.vectory.calwidget.widget.WidgetQuickCreateActivity::class.java)
+                .putExtra(cn.vectory.calwidget.widget.WidgetQuickCreateActivity.EXTRA_DATE, "2026-12-02")
+                .putExtra(cn.vectory.calwidget.widget.WidgetQuickCreateActivity.EXTRA_TIME, "12:10")
+                .putExtra(cn.vectory.calwidget.widget.WidgetQuickCreateActivity.EXTRA_CALENDAR_ID, ids.single())
+            val initialOrientation = context.resources.configuration.orientation
+            ActivityScenario.launch<android.app.Activity>(intent).use { scenario ->
+                try {
+                    scenario.onActivity { it.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE }
+                    compose.waitUntil(15_000) {
+                        val landscape = context.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+                        val titleCount = compose.onAllNodesWithContentDescription("日程标题").fetchSemanticsNodes().size
+                        val headerCount = compose.onAllNodesWithText("新建日程").fetchSemanticsNodes().size
+                        landscape && titleCount == 1 && headerCount == 0
+                    }
+                    compose.waitForIdle()
+                    val visible = compose.onNode(sheetBody).getUnclippedBoundsInRoot()
+                    assertEquals("横屏挂件入口的抽屉正文不应需要滚动", 0f, scrollExtent(), 0.5f)
+                    inSheet(hasContentDescription("日程标题")).assertIsDisplayed().inside(visible)
+                    for (icon in listOf("完整模式", "关闭")) inSheet(hasContentDescription(icon)).assertIsDisplayed().inside(visible)
+                    inSheet(hasText("12:10")).assertIsDisplayed().inside(visible)
+                    for (digit in listOf("1", "5", "9", "0")) key(digit).assertHeightIsAtLeast(44.dp).inside(visible)
+                    inSheet(hasContentDescription("退格")).assertIsDisplayed().inside(visible)
+                    inSheet(hasTextExactly("清空")).assertIsDisplayed().inside(visible)
+                    val save = inSheet(hasTextExactly("保存日程")).assertHeightIsAtLeast(44.dp).inside(visible)
+                    assertTrue("保存按钮在左列，不应与拨盘重叠", save.right <= key("1").getUnclippedBoundsInRoot().left)
+                } finally {
+                    restoreOrientation(scenario, initialOrientation)
+                }
+            }
+        }
+    }
+
     /** 把快捷创建抽屉以指定宽度（模拟窄窗）和两倍字体挂到 ComponentActivity 上，锁定横屏；结束后恢复原方向。 */
     private fun showNarrowSheet(width: Dp, date: String, time: String, calendarId: String, block: () -> Unit) {
         // 记下启动前的屏幕方向：结束后恢复到它（而不是假定竖屏或启动后的值），设备若原本锁定横屏也能还原。
