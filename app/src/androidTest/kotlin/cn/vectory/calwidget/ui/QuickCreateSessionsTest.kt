@@ -73,6 +73,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import kotlin.math.abs
 
 @RunWith(AndroidJUnit4::class)
 class QuickCreateSessionsTest {
@@ -128,11 +129,11 @@ class QuickCreateSessionsTest {
             val title = compose.onNodeWithContentDescription("日程标题")
             title.performClick().performTextReplacement("拨盘草稿")
             title.assertTextContains("拨盘草稿")
-            // 先从标题工作区进入拨盘，再输入跨午夜时间。
-            compose.onNodeWithText("→", substring = true).performClick()
+            // 先从标题工作区进入拨盘（点开始时间字段），再输入跨午夜时间。
+            compose.onNodeWithContentDescription("开始时间", substring = true).performClick()
             for (digit in listOf("2", "3", "3", "0")) compose.onNode(hasTextExactly(digit)).performClick()
             compose.onNodeWithText("23:30").assertIsDisplayed()
-            compose.onNodeWithText("→ 次日 00:30").assertIsDisplayed()
+            compose.onNodeWithContentDescription("结束时间 次日 00:30").assertIsDisplayed()
 
             compose.onNodeWithContentDescription("完整模式").performClick()
             scenario.recreate()
@@ -160,12 +161,16 @@ class QuickCreateSessionsTest {
         grantNotifications()
         ActivityScenario.launch<MainActivity>(DeepLink.intent(context, Routes.quickCreate(null, null, null))).use {
             for (digit in listOf("7", "3", "0")) compose.onNode(hasTextExactly(digit)).performClick()
+            // 输满 4 位后焦点跳到结束时间（已按默认时长预填 08:30）：第一次退格退回开始时间，第二次才删开始时间的末位。
+            compose.onNodeWithContentDescription("结束时间 08:30").assertIsDisplayed()
+            compose.onNodeWithContentDescription("退格").performClick()
+            compose.onNodeWithContentDescription("开始时间 07:30").assertIsDisplayed()
             compose.onNodeWithContentDescription("退格").performClick()
             val expand = compose.onNodeWithContentDescription("完整模式")
             repeat(2) {
                 expand.performClick()
                 compose.onNodeWithText("07:3").assertIsDisplayed()
-                compose.onNodeWithText("→ 待补全").assertIsDisplayed()
+                compose.onNodeWithContentDescription("结束时间 待补全").assertIsDisplayed()
                 compose.onNodeWithText(QuickTimeInputParser.INCOMPLETE_MESSAGE).assertIsDisplayed()
             }
             compose.onNode(hasTextExactly("0")).performClick()
@@ -184,10 +189,11 @@ class QuickCreateSessionsTest {
             ActivityScenario.launch<MainActivity>(quick).use { scenario ->
                 val title = compose.onNodeWithContentDescription("日程标题")
                 title.performClick().performTextInput("主界面草稿")
-                compose.onNodeWithContentDescription("工作日历").assertIsSelected()
+                compose.onNodeWithContentDescription("选择日历，工作日历").assertIsDisplayed()
                 compose.onNodeWithText("12:10").assertIsDisplayed()
                 compose.onNodeWithContentDescription("完整模式").performClick()
                 title.assertTextContains("主界面草稿")
+                // 此后已切到完整编辑器：日历是选择行的取值文字。
                 compose.onNodeWithText("工作日历").assertIsDisplayed()
                 compose.onNodeWithContentDescription("开始时间 12:10").assertIsDisplayed()
                 compose.onNodeWithContentDescription("结束时间 13:10").assertIsDisplayed()
@@ -200,7 +206,7 @@ class QuickCreateSessionsTest {
                 compose.onNodeWithContentDescription("完整模式").assertIsDisplayed()
                 // 主界面被挂件透明 Activity 覆盖时，其文本节点仍可能存在。
                 compose.onNodeWithText("日程标题").performClick().performTextInput("挂件草稿")
-                compose.onNodeWithContentDescription("个人日历").assertIsSelected()
+                compose.onNodeWithContentDescription("选择日历，个人日历").assertIsDisplayed()
                 compose.onNodeWithText("全天").performClick()
                 compose.onNodeWithText("2天").performClick()
                 compose.onNodeWithText("12月2日 – 12月3日").assertIsDisplayed()
@@ -288,35 +294,46 @@ class QuickCreateSessionsTest {
                     compose.waitForIdle()
                     val title = compose.onNodeWithContentDescription("日程标题").assertIsDisplayed().getUnclippedBoundsInRoot()
                     val toggle = compose.onNodeWithText("全天").assertHeightIsAtLeast(48.dp).getUnclippedBoundsInRoot()
-                    val time = compose.onNodeWithText("→", substring = true).getUnclippedBoundsInRoot()
+                    val time = compose.onNodeWithContentDescription("开始时间", substring = true).assertIsDisplayed().getUnclippedBoundsInRoot()
                     val keyOne = compose.onNode(hasTextExactly("1")).getUnclippedBoundsInRoot()
-                    // 竖屏拨盘态：「全天」在左列「时长」之下（与拨盘同列、不与按键重叠），时间预览在它上方。
+                    // 竖屏拨盘态：左列依次是「开始 / 全天 / 提醒」（与拨盘同列、不与按键重叠），时间预览在上方，
+                    // 日历下拉在时间行右端。
                     val start = compose.onNodeWithContentDescription("开始日期，", substring = true).getUnclippedBoundsInRoot()
-                    val duration = compose.onNodeWithContentDescription("时长，", substring = true).getUnclippedBoundsInRoot()
+                    val reminder = compose.onNodeWithContentDescription("提醒，", substring = true).getUnclippedBoundsInRoot()
+                    val calendar = compose.onNodeWithContentDescription("选择日历，", substring = true).assertIsDisplayed().getUnclippedBoundsInRoot()
                     assertTrue(title.bottom <= time.top)
                     assertTrue("$time / $start", time.bottom <= start.top)
-                    assertTrue("$start / $duration", start.bottom <= duration.top)
-                    assertTrue("$duration / $toggle", duration.bottom <= toggle.top)
-                    assertTrue("$toggle / $keyOne", toggle.right <= keyOne.left)
-                    assertTrue("$start / $keyOne", start.right <= keyOne.left)
+                    assertTrue("$start / $toggle", start.bottom <= toggle.top)
+                    assertTrue("$toggle / $reminder", toggle.bottom <= reminder.top)
+                    // 「提醒」是左列第三块：与拨盘第三行（7 / 8 / 9）同行同高，且不与按键重叠。
+                    val keySeven = compose.onNode(hasTextExactly("7")).getUnclippedBoundsInRoot()
+                    assertTrue("$reminder / $keySeven", reminder.right <= keyOne.left &&
+                        abs((reminder.top - keySeven.top).value) <= 1f && abs((reminder.bottom - reminder.top - (keySeven.bottom - keySeven.top)).value) <= 1f)
+                    // 日历下拉在时间行右端：与开始时间同一行（竖向中心落在彼此的高度范围内）。
+                    val timeCenter = (time.top + time.bottom) / 2
+                    val calendarCenter = (calendar.top + calendar.bottom) / 2
+                    assertTrue("$time / $calendar", time.right <= calendar.left &&
+                        timeCenter in calendar.top..calendar.bottom && calendarCenter in time.top..time.bottom)
                     assertEquals(1, compose.onAllNodesWithText("全天").fetchSemanticsNodes().size)
+                    // 不论几本日历都是下拉，锚点显示当前日历名。
                     when (count) {
                         0 -> {
                             compose.onNodeWithText("当前没有可编辑的日历").assertIsDisplayed()
                             compose.onNodeWithText("保存日程").assertIsNotEnabled()
                             compose.onNodeWithContentDescription("完整模式").assertIsDisplayed()
+                            compose.onNodeWithContentDescription("选择日历，选择日历").assertIsDisplayed()
                         }
                         4 -> {
                             compose.onNodeWithContentDescription("选择日历，工作").performClick()
-                            compose.onNodeWithText("工作").assertIsSelected()
                             compose.onNodeWithText(names.last()).performClick()
                             compose.onNodeWithContentDescription("选择日历，${names.last()}").assertIsDisplayed()
                         }
                         else -> {
-                            val first = compose.onNodeWithContentDescription("工作").assertIsSelected().getUnclippedBoundsInRoot()
-                            assertTrue(title.right <= first.left)
-                            assertTrue((first.top + first.bottom) / 2 in title.top..title.bottom)
-                            names.take(count).forEach { compose.onNodeWithContentDescription(it).assertIsDisplayed() }
+                            compose.onNodeWithContentDescription("选择日历，工作").assertIsDisplayed().performClick()
+                            names.take(count).forEach { compose.onNodeWithText(it).assertIsDisplayed() }
+                            val target = names[count - 1]
+                            compose.onNodeWithText(target).performClick()
+                            compose.onNodeWithContentDescription("选择日历，$target").assertIsDisplayed()
                         }
                     }
                 }
@@ -347,21 +364,22 @@ class QuickCreateSessionsTest {
                         }
                     }
                 }
-                val title = compose.onNodeWithContentDescription("日程标题").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
-                for (name in names) {
-                    val chip = compose.onNodeWithContentDescription(name).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
-                    assertTrue(title.bottom <= chip.top)
-                    assertTrue(chip.right <= title.right)
-                }
-                compose.onNodeWithContentDescription(names.last()).performClick().assertIsSelected()
+                val title = compose.onNodeWithContentDescription("日程标题").assertIsDisplayed().getUnclippedBoundsInRoot()
+                // 日历改为下拉，锚点在时间行右端、标题下方；长名称在菜单里完整显示。
+                val anchorNode = compose.onNodeWithContentDescription("选择日历，", substring = true).assertIsDisplayed()
+                assertTrue("$title / $anchorNode", title.bottom <= anchorNode.getUnclippedBoundsInRoot().top)
+                anchorNode.performClick()
+                for (name in names) compose.onNodeWithText(name).assertIsDisplayed()
+                compose.onNodeWithText(names.last()).performClick()
+                compose.onNodeWithContentDescription("选择日历，${names.last()}").assertIsDisplayed()
                 compose.onNodeWithText("全天").assertHeightIsAtLeast(48.dp)
                 for (digit in "0123456789") {
                     compose.onNode(hasTextExactly(digit.toString())).assertIsDisplayed().assertHeightIsAtLeast(48.dp)
                 }
                 compose.onNodeWithContentDescription("开始日期，12月31日").assertIsDisplayed()
                 for (digit in "2330") compose.onNode(hasTextExactly(digit.toString())).performClick()
-                val start = compose.onNodeWithText("23:30", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
-                val end = compose.onNodeWithText("→ 次日 00:30", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+                val start = compose.onNodeWithContentDescription("开始时间 23:30").fetchSemanticsNode().boundsInRoot
+                val end = compose.onNodeWithContentDescription("结束时间 次日 00:30").fetchSemanticsNode().boundsInRoot
                 // 「全天」移到左列后时间预览占满整行：两倍字号下开始与结束时间同行排开（放不下时才上下堆叠），两者不重叠。
                 assertTrue("开始 $start，结束 $end", start.right <= end.left || start.bottom <= end.top)
                 compose.onNodeWithText("全天").performClick()
@@ -370,7 +388,7 @@ class QuickCreateSessionsTest {
                 compose.onNodeWithText("${date.year}年12月31日 – ${date.year + 1}年1月1日").assertIsDisplayed()
                 compose.onNodeWithText("全天").performClick()
                 compose.onNodeWithText("23:30").assertIsDisplayed()
-                compose.onNodeWithText("→ 次日 00:30").assertIsDisplayed()
+                compose.onNodeWithContentDescription("结束时间 次日 00:30").assertIsDisplayed()
                 compose.onNodeWithText("保存日程").assertIsDisplayed()
             }
         }
@@ -420,7 +438,7 @@ class QuickCreateSessionsTest {
             scenario.recreate()
             assertPresetKeypad(date, "07:3")
             title.assertTextContains("预填深链草稿")
-            compose.onNodeWithText("→ 待补全").assertIsDisplayed()
+            compose.onNodeWithContentDescription("结束时间 待补全").assertIsDisplayed()
             compose.onNodeWithText("全天").performClick()
             compose.onNodeWithText("2天").performClick()
             scenario.recreate()

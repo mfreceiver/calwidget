@@ -56,7 +56,10 @@ class QuickCreateStateTest {
         assertEquals(LocalTime.of(9, 30), complete.time)
         assertEquals(LocalTime.of(10, 30), complete.endDateTime.toLocalTime())
 
-        val backspace = complete.withKeypadInput(complete.timeParser.onBackspace())
+        // 输完开始时间后焦点在结束时间：第一次退格先回到开始时间，再退格才删开始时间的末位。
+        val backToStart = complete.withKeypadInput(complete.activeParser.onBackspace())
+        assertFalse(backToStart.editingEnd)
+        val backspace = backToStart.withKeypadInput(backToStart.timeParser.onBackspace())
         assertEquals(LocalTime.of(9, 30), backspace.time)
         assertEquals("09:3", backspace.timeParser.displayText)
         val cleared = backspace.withKeypadInput(backspace.timeParser.onClear())
@@ -84,7 +87,7 @@ class QuickCreateStateTest {
 
     @Test
     fun blankTitleHandoffRetainsTimeEntryAndNextDayEnd() {
-        val state = QuickCreateUiState.initial(date, prefilled).copy(duration = QuickDurationOption.HOUR_1_5)
+        val state = QuickCreateUiState.initial(date, prefilled).copy(defaultDuration = QuickDurationOption.HOUR_1_5)
         val parser = listOf(2, 3, 3, 0).fold(state.timeParser) { input, digit -> input.onDigit(digit) }
         val pending = requireNotNull(state.withKeypadInput(parser).handoff("session"))
 
@@ -112,10 +115,10 @@ class QuickCreateStateTest {
 
     @Test
     fun allDayRoundTripKeepsTimedDurationAndPartialInput() {
-        val initial = QuickCreateUiState.initial(date, prefilled).copy(duration = QuickDurationOption.MIN_45)
+        val initial = QuickCreateUiState.initial(date, prefilled).copy(defaultDuration = QuickDurationOption.MIN_45)
         val partial = initial.withKeypadInput(initial.timeParser.onDigit(9).onDigit(3))
         val timed = partial.copy(allDay = true, allDayDuration = AllDayDurationOption.DAY_2).copy(allDay = false)
-        assertEquals(QuickDurationOption.MIN_45, timed.duration)
+        assertEquals(QuickDurationOption.MIN_45, timed.defaultDuration)
         assertEquals("093", timed.timeParser.buffer)
         assertEquals(AllDayDurationOption.DAY_2, timed.allDayDuration)
     }
@@ -129,7 +132,10 @@ class QuickCreateStateTest {
         assertEquals("073", partial.timeParser.buffer)
         val complete = partial.withKeypadInput(partial.timeParser.onDigit(0))
         assertEquals(LocalTime.of(7, 30), complete.handoff("session")?.startTime)
-        val backspace = complete.withKeypadInput(complete.timeParser.onBackspace())
+        // 开始时间输完后焦点在结束时间：第一次退格先回到开始时间，再退格才删开始时间的末位。
+        val backToStart = complete.withKeypadInput(complete.activeParser.onBackspace())
+        assertFalse(backToStart.editingEnd)
+        val backspace = backToStart.withKeypadInput(backToStart.timeParser.onBackspace())
         assertNull(backspace.handoff("session"))
         assertEquals("073", backspace.timeParser.buffer)
         val empty = (1..3).fold(backspace) { state, _ -> state.withKeypadInput(state.timeParser.onBackspace()) }

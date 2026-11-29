@@ -106,7 +106,7 @@ class QuickCreateCompactLayoutTest {
                 }
                 inSheet(hasTextExactly("全天")).assertIsDisplayed().inside(visible)
                 inSheet(hasContentDescription("开始日期，", substring = true)).assertIsDisplayed().inside(visible)
-                inSheet(hasContentDescription("时长，", substring = true)).assertIsDisplayed().inside(visible)
+                inSheet(hasContentDescription("提醒，", substring = true)).assertIsDisplayed().inside(visible)
 
                 val keyOne = key("1").assertHeightIsAtLeast(44.dp).inside(visible)
                 for (digit in listOf("2", "3", "4", "5", "6", "7", "8", "9", "0")) {
@@ -288,7 +288,7 @@ class QuickCreateCompactLayoutTest {
                 for (digit in listOf("2", "3", "4", "5", "6", "7", "8", "9", "0")) key(digit).insideHorizontally(visible)
                 inSheet(hasContentDescription("退格")).insideHorizontally(visible)
                 inSheet(hasContentDescription("开始日期，", substring = true)).insideHorizontally(visible)
-                inSheet(hasContentDescription("时长，", substring = true)).insideHorizontally(visible)
+                inSheet(hasContentDescription("提醒，", substring = true)).insideHorizontally(visible)
                 val save = inSheet(hasTextExactly("保存日程")).insideHorizontally(visible)
                 assertTrue("保存按钮不应与拨盘重叠：$save vs $keyOne", save.right <= keyOne.left)
 

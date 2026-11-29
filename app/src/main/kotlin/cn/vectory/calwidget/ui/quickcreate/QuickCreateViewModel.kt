@@ -33,43 +33,98 @@ import java.time.ZoneId
 import kotlinx.coroutines.CancellationException
 import java.time.ZonedDateTime
 
+/** 结束时间不晚于开始时间时的提示。 */
+internal const val END_ORDER_MESSAGE = "结束时间须晚于开始时间"
+
 data class QuickCreateUiState(
     val loading: Boolean = true,
     val title: String = "",
     val allDay: Boolean = false,
     val date: LocalDate,
     val time: LocalTime,
-    val duration: QuickDurationOption,
+    val timeParser: QuickTimeInputParser = QuickTimeInputParser(time),
+    /** 结束时间输入：开始时间输完后按默认时长预填，输入焦点自动跳到这里。 */
+    val endParser: QuickTimeInputParser = QuickTimeInputParser(time.plusHours(1)),
+    /** 拨盘正在编辑结束时间（否则编辑开始时间）。 */
+    val editingEnd: Boolean = false,
     val allDayDuration: AllDayDurationOption,
+    /** 提醒（null = 不提醒）：默认取自设置，切换全天时换成对应默认值。 */
+    val reminder: ReminderSpec? = null,
     val calendars: List<Calendar> = emptyList(),
     val selectedCalendarId: String? = null,
-    val timeParser: QuickTimeInputParser = QuickTimeInputParser(time),
     val keypadActive: Boolean = true,
     val error: String? = null,
     val errorSeq: Int = 0,
     val saving: Boolean = false,
     val defaultTimedReminderMinutes: Int? = ReminderOptions.DEFAULT_TIMED_MINUTES,
     val defaultAllDayReminder: ReminderSpec? = null,
+    /** 开始时间输完后用来预填结束时间的默认时长。 */
+    val defaultDuration: QuickDurationOption = QuickDurationOption.DEFAULT,
 ) {
     val candidates: List<Calendar> get() = calendars
     val selectedCalendar: Calendar? get() = candidates.firstOrNull { it.id == selectedCalendarId }
     val canSave: Boolean get() = !loading && !saving && selectedCalendar != null
     val startDateTime get() = date.atTime(time).atZone(ZoneId.systemDefault())
-    val endDateTime get() = startDateTime.plus(duration.duration)
+    /** 已确认的结束时间（未输完时取预填值）。 */
+    val endTime: LocalTime get() = (endParser.confirm() as? QuickTimeInputParser.Confirm.Ok)?.time ?: time.plusHours(1)
+    /** 结束不晚于开始视为跨到次日（与此前按时长推算的结果一致）。 */
+    val endDateTime get() = (if (!endTime.isAfter(time)) date.plusDays(1) else date).atTime(endTime).atZone(ZoneId.systemDefault())
+    /** 拨盘当前编辑的字段。 */
+    val activeParser: QuickTimeInputParser get() = if (editingEnd) endParser else timeParser
+
+    /** 保存 / 扩展前的校验：返回错误文案，null 表示通过。 */
+    fun validationError(): String? {
+        if (allDay) return null
+        if (timeParser.confirm() !is QuickTimeInputParser.Confirm.Ok) return QuickTimeInputParser.INCOMPLETE_MESSAGE
+        if (endParser.confirm() !is QuickTimeInputParser.Confirm.Ok) return QuickTimeInputParser.INCOMPLETE_MESSAGE
+        if (endTime == time) return END_ORDER_MESSAGE
+        return null
+    }
+
+    /** 校验通过时返回已确认起止时间的状态，否则 null。 */
+    internal fun confirmedInput(): QuickCreateUiState? {
+        if (validationError() != null) return null
+        if (allDay) return this
+        val start = (timeParser.confirm() as QuickTimeInputParser.Confirm.Ok).time
+        return copy(time = start, endParser = endParser.copy(prefilled = endTime))
+    }
+
+    /**
+     * 拨盘输入作用于当前字段（开始或结束）。开始时间输满 4 位成为合法时间后，结束时间按默认时长预填、焦点跳到结束时间；
+     * 在结束时间上按退格而没有可删的数字时退回开始时间（开始时间恢复为可逐位删除的状态）。
+     */
     fun withKeypadInput(next: QuickTimeInputParser): QuickCreateUiState {
-        if (next == timeParser) return this
+        if (next == activeParser) {
+            return if (editingEnd) copy(
+                editingEnd = false,
+                timeParser = QuickTimeInputParser(timeParser.prefilled, digitsOf(time), editing = true),
+                error = error.takeIf { it != END_ORDER_MESSAGE },
+            ) else this
+        }
+        if (editingEnd) {
+            return copy(
+                endParser = next,
+                error = error.takeIf { it == QuickTimeInputParser.INCOMPLETE_MESSAGE && next.confirm() !is QuickTimeInputParser.Confirm.Ok },
+            )
+        }
         val confirmed = next.confirm() as? QuickTimeInputParser.Confirm.Ok
-        return copy(
+        val updated = copy(
             timeParser = next,
             time = confirmed?.time ?: time,
             error = error.takeIf { it == QuickTimeInputParser.INCOMPLETE_MESSAGE && confirmed == null },
         )
-    }
-
-    internal fun confirmedInput(): QuickCreateUiState? {
-        if (allDay) return this
-        val confirmed = timeParser.confirm() as? QuickTimeInputParser.Confirm.Ok ?: return null
-        return copy(time = confirmed.time)
+        // 开始时间变了：用户没有亲手输过结束时间时，结束时间按默认时长重新预填；输完（4 位）才把焦点跳到结束时间。
+        // 开始时间被删成不完整时，自动预填的结束时间随之失效（显示「待补全」），用户亲手输入过的结束时间保持不变。
+        // 「亲手输过」以缓冲里有无数字为准：待补全态的结束时间虽处于编辑态，但缓冲为空。
+        val keepEnd = endParser.editing && endParser.buffer.isNotEmpty()
+        return when {
+            confirmed != null && !keepEnd -> updated.copy(
+                endParser = QuickTimeInputParser(confirmed.time.plus(defaultDuration.duration)),
+                editingEnd = next.editing,
+            )
+            confirmed == null && !keepEnd -> updated.copy(endParser = QuickTimeInputParser(endParser.prefilled, "", editing = true))
+            else -> updated
+        }
     }
 
     internal fun handoff(sessionId: String): DraftHandoff.Pending? = confirmedInput()?.let { input ->
@@ -86,11 +141,14 @@ data class QuickCreateUiState(
     }
 
     companion object {
-        internal fun initial(date: LocalDate, time: LocalTime): QuickCreateUiState =
+        private fun digitsOf(time: LocalTime) = String.format(java.util.Locale.ROOT, "%02d%02d", time.hour, time.minute)
+
+        internal fun initial(date: LocalDate, time: LocalTime, defaultDuration: QuickDurationOption = QuickDurationOption.DEFAULT) =
             QuickCreateUiState(
                 date = date,
                 time = time,
-                duration = QuickDurationOption.DEFAULT,
+                defaultDuration = defaultDuration,
+                endParser = QuickTimeInputParser(time.plus(defaultDuration.duration)),
                 allDayDuration = AllDayDurationOption.DEFAULT,
             )
     }
@@ -113,7 +171,7 @@ internal class QuickCreateViewModel(
     private val calendarArg = request.calendarId
 
     private val _state = MutableStateFlow(
-        QuickCreateUiState.initial(LocalDate.now(zone), QuickCreateDefaults.AFTER_HOURS_START),
+        QuickCreateUiState.initial(LocalDate.now(zone), QuickCreateDefaults.AFTER_HOURS_START, QuickDurationOption.DEFAULT),
     )
     val state: StateFlow<QuickCreateUiState> = _state.asStateFlow()
     val saved = MutableStateFlow<String?>(null)
@@ -141,7 +199,14 @@ internal class QuickCreateViewModel(
                     time = restoredTime,
                     timeParser = QuickTimeInputParser(prefilled, restored?.getString("digits").orEmpty(), restored?.getBoolean("editing") == true),
                     allDay = restored?.getBoolean("allDay") == true,
-                    duration = QuickDurationOption.entries.firstOrNull { it.name == restored?.getString("duration") } ?: prefs.defaultDuration,
+                    endParser = QuickTimeInputParser(
+                        restored?.getString("endPrefilled")?.let(LocalTime::parse) ?: start.toLocalTime().plus(prefs.defaultDuration.duration),
+                        restored?.getString("endDigits").orEmpty(), restored?.getBoolean("endEditing") == true,
+                    ),
+                    editingEnd = restored?.getBoolean("editingEnd") == true,
+                    defaultDuration = prefs.defaultDuration,
+                    reminder = restored?.getString("reminder")?.let { parseReminder(it) }
+                        ?: if (restored?.getBoolean("allDay") == true) prefs.allDayReminder else prefs.timedReminderMinutes?.let { ReminderSpec.BeforeStart(it) },
                     allDayDuration = AllDayDurationOption.entries.firstOrNull { it.name == restored?.getString("allDayDuration") } ?: prefs.defaultAllDayDuration,
                     keypadActive = true,
                     calendars = editable,
@@ -154,15 +219,28 @@ internal class QuickCreateViewModel(
     }
 
     fun onTitleChange(value: String) = updateDraft { if (it.title == value) it else it.copy(title = value, error = it.timeError) }
-    fun onAllDayChange(value: Boolean) = updateDraft { if (it.allDay == value) it else it.copy(allDay = value, error = null) }
+    /** 切换全天：提醒换成对应默认值（定时 → 提前 N 分钟，全天 → 当天 09:00 / 前一天 21:00 / 不提醒）。 */
+    fun onAllDayChange(value: Boolean) = updateDraft {
+        if (it.allDay == value) it else it.copy(
+            allDay = value, error = null,
+            reminder = if (value) it.defaultAllDayReminder else it.defaultTimedReminderMinutes?.let { m -> ReminderSpec.BeforeStart(m) },
+        )
+    }
+    fun onReminderChange(value: ReminderSpec?) = updateDraft { if (it.reminder == value) it else it.copy(reminder = value) }
+    /** 点时间预览的结束时间：拨盘改为编辑结束时间。 */
+    fun onEditEnd() = setKeypadActive(active = true, editingEnd = true)
+    /** 点时间预览的开始时间：拨盘改为编辑开始时间。 */
+    fun onEditStart() = setKeypadActive(active = true, editingEnd = false)
+
     fun onDateChange(value: LocalDate) = updateDraft { if (it.date == value) it else it.copy(date = value, error = it.timeError) }
-    fun onDurationChange(value: QuickDurationOption) = updateDraft { it.copy(duration = value) }
     fun onAllDayDurationChange(value: AllDayDurationOption) = updateDraft { it.copy(allDayDuration = value) }
     fun onCalendarChange(id: String) = updateDraft { if (it.selectedCalendarId == id) it else it.copy(selectedCalendarId = id, error = it.timeError) }
 
     private val QuickCreateUiState.timeError get() = error.takeIf { it == QuickTimeInputParser.INCOMPLETE_MESSAGE }
 
-    fun setKeypadActive(active: Boolean) = updateDraft { it.copy(keypadActive = active) }
+    fun setKeypadActive(active: Boolean, editingEnd: Boolean? = null) = updateDraft {
+        it.copy(keypadActive = active, editingEnd = editingEnd ?: it.editingEnd)
+    }
     fun onKeypadChange(next: QuickTimeInputParser) = updateDraft { it.withKeypadInput(next) }
 
     private fun updateDraft(transform: (QuickCreateUiState) -> QuickCreateUiState) {
@@ -175,10 +253,12 @@ internal class QuickCreateViewModel(
     private fun storeDraft(state: QuickCreateUiState) {
         savedStateHandle[QuickCreateHost.DRAFT] = bundleOf(
             "title" to state.title, "allDay" to state.allDay, "date" to state.date.toString(),
-            "time" to state.time.toString(), "duration" to state.duration.name, "allDayDuration" to state.allDayDuration.name,
+            "time" to state.time.toString(), "allDayDuration" to state.allDayDuration.name,
             "calendar" to state.selectedCalendarId, "prefilled" to state.timeParser.prefilled.toString(),
             "digits" to state.timeParser.buffer, "editing" to state.timeParser.editing,
-            "error" to state.error,
+            "endPrefilled" to state.endParser.prefilled.toString(), "endDigits" to state.endParser.buffer,
+            "endEditing" to state.endParser.editing, "editingEnd" to state.editingEnd,
+            "reminder" to state.reminder?.let(::formatReminder), "error" to state.error,
         )
         _state.value = state
     }
@@ -189,13 +269,13 @@ internal class QuickCreateViewModel(
         } else {
             EventTiming.Timed(s.startDateTime.toInstant(), s.endDateTime.toInstant())
         }
-        val reminder: ReminderSpec? = if (s.allDay) s.defaultAllDayReminder else s.defaultTimedReminderMinutes?.let { ReminderSpec.BeforeStart(it) }
-        return EventDraft(summary = summary, timing = timing, reminders = reminder?.let { listOf(it) } ?: emptyList())
+        return EventDraft(summary = summary, timing = timing, reminders = s.reminder?.let { listOf(it) } ?: emptyList())
     }
 
     fun save() {
         val s = _state.value
         if (s.loading || s.saving || saved.value != null) return
+        s.validationError()?.let { return showError(it) }
         val confirmed = s.confirmedInput() ?: return showError(QuickTimeInputParser.INCOMPLETE_MESSAGE)
         val summary = s.title.trim()
         if (summary.isBlank()) return showError("请输入标题")
@@ -228,6 +308,7 @@ internal class QuickCreateViewModel(
     fun switchToFullMode(): DraftHandoff.Pending? {
         val s = _state.value
         if (s.loading || s.saving || saved.value != null) return null
+        s.validationError()?.let { showError(it); return null }
         return s.handoff(sessionId) ?: run {
             showError(QuickTimeInputParser.INCOMPLETE_MESSAGE)
             null
@@ -247,4 +328,25 @@ internal fun quickCreateStart(now: ZonedDateTime, date: LocalDate, time: LocalTi
     if (time != null) return QuickCreateDefaults.fromCell(date, time, now.zone)
     val computed = QuickCreateDefaults.nextStartTime(now)
     return if (date == now.toLocalDate()) computed else date.atTime(computed.toLocalTime()).atZone(now.zone)
+}
+
+/** 草稿里的提醒编码：`none` / `before:N` / `allday:offset:HH:mm`。 */
+internal fun formatReminder(spec: ReminderSpec?): String = when (spec) {
+    null -> "none"
+    is ReminderSpec.BeforeStart -> "before:${spec.minutes}"
+    is ReminderSpec.AllDayAt -> "allday:${spec.dayOffset}:%02d%02d".format(spec.time.hour, spec.time.minute)
+}
+
+internal fun parseReminder(text: String): ReminderSpec? {
+    val parts = text.split(':')
+    return when (parts.first()) {
+        "none" -> null
+        "before" -> parts.getOrNull(1)?.toIntOrNull()?.let { ReminderSpec.BeforeStart(it) }
+        "allday" -> {
+            val t = parts.getOrNull(2) ?: return null
+            if (t.length != 4) return null
+            ReminderSpec.AllDayAt(parts.getOrNull(1)?.toIntOrNull() ?: return null, LocalTime.of(t.substring(0, 2).toInt(), t.substring(2).toInt()))
+        }
+        else -> null
+    }
 }

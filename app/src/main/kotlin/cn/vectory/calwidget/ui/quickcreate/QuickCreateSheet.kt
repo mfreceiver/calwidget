@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -91,9 +92,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import cn.vectory.calwidget.core.domain.AllDayDurationOption
-import cn.vectory.calwidget.core.domain.QuickDurationOption
 import cn.vectory.calwidget.core.domain.QuickTimeInputParser
 import cn.vectory.calwidget.core.model.Calendar
+import cn.vectory.calwidget.core.model.ReminderOptions
+import cn.vectory.calwidget.core.model.ReminderSpec
 import cn.vectory.calwidget.ui.common.CalendarColors
 import cn.vectory.calwidget.ui.common.EventText
 import cn.vectory.calwidget.ui.editor.DraftHandoff
@@ -292,11 +294,9 @@ private fun RegularSheetBody(
                     .padding(horizontal = 12.dp, vertical = 4.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                TitleCalendarRow(state, titleStyle, vm::onCalendarChange) { modifier ->
-                    TitleField(state, vm, titleStyle, titleFocus, canDismiss, onTitleFocused, onEditTime, modifier)
-                }
+                TitleField(state, vm, titleStyle, titleFocus, canDismiss, onTitleFocused, onEditTime, Modifier.fillMaxWidth(), outlined = true)
                 if (state.candidates.isEmpty()) QuickError("当前没有可编辑的日历")
-                TimeRow(state, vm, keypadVisible, Modifier.fillMaxWidth(), onEditTime, withToggle = false)
+                TimeRow(state, vm, keypadVisible, Modifier.fillMaxWidth(), onEditTime, withToggle = false, trailing = { CalendarDropdown(state, vm) })
                 if (keypadVisible) {
                     // 拨盘态的出错信息显示在左列「全天」之下（拨盘第四行的高度），与「开始 / 时长 / 全天」同列。
                     KeypadWorkspace(state, vm, listOfNotNull(state.visibleError()), onDatePicker = onShowDatePicker)
@@ -362,7 +362,7 @@ private fun CompactSheetBody(
                 if (keypadVisible) {
                     CompactKeypadWorkspace(state, vm, canDismiss, keyHeight, compactErrors, onShowDatePicker)
                 } else {
-                    FlowSettings(state, vm, allDayToggle = false, onDatePicker = onShowDatePicker)
+                    FlowSettings(state, vm, allDayToggle = false, inlineReminder = true, onDatePicker = onShowDatePicker)
                     compactErrors.forEach { QuickError(it, Modifier.fillMaxWidth()) }
                     SaveButton(state, vm, canDismiss, Modifier.fillMaxWidth())
                 }
@@ -389,6 +389,7 @@ private fun TitleField(
     onTitleFocused: (Boolean) -> Unit,
     onEditTime: () -> Unit,
     modifier: Modifier,
+    outlined: Boolean = false,
 ) {
     EditorTitleField(
         title = state.title,
@@ -398,6 +399,7 @@ private fun TitleField(
         keyboardActions = KeyboardActions(onNext = { onEditTime() }, onDone = { onEditTime() }),
         textStyle = titleStyle,
         enabled = canDismiss,
+        outlined = outlined,
     )
 }
 
@@ -408,11 +410,19 @@ private fun TimeRow(
     keypadVisible: Boolean,
     modifier: Modifier,
     onEditTime: () -> Unit,
-    /** 紧凑布局把「全天」开关放在时间行右端；竖屏布局把它放进左列「时长」之下，时间行只有预览。 */
+    /** 紧凑布局把「全天」开关放在时间行右端；竖屏布局把它放进左列，时间行右端放 [trailing]（日历下拉）。 */
     withToggle: Boolean = true,
+    trailing: (@Composable () -> Unit)? = null,
 ) {
     if (!withToggle) {
-        TimePreview(state, keypadVisible, modifier, onEditTime)
+        // 右端的日历下拉最多占行宽的 45%：日历名再长（或系统字号再大）也以省略号截断，保证左侧时间预览始终有可见宽度。
+        BoxWithConstraints(modifier) {
+            val trailingMax = maxWidth * 0.45f
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                TimePreview(state, vm, keypadVisible, Modifier.weight(1f), onEditTime)
+                Box(Modifier.widthIn(max = trailingMax)) { trailing?.invoke() }
+            }
+        }
         return
     }
     Row(
@@ -420,7 +430,7 @@ private fun TimeRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        TimePreview(state, keypadVisible, Modifier.weight(1f), onEditTime)
+        TimePreview(state, vm, keypadVisible, Modifier.weight(1f), onEditTime)
         AllDayToggle(state.allDay, vm::onAllDayChange)
     }
 }
@@ -501,8 +511,30 @@ private fun TitleCalendarRow(
 }
 
 @OptIn(ExperimentalLayoutApi::class)
+/** 时间行右端的日历下拉：不论几本日历都用下拉（竖屏布局）。 */
 @Composable
-private fun TimePreview(state: QuickCreateUiState, keypadVisible: Boolean, modifier: Modifier, onEdit: () -> Unit) {
+private fun CalendarDropdown(state: QuickCreateUiState, vm: QuickCreateViewModel) {
+    val selected = state.selectedCalendar
+    QuickMenu(
+        selected?.displayName ?: "选择日历", "选择日历",
+        leading = { selected?.let { CalendarDot(it) } },
+    ) { close ->
+        state.candidates.forEach { calendar ->
+            val isCurrent = calendar.id == selected?.id
+            DropdownMenuItem(
+                text = { Text(calendar.displayName) },
+                leadingIcon = { CalendarDot(calendar) },
+                trailingIcon = { if (isCurrent) Icon(Icons.Filled.Check, null) },
+                modifier = Modifier.semantics { this.selected = isCurrent },
+                onClick = { vm.onCalendarChange(calendar.id); close() },
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun TimePreview(state: QuickCreateUiState, vm: QuickCreateViewModel, keypadVisible: Boolean, modifier: Modifier, onEdit: () -> Unit) {
     if (state.allDay) {
         val end = state.date.plusDays(state.allDayDuration.days - 1)
         val summary = if (end == state.date) {
@@ -516,26 +548,42 @@ private fun TimePreview(state: QuickCreateUiState, keypadVisible: Boolean, modif
         Text(summary, modifier.padding(horizontal = 8.dp), style = style)
         return
     }
-    val end = state.endDateTime
-    val endTime = EventText.time(end.toLocalTime())
-    val endLabel = when {
-        state.timeParser.confirm() is QuickTimeInputParser.Confirm.Incomplete -> "待补全"
-        end.toLocalDate() == state.date -> endTime
-        end.toLocalDate() == state.date.plusDays(1) -> "次日 $endTime"
-        else -> "${EventText.monthDayInYear(end.toLocalDate(), state.date)} $endTime"
+    val endConfirm = state.endParser.confirm()
+    val endText = when (endConfirm) {
+        is QuickTimeInputParser.Confirm.Incomplete -> "待补全"
+        else -> state.endParser.displayText
     }
+    val nextDay = state.endDateTime.toLocalDate() == state.date.plusDays(1)
+    // 开始 → 结束：放得下时同行；行宽不足（大字号、日历下拉占了右端）时结束时间换到下一行，而不是被裁掉。
     FlowRow(
-        modifier.heightIn(min = 48.dp)
-            .clickable(role = Role.Button, onClickLabel = "输入开始时间", onClick = onEdit).padding(horizontal = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        itemVerticalAlignment = Alignment.CenterVertically,
+        modifier.heightIn(min = 48.dp).padding(horizontal = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        Text(
-            state.timeParser.displayText, fontSize = 28.sp, fontFamily = FontFamily.Monospace, softWrap = false,
-            color = if (keypadVisible) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-        )
-        Text("→ $endLabel", fontSize = 18.sp, softWrap = false)
+        TimeField(state.timeParser.displayText, active = keypadVisible && !state.editingEnd, "开始时间") {
+            onEdit(); vm.onEditStart()
+        }
+        Text("→", fontSize = 18.sp, softWrap = false)
+        TimeField(if (nextDay && endConfirm !is QuickTimeInputParser.Confirm.Incomplete) "次日 $endText" else endText,
+            active = keypadVisible && state.editingEnd, "结束时间", small = nextDay) {
+            onEdit(); vm.onEditEnd()
+        }
     }
+}
+
+/** 开始 / 结束时间：拨盘正在编辑的字段以主色和浅底标出。 */
+@Composable
+private fun TimeField(text: String, active: Boolean, label: String, small: Boolean = false, onClick: () -> Unit) {
+    val clickLabel = "输入$label"
+    Text(
+        text, fontSize = if (small) 18.sp else 28.sp, fontFamily = FontFamily.Monospace, softWrap = false,
+        color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (active) MaterialTheme.colorScheme.primary.copy(alpha = 0.12f) else Color.Transparent, RoundedCornerShape(8.dp))
+            .clickable(role = Role.Button, onClickLabel = clickLabel, onClick = onClick)
+            .padding(horizontal = 4.dp, vertical = 4.dp)
+            .semantics { contentDescription = "$label $text" },
+    )
 }
 
 /**
@@ -552,11 +600,11 @@ private fun KeypadWorkspace(
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Column(Modifier.weight(0.38f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             StartDateMenu(state, vm, onDatePicker, block = true)
-            DurationMenu(state, vm, block = true)
             AllDayBlock(state.allDay, vm::onAllDayChange)
+            ReminderMenu(state, vm, block = true)
             errors.forEach { QuickError(it, Modifier.padding(horizontal = 6.dp, vertical = 4.dp)) }
         }
-        EmbeddedTimeKeypad(state.timeParser, vm::onKeypadChange, Modifier.weight(0.62f), compact = true)
+        EmbeddedTimeKeypad(state.activeParser, vm::onKeypadChange, Modifier.weight(0.62f), compact = true)
     }
 }
 
@@ -581,14 +629,14 @@ private fun CompactKeypadWorkspace(
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(CompactSpacing)) {
                 StartDateMenu(state, vm, onDatePicker)
-                DurationMenu(state, vm)
+                ReminderMenu(state, vm)
                 errors.forEach { QuickError(it) }
             }
             SaveButton(state, vm, canDismiss, Modifier.fillMaxWidth().padding(top = CompactSpacing))
         }
         CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides keyHeight) {
             EmbeddedTimeKeypad(
-                state.timeParser, vm::onKeypadChange, Modifier.weight(0.62f),
+                state.activeParser, vm::onKeypadChange, Modifier.weight(0.62f),
                 compact = true, keyHeight = keyHeight, rowSpacing = CompactSpacing,
             )
         }
@@ -603,14 +651,46 @@ private fun StartDateMenu(state: QuickCreateUiState, vm: QuickCreateViewModel, o
     }
 }
 
+/** 提醒控件：定时事件为 不提醒 / 准时 / 提前 5、10、15、30、60 分钟，全天事件为 不提醒 / 当天 09:00 / 前一天 21:00。 */
 @Composable
-private fun DurationMenu(state: QuickCreateUiState, vm: QuickCreateViewModel, block: Boolean = false) {
-    QuickMenu(state.duration.label, "时长", caption = "时长", block = block) { close ->
-        QuickDurationOption.entries.forEach { option ->
-            DropdownMenuItem(text = { Text(option.label) }, onClick = { vm.onDurationChange(option); close() })
+private fun ReminderMenu(state: QuickCreateUiState, vm: QuickCreateViewModel, block: Boolean = false) {
+    val current = state.reminder
+    val label = reminderLabel(current, state.allDay)
+    QuickMenu(label, "提醒", caption = "提醒", block = block) { close ->
+        DropdownMenuItem(text = { Text("不提醒") }, onClick = { vm.onReminderChange(null); close() })
+        if (state.allDay) {
+            ALL_DAY_REMINDERS.forEach { spec ->
+                DropdownMenuItem(text = { Text(reminderLabel(spec, allDay = true)) }, onClick = { vm.onReminderChange(spec); close() })
+            }
+        } else {
+            ReminderOptions.TIMED_CHOICES_MINUTES.forEach { minutes ->
+                DropdownMenuItem(text = { Text(reminderLabel(ReminderSpec.BeforeStart(minutes), allDay = false)) }, onClick = {
+                    vm.onReminderChange(ReminderSpec.BeforeStart(minutes)); close()
+                })
+            }
         }
     }
 }
+
+private val ALL_DAY_REMINDERS = ReminderOptions.ALL_DAY_DEFAULT_CHOICES
+
+/** 提醒的简短文案（菜单锚点与选项共用）。 */
+internal fun reminderLabel(spec: ReminderSpec?, allDay: Boolean): String = when {
+    spec == null -> "不提醒"
+    allDay && spec is ReminderSpec.AllDayAt -> when {
+        spec.dayOffset == 0 -> "当天 ${spec.hourText()}"
+        spec.dayOffset == -1 -> "前一天 ${spec.hourText()}"
+        else -> "${if (spec.dayOffset < 0) "前" else "后"}${kotlin.math.abs(spec.dayOffset)} 天 ${spec.hourText()}"
+    }
+    spec is ReminderSpec.BeforeStart -> when {
+        spec.minutes == 0 -> "准时"
+        spec.minutes < 60 -> "提前 ${spec.minutes} 分"
+        else -> "提前 ${spec.minutes / 60} 小时"
+    }
+    else -> "不提醒"
+}
+
+private fun ReminderSpec.AllDayAt.hourText() = "%02d:%02d".format(time.hour, time.minute)
 
 /**
  * 非拨盘态（全天、标题输入中）的流式选项：开始 / 时长 两组胶囊；竖屏布局末尾再放一枚「全天」开关（与拨盘态左列顺序一致），
@@ -623,6 +703,8 @@ private fun FlowSettings(
     vm: QuickCreateViewModel,
     allDayToggle: Boolean = true,
     onDatePicker: () -> Unit,
+    /** 紧凑布局：高度有限，「提醒」并入最后一个流式行（放不下才换行），不单独占一行。 */
+    inlineReminder: Boolean = false,
 ) {
     val today = LocalDate.now()
     val dates = quickDates(today)
@@ -637,19 +719,17 @@ private fun FlowSettings(
             label = { Text(if (custom) EventText.monthDayInYear(state.date, today) else "选日期") },
             shape = CircleShape,
         )
+        if (inlineReminder && !state.allDay) ReminderMenu(state, vm)
     }
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
-        OptionCaption("时长")
-        if (state.allDay) {
+    if (state.allDay) {
+        // 定时事件的时长由结束时间决定（时间行可直接输入），只有全天事件在这里选天数。
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
+            OptionCaption("时长")
             AllDayDurationOption.entries.forEach { option ->
                 FilterChip(state.allDayDuration == option, { vm.onAllDayDurationChange(option) },
                     label = { Text("${option.days}天") }, shape = CircleShape)
             }
-        } else {
-            QuickDurationOption.entries.forEach { option ->
-                FilterChip(state.duration == option, { vm.onDurationChange(option) },
-                    label = { Text(option.label) }, shape = CircleShape)
-            }
+            if (inlineReminder) ReminderMenu(state, vm)
         }
     }
     if (allDayToggle) {
@@ -663,6 +743,7 @@ private fun FlowSettings(
             Switch(checked = state.allDay, onCheckedChange = null)
         }
     }
+    if (!inlineReminder) ReminderMenu(state, vm)
 }
 
 @Composable
@@ -826,7 +907,19 @@ internal fun EditorTitleField(
     keyboardActions: KeyboardActions = KeyboardActions.Default,
     textStyle: TextStyle = MaterialTheme.typography.headlineSmall,
     enabled: Boolean = true,
+    /** 带圆角描边的输入框（快捷创建）：提示这里需要输入。 */
+    outlined: Boolean = false,
 ) {
+    val focused = remember { mutableStateOf(false) }
+    val borderColor = if (focused.value) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
+    val box = if (outlined) {
+        Modifier
+            .onFocusChanged { focused.value = it.isFocused }
+            .border(1.dp, borderColor, RoundedCornerShape(12.dp))
+            .padding(horizontal = 10.dp, vertical = 2.dp)
+    } else {
+        Modifier
+    }
     TextField(
         value = title,
         onValueChange = onTitleChange,
@@ -834,7 +927,7 @@ internal fun EditorTitleField(
         singleLine = true,
         enabled = enabled,
         textStyle = textStyle,
-        modifier = modifier.semantics { contentDescription = "日程标题" },
+        modifier = modifier.then(box).semantics { contentDescription = "日程标题" },
         keyboardOptions = keyboardOptions,
         keyboardActions = keyboardActions,
         colors = TextFieldDefaults.colors(
