@@ -44,10 +44,8 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
@@ -59,7 +57,6 @@ import cn.vectory.calwidget.core.domain.DateWindow
 import cn.vectory.calwidget.core.domain.MonthGrid
 import cn.vectory.calwidget.core.domain.WeekBlock
 import cn.vectory.calwidget.core.domain.WeekFit
-import cn.vectory.calwidget.core.domain.allocateRowHeights
 import cn.vectory.calwidget.core.domain.fitWeekBlocks
 import cn.vectory.calwidget.core.ical.EventSchedule
 import cn.vectory.calwidget.ui.common.CalendarColors
@@ -90,18 +87,15 @@ private val CHIP_GAP = 2.dp
 private val OVERFLOW_HEIGHT = 16.dp
 private val HEADER_HEIGHT = 24.dp
 private val FAB_CLEARANCE = 72.dp
-/** 周行保底高度：放得下日期带和一条两行色块；没有日程的周也保留这一条的高度，不塌成细线。 */
-private val ROW_FLOOR = 64.dp
+/** 月视图色块固定显示的行数（名称优先，长名称省略，不撑高色块）。 */
 private const val CHIP_MAX_LINES = 2
-/** 一行模式下能放下「时间 + 标题」的最小列宽；更窄的列只显示时间。 */
-private val WIDE_COLUMN = 96.dp
 
 private val DayNumberStyle = TextStyle(fontSize = 14.sp, lineHeight = 18.sp, fontWeight = FontWeight.Medium, fontFeatureSettings = "tnum")
 private val LunarStyle = TextStyle(fontSize = 9.sp, lineHeight = 11.sp, fontFeatureSettings = "tnum")
 private val WeekNumberStyle = TextStyle(fontSize = 11.sp, lineHeight = 14.sp, fontWeight = FontWeight.Medium, fontFeatureSettings = "tnum")
 
-/** 一周行的排布结果（像素）：色块位置、各列隐藏数与行高。[singleLine] 为一行色块的紧凑模式（默认两行）。 */
-private class MonthRowPlan(val blocks: List<WeekBlock>, val fit: WeekFit, val height: Float, val singleLine: Boolean)
+/** 一周行的排布结果（像素）：色块位置、各列隐藏数与行高。[lines] 为色块的固定行数（默认两行；行太矮时降为一行）。 */
+private class MonthRowPlan(val blocks: List<WeekBlock>, val fit: WeekFit, val height: Float, val lines: Int)
 
 /** 月视图：横向翻月，每页一个月（周数槽 + 七列网格，色块直接显示日程），严格一屏、不纵向滚动。 */
 @Composable
@@ -194,22 +188,27 @@ internal fun MonthView(
     val blocksByWeek = remember(entries, weekStarts, zone) { weekStarts.map { CalendarProjection.weekBlocks(entries, it, zone) } }
     BoxWithConstraints(modifier) {
         val density = LocalDensity.current
-        val measurer = rememberTextMeasurer()
         val gutterPx = with(density) { GUTTER.toPx() }
         val bandPx = with(density) { BAND_HEIGHT.toPx() }
-        val padHPx = with(density) { CHIP_PAD_H.toPx() }
         val padVPx = with(density) { CHIP_PAD_V.toPx() }
         val gapPx = with(density) { CHIP_GAP.toPx() }
         val overflowPx = with(density) { OVERFLOW_HEIGHT.toPx() }
         val headerPx = with(density) { HEADER_HEIGHT.toPx() }
         val clearancePx = with(density) { FAB_CLEARANCE.toPx() }
-        val colWidth = (constraints.maxWidth - gutterPx) / 7f
-        // 严格一屏：网格恰好用完「可用高度 − 星期表头 − 悬浮按钮留白」，不滚动。周行保底高度不超过等分高度。
+        // 严格一屏：网格恰好用完「可用高度 − 星期表头 − 悬浮按钮留白」，不滚动；每周等高，与日程多少无关。
         val available = (constraints.maxHeight - headerPx - clearancePx).coerceAtLeast(0f)
-        val floor = min(with(density) { ROW_FLOOR.toPx() }, available / weeks.size)
-        val wide = colWidth >= with(density) { WIDE_COLUMN.toPx() }
-        val plan = remember(blocksByWeek, colWidth, density, zone, available, wide) {
-            planMonthRows(blocksByWeek, zone, measurer, colWidth, padHPx, padVPx, bandPx, gapPx, overflowPx, available, floor, wide)
+        // 色块高度固定为两行（名称优先，长名称省略不撑高）；行太矮、放不下「一条两行色块 + +N」时整月降为一行。
+        val linePx = with(density) { MonthChipStyle.lineHeight.toDp().toPx() }
+        val twoLinePx = linePx * CHIP_MAX_LINES + 2 * padVPx
+        val oneLinePx = linePx + 2 * padVPx
+        val plan = remember(blocksByWeek, available, twoLinePx, oneLinePx, bandPx, gapPx, overflowPx) {
+            val rowHeight = available / weeks.size
+            val chipArea = rowHeight - bandPx
+            val lines = if (chipArea >= twoLinePx + gapPx + overflowPx) CHIP_MAX_LINES else 1
+            val chipHeight = if (lines == CHIP_MAX_LINES) twoLinePx else oneLinePx
+            blocksByWeek.map { blocks ->
+                MonthRowPlan(blocks, fitWeekBlocks(blocks, List(blocks.size) { chipHeight }, chipArea, gapPx, overflowPx), rowHeight, lines)
+            }
         }
         Column(Modifier.fillMaxSize()) {
             WeekdayHeader(weekStarts.first().dayOfWeek)
@@ -218,8 +217,7 @@ internal fun MonthView(
                     weekStart = weekStarts[index],
                     plan = row,
                     rowHeight = with(density) { row.height.toDp() },
-                    singleLine = row.singleLine,
-                    wide = wide,
+                    lines = row.lines,
                     today = today,
                     selectedDate = selectedDate,
                     showLunar = showLunar,
@@ -232,55 +230,6 @@ internal fun MonthView(
             HorizontalDivider(thickness = 0.5.dp, color = CalWidgetColors.gridLine)
             // 悬浮按钮留白：各行高度按像素分配后在此吸收取整误差。
             Spacer(Modifier.weight(1f))
-        }
-    }
-}
-
-/**
- * 各周行的排布：先按两行色块预测量每行的需求高度并分配行高（见 [allocateRowHeights]）。默认用两行色块（时间 + 标题），放不下的日程
- * 折算成「+N」；只有两行色块连一个都放不下时，这一行才改用一行色块（[singleLine] 文案，见 [weekBlockText]）再排一次。
- */
-private fun planMonthRows(
-    blocksByWeek: List<List<WeekBlock>>,
-    zone: ZoneId,
-    measurer: androidx.compose.ui.text.TextMeasurer,
-    colWidth: Float,
-    padHPx: Float,
-    padVPx: Float,
-    bandPx: Float,
-    gapPx: Float,
-    overflowPx: Float,
-    available: Float,
-    floor: Float,
-    wide: Boolean,
-): List<MonthRowPlan> {
-    fun heights(lines: Int, singleLine: Boolean): List<List<Float>> = blocksByWeek.map { blocks ->
-        blocks.map { block ->
-            // 预测量的宽度比实际窄 1px：得到的高度只会偏大，不会出现放不下的行。
-            val textWidth = (block.span * colWidth - 2 * padHPx).roundToInt().minus(1).coerceAtLeast(1)
-            measurer.measure(
-                AnnotatedString(weekBlockText(block, zone, singleLine = singleLine)),
-                MonthChipStyle,
-                overflow = TextOverflow.Ellipsis,
-                maxLines = lines,
-                constraints = Constraints(maxWidth = textWidth),
-            ).size.height + 2 * padVPx
-        }
-    }
-    val twoLines = heights(CHIP_MAX_LINES, singleLine = false)
-    val oneLine = heights(1, singleLine = !wide)
-    val unbounded = Float.MAX_VALUE / 8
-    val needs = blocksByWeek.indices.map { i ->
-        bandPx + fitWeekBlocks(blocksByWeek[i], twoLines[i], unbounded, gapPx, overflowPx).chipAreaHeight
-    }
-    val allocated = allocateRowHeights(needs, available, floor)
-    return blocksByWeek.mapIndexed { i, blocks ->
-        val chipArea = allocated[i] - bandPx
-        val roomy = fitWeekBlocks(blocks, twoLines[i], chipArea, gapPx, overflowPx)
-        if (roomy.placed.isNotEmpty() || blocks.isEmpty()) {
-            MonthRowPlan(blocks, roomy, allocated[i], singleLine = false)
-        } else {
-            MonthRowPlan(blocks, fitWeekBlocks(blocks, oneLine[i], chipArea, gapPx, overflowPx), allocated[i], singleLine = true)
         }
     }
 }
@@ -308,8 +257,7 @@ private fun MonthWeekRow(
     weekStart: LocalDate,
     plan: MonthRowPlan,
     rowHeight: Dp,
-    singleLine: Boolean,
-    wide: Boolean,
+    lines: Int,
     today: LocalDate,
     selectedDate: LocalDate,
     showLunar: Boolean,
@@ -354,10 +302,10 @@ private fun MonthWeekRow(
             plan.fit.placed.forEach { placed ->
                 val block = placed.block
                 CompactEventBlock(
-                    text = weekBlockText(block, zone, singleLine = singleLine && !wide),
+                    text = monthChipText(block),
                     color = CalendarColors.parse(colorOf(block.item.event.calendarId)),
                     singleLine = false,
-                    maxLines = if (singleLine) 1 else CHIP_MAX_LINES,
+                    maxLines = lines,
                     onClick = { callbacks.onOpenDetail(block.item.event.id, block.item.occurrence.start.toEpochMilli()) },
                     description = chipDescription(block.entry, zone, calendarNameOf(block.item.event.calendarId)),
                 )

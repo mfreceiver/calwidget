@@ -270,40 +270,14 @@ class FitWeekBlocksTest {
     }
 }
 
-class AllocateRowHeightsTest {
+class EqualRowHeightsTest {
     @Test
-    fun `总需求不超出时不足底座的行取底座 剩余空间平分`() {
-        // 需求 60 / 40 / 100，底座 50：按 60 / 50 / 100 计，剩余 150 平分。
-        val heights = allocateRowHeights(listOf(60f, 40f, 100f), available = 360f, floor = 50f)
-        assertEquals(listOf(110f, 100f, 150f), heights.toList())
-        assertEquals(360f, heights.sum(), 0.01f)
-    }
-
-    @Test
-    fun `超出时需求小的行先按实际满足 其余按超出部分比例分享剩余`() {
-        // 需求 80 / 40 / 160 / 300，底座 50，可用 400：底座之外剩 200。40 的行取底座；80 的行超出 30，
-        // 余下三行都至少能分到 30（30×3 ≤ 200），按需满足（剩 170）；160 的行超出 110，110×2 > 170，停；
-        // 160 与 300 两行按超出部分 110:250 分享 170。
-        val heights = allocateRowHeights(listOf(80f, 40f, 160f, 300f), available = 400f, floor = 50f)
-        assertEquals(listOf(80f, 50f, 101.94f, 168.06f), heights.map { kotlin.math.round(it * 100) / 100 })
-        assertEquals(400f, heights.sum(), 0.01f)
-    }
-
-    @Test
-    fun `剩余空间连最小的超出需求都给不起时 所有忙行按比例分享`() {
-        // 需求 300 / 300 / 300 / 60，底座 50，可用 400：60 的行按需满足（用掉 10）；三个忙行各需超出 250，190 / 3 不够，
-        // 按比例各分 50 + 63.33。
-        val heights = allocateRowHeights(listOf(300f, 300f, 300f, 60f), available = 400f, floor = 50f)
-        assertEquals(60f, heights[3], 0.01f)
-        assertEquals(listOf(113.33f, 113.33f, 113.33f), heights.take(3).map { kotlin.math.round(it * 100) / 100 })
-        assertEquals(400f, heights.sum(), 0.01f)
-    }
-
-    @Test
-    fun `底座总和已超出时等分`() {
-        val heights = allocateRowHeights(listOf(200f, 200f), available = 80f, floor = 50f)
-        assertEquals(listOf(40f, 40f), heights.toList())
-        assertTrue(allocateRowHeights(emptyList(), 100f, 10f).isEmpty())
+    fun `每周等高且与日程数无关`() {
+        val heights = equalRowHeights(rows = 6, available = 690f)
+        assertEquals(List(6) { 115f }, heights.toList())
+        assertEquals(690f, heights.sum(), 0.01f)
+        assertEquals(4, equalRowHeights(4, 600f).size)
+        assertTrue(equalRowHeights(0, 100f).isEmpty())
     }
 }
 

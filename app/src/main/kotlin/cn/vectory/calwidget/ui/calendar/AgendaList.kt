@@ -85,6 +85,9 @@ internal sealed interface AgendaItem {
 
 private const val EDGE_ITEMS = 5
 
+/** 待定位的日期：[animate] 为 true 时用滚动过渡（「今」、外部跳转），否则直接落位（进入列表）。 */
+private class Pending(val date: LocalDate, val animate: Boolean)
+
 /** 组装列表条目：日期组头与行、定位日没有日程时的一行提示、两端「查看更早 / 更晚」入口；既没有日程也没有定位目标时只有一条空态。 */
 internal fun agendaItems(
     groups: List<AgendaGroup>,
@@ -148,19 +151,21 @@ internal fun AgendaList(
     }
     val listState = rememberLazyListState()
     // 待定位的日期：进入列表、「今」、外部跳转时记下，等窗口覆盖它且加载完成后滚到它的组头（或提示行）。
-    var pending by remember { mutableStateOf(state.agendaTarget) }
+    var pending by remember { mutableStateOf(state.agendaTarget?.let { Pending(it, animate = false) }) }
     LaunchedEffect(jump) {
         val date = jump ?: return@LaunchedEffect
         callbacks.onJumpTo(date)
-        pending = date
+        pending = Pending(date, animate = true)
         onJumpConsumed()
     }
     LaunchedEffect(pending, items, state.loading, window) {
-        val target = pending ?: return@LaunchedEffect
+        val request = pending ?: return@LaunchedEffect
+        val target = request.date
         if (state.loading || window == null || target !in window) return@LaunchedEffect
         val index = items.indexOfFirst { it.date >= target }
         if (index >= 0) {
-            listState.scrollToItem(index)
+            // 进入列表时直接落位；点「今」或外部跳转时滚动过渡过去。
+            if (request.animate) listState.animateScrollToItem(index) else listState.scrollToItem(index)
             pending = null
         }
     }

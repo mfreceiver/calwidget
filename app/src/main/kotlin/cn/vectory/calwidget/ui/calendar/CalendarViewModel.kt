@@ -445,10 +445,12 @@ class CalendarViewModel @Inject constructor(
 
     private fun reload(): Job {
         val s = _state.value
-        // 月：当月 1 日前后各留 7 天（网格含相邻月溢出格）；周：前一周到后一周（Pager 预组合相邻页）；列表：当前加载窗口。
+        // 月：前一个月到后一个月（Pager 预组合相邻页，横向滑动时相邻月直接有数据）；周：前两周到后三周（快速连滑也有数据）；
+        // 列表：当前加载窗口。
         val (start, end) = when (s.mode) {
-            CalendarViewMode.MONTH -> s.anchorDate.withDayOfMonth(1).minusDays(7) to s.anchorDate.withDayOfMonth(1).plusMonths(1).plusDays(7)
-            CalendarViewMode.WEEK -> s.anchorDate.minusDays(7) to s.anchorDate.plusDays(14)
+            CalendarViewMode.MONTH -> s.anchorDate.withDayOfMonth(1).minusMonths(1).minusDays(7) to
+                s.anchorDate.withDayOfMonth(1).plusMonths(2).plusDays(6)
+            CalendarViewMode.WEEK -> s.anchorDate.minusDays(14) to s.anchorDate.plusDays(21)
             CalendarViewMode.LIST -> s.agendaStart to s.agendaEnd
         }
         reloadJob?.cancel()

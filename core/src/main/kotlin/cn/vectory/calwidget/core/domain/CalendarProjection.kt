@@ -205,44 +205,10 @@ fun fitWeekBlocks(
 }
 
 /**
- * 把可用高度分给各周行（月视图严格一屏、不滚动），渐进填充：每行至少 [floor]；各行需求（已按底座取大）总和不超出 [available] 时，
- * 剩余空间平分给每一行；超出时，从需求最小的行起依次按实际需求满足——只要它和剩余各行都能至少分到同样多——
- * 直到某一行做不到为止；其余（需求更大的）行按「超出底座的需求」比例分享剩下的空间，放不下的日程由 [fitWeekBlocks] 折算成「+N」。
- * 返回的高度之和恰为 [available]（底座总和已超出时等分）。
+ * 把可用高度平均分给各周行（月视图严格一屏、不滚动）：每周高度相同，与日程多少无关，
+ * 放不下的日程由 [fitWeekBlocks] 折算成「+N」。各行之和恰为 [available]。
  */
-fun allocateRowHeights(needs: List<Float>, available: Float, floor: Float): FloatArray {
-    val count = needs.size
-    if (count == 0) return FloatArray(0)
-    val wanted = FloatArray(count) { maxOf(needs[it], floor) }
-    val total = wanted.sum()
-    if (total <= available) {
-        val extra = (available - total) / count
-        return FloatArray(count) { wanted[it] + extra }
-    }
-    val result = FloatArray(count) { floor }
-    var remaining = available - floor * count
-    if (remaining <= 0f) return FloatArray(count) { available / count }
-    val order = wanted.indices.sortedBy { wanted[it] }
-    var next = 0
-    while (next < order.size) {
-        val index = order[next]
-        val extra = wanted[index] - floor
-        val rowsLeft = order.size - next
-        if (extra * rowsLeft > remaining + 0.001f) break
-        result[index] = wanted[index]
-        remaining -= extra
-        next++
-    }
-    val rest = order.drop(next)
-    val deficitTotal = rest.sumOf { (wanted[it] - floor).toDouble() }
-    if (deficitTotal > 0.0) {
-        val scale = remaining / deficitTotal.toFloat()
-        rest.forEach { result[it] = floor + (wanted[it] - floor) * scale }
-    } else {
-        rest.forEach { result[it] = floor + remaining / rest.size }
-    }
-    return result
-}
+fun equalRowHeights(rows: Int, available: Float): FloatArray = FloatArray(rows) { available / rows }
 
 /** 按日分组后的清单（列表视图）。 */
 data class AgendaGroup(val date: LocalDate, val entries: List<DayEntry>)

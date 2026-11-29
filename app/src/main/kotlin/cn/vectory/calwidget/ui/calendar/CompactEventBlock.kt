@@ -66,18 +66,12 @@ internal fun blockText(item: EventSchedule.Scheduled, continued: Boolean, zone: 
 }
 
 /**
- * 周 / 月行色块文案。[singleLine] 为月视图的紧凑一行模式：窄列放不下「时间 + 标题」时，定时事件只显示时间、全天只显示标题
- * （延续段仍标「续」），不再带一个只剩省略号的标题。
+ * 月视图色块文案：优先显示事件名称（不带时间），跨周延续的段以「续·」开头。
+ * 色块高度固定为两行，长名称在这里省略，不会把色块撑高。
  */
-internal fun weekBlockText(block: WeekBlock, zone: ZoneId, singleLine: Boolean = false): String {
-    val item = block.item
-    if (!singleLine) return blockText(item, block.continuesBefore, zone)
-    val title = item.event.summary.ifBlank { "(无标题)" }
-    return when {
-        item.occurrence.allDay -> title
-        block.continuesBefore -> "续"
-        else -> EventText.time(item.occurrence.start, zone)
-    }
+internal fun monthChipText(block: WeekBlock): String {
+    val title = block.item.event.summary.ifBlank { "(无标题)" }
+    return if (block.continuesBefore) "续·$title" else title
 }
 
 /** 周视图按日列出的条目：定时事件在首个覆盖日之后的每一天都标「续」。 */

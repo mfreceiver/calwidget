@@ -50,20 +50,17 @@ class ChipTextTest {
     }
 
     @Test
-    fun `月视图一行模式在窄列只显示时间与全天标题`() {
-        val wide = scheduled("a", timed(at(2026, 11, 29, 9, 30), at(2026, 11, 29, 10, 0)), "会诊")
-        val entries = CalendarProjection.dayEntries(listOf(wide), DateWindow(LocalDate.of(2026, 11, 23), LocalDate.of(2026, 11, 29)), ZONE)
-        val block = CalendarProjection.weekBlocks(entries, LocalDate.of(2026, 11, 23), ZONE).single()
-        assertEquals("09:30 会诊", weekBlockText(block, ZONE, singleLine = false))
-        assertEquals("09:30", weekBlockText(block, ZONE, singleLine = true))
+    fun `月视图色块只显示名称 跨周延续段以续开头`() {
+        val meeting = scheduled("a", timed(at(2026, 11, 29, 9, 30), at(2026, 11, 29, 10, 0)), "周会")
+        val week = LocalDate.of(2026, 11, 23)
+        val entries = CalendarProjection.dayEntries(listOf(meeting), DateWindow(week, LocalDate.of(2026, 11, 29)), ZONE)
+        assertEquals("周会", monthChipText(CalendarProjection.weekBlocks(entries, week, ZONE).single()))
 
-        val holiday = scheduled("h", allDay(LocalDate.of(2026, 11, 30), 1), "休假")
-        val holidayBlock = CalendarProjection.weekBlocks(
-            CalendarProjection.dayEntries(listOf(holiday), DateWindow(LocalDate.of(2026, 11, 30), LocalDate.of(2026, 12, 6)), ZONE),
-            LocalDate.of(2026, 11, 30),
-            ZONE,
-        ).single()
-        assertEquals("休假", weekBlockText(holidayBlock, ZONE, singleLine = true))
+        // 出差 11-29 至 12-01：在下一周（11-30 起）的那一段不是实例的真实起点。
+        val trip = scheduled("t", allDay(LocalDate.of(2026, 11, 29), 3), "出差")
+        val nextWeek = LocalDate.of(2026, 11, 30)
+        val nextEntries = CalendarProjection.dayEntries(listOf(trip), DateWindow(nextWeek, LocalDate.of(2026, 12, 6)), ZONE)
+        assertEquals("续·出差", monthChipText(CalendarProjection.weekBlocks(nextEntries, nextWeek, ZONE).single()))
     }
 
     @Test

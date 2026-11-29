@@ -386,8 +386,9 @@ class CalendarInteractionsTest {
             AppGraph.events.create(calendarId, EventDraft("测试休假", EventTiming.AllDay(today.plusDays(1), today.plusDays(2))))
             ActivityScenario.launch(MainActivity::class.java).use {
                 val monthTag = "月历页-${YearMonth.from(today)}"
-                chip("08:00 今日会诊", monthTag).assertIsDisplayed()
-                chip("08:15 排期1", monthTag).assertIsDisplayed()
+                // 月视图色块名称优先（不带时间）。
+                chip("今日会诊", monthTag).assertIsDisplayed()
+                chip("排期1", monthTag).assertIsDisplayed()
                 chip("测试休假", monthTag).assertIsDisplayed()
                 // 月格放不下的日程折算成「+N」。
                 compose.onNode(hasTestTag("月溢出-$today")).assertIsDisplayed()
@@ -402,7 +403,7 @@ class CalendarInteractionsTest {
 
                 // 点色块进只读查看；返回后回到月视图。
                 cycleTo(CalendarViewMode.LIST, CalendarViewMode.MONTH)
-                chip("08:00 今日会诊", monthTag).performClick()
+                chip("今日会诊", monthTag).performClick()
                 compose.onNodeWithContentDescription("编辑").assertIsDisplayed()
                 instrumentation.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
                 compose.waitForIdle()
@@ -447,9 +448,8 @@ class CalendarInteractionsTest {
 
     @Test
     fun monthDropsToOneLineChipsWhenTheRowIsTooShort() {
-        // 高度受限（横屏、分屏）：六周各只分到保底的 64dp，色块区 44dp。一条日程的周放得下一条两行色块；
-        // 两条日程的周两行放不下（还得给「+N」留位），整行降为一行——窄列只显示时间，两条都放得下；
-        // 三条日程的周同样降为一行，第三条折算进「+N」。
+        // 高度受限（横屏、分屏）：每周等高（64dp，与日程数无关），色块区 44dp。放不下「一条两行色块 + +N」时
+        // 整月降为一行色块（仍是名称优先）；两条放得下，第三条折算进「+N」。
         val today = LocalDate.of(2026, 11, 29)
         val month = YearMonth.from(today)
         val weeks = MonthGrid.cells(month, DayOfWeek.MONDAY)
@@ -485,19 +485,18 @@ class CalendarInteractionsTest {
                 )
             }
         }
-        compose.onNodeWithText("09:00 会诊", substring = true).assertIsDisplayed()
+        // 一条日程的周：名称一行显示，没有「+N」。
+        compose.onNodeWithText("会诊").assertIsDisplayed()
         compose.onNodeWithTag("月溢出-$single").assertDoesNotExist()
-        // 两条日程：一行模式下都放得下，只显示时间。
-        compose.onNodeWithText("10:00").assertIsDisplayed()
-        compose.onNodeWithText("11:00").assertIsDisplayed()
+        // 两条日程：一行色块两条都放得下。
+        compose.onNodeWithText("排期一").assertIsDisplayed()
+        compose.onNodeWithText("排期二").assertIsDisplayed()
         compose.onNodeWithTag("月溢出-$pair").assertDoesNotExist()
-        // 三条日程：前两条之后放不下第三条，给「+N」留位后只剩第一条。
-        compose.onNodeWithText("13:00").assertIsDisplayed()
-        compose.onNodeWithText("14:00").assertDoesNotExist()
-        compose.onNodeWithText("15:00").assertDoesNotExist()
+        // 三条日程：放不下第三条（还要给「+N」留位），只剩第一条与「+N」。
+        compose.onNodeWithText("排期三").assertIsDisplayed()
+        compose.onNodeWithText("排期四").assertDoesNotExist()
+        compose.onNodeWithText("排期五").assertDoesNotExist()
         compose.onNodeWithTag("月溢出-$busy").assertIsDisplayed()
-        // 一行模式下窄列不再显示标题。
-        compose.onNode(hasText("排期", substring = true)).assertDoesNotExist()
     }
 
     private fun timed(calendarId: String, summary: String, date: LocalDate, hour: Int, minute: Int) {
