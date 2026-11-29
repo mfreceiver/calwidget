@@ -9,6 +9,12 @@
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-11-29
+
+### Fixed
+
+- **日历颜色解析**：全应用统一为 `#RRGGBB` / `#AARRGGBB` 一种约定。此前设置页把 8 位色值按 CalDAV 的 `RRGGBBAA` 解释，而月 / 周网格、提醒通知与桌面挂件按 Android 的 `AARRGGBB` 解释，远端带透明度的颜色会在两处显示成不同颜色；现在远端 `calendar-color` 在发现时归一化为不透明 `#RRGGBB`，所有读取共用同一规则。
+
 ## [0.5.1] - 2026-11-29
 
 ### Changed
