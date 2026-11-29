@@ -62,7 +62,9 @@ class QuickCreateEndTimeTest {
         // 切换全天时的默认值替换在 ViewModel.onAllDayChange 里（依赖仓库，仪器化用例覆盖）；这里覆盖文案与草稿编码。
         val allDay = timed.copy(reminder = ReminderSpec.AllDayAt(-1, LocalTime.of(21, 0)))
         assertEquals("前一天 21:00", reminderLabel(allDay.reminder, allDay = true))
-        assertEquals("提前 15 分", reminderLabel(timed.reminder, allDay = false))
+        // 定时提醒只写提前量，不重复「提前」。
+        assertEquals("15 分钟", reminderLabel(timed.reminder, allDay = false))
+        assertEquals("1 小时", reminderLabel(ReminderSpec.BeforeStart(60), allDay = false))
         assertEquals("准时", reminderLabel(ReminderSpec.BeforeStart(0), allDay = false))
         assertEquals("不提醒", reminderLabel(null, allDay = true))
         assertNull(parseReminder(formatReminder(null)))

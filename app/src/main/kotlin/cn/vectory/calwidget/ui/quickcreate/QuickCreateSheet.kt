@@ -31,6 +31,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowRightAlt
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.outlined.Close
@@ -76,6 +77,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -558,11 +560,17 @@ private fun TimePreview(state: QuickCreateUiState, vm: QuickCreateViewModel, key
     FlowRow(
         modifier.heightIn(min = 48.dp).padding(horizontal = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
+        itemVerticalAlignment = Alignment.CenterVertically,
     ) {
         TimeField(state.timeParser.displayText, active = keypadVisible && !state.editingEnd, "开始时间") {
             onEdit(); vm.onEditStart()
         }
-        Text("→", fontSize = 18.sp, softWrap = false)
+        // 起止之间用一枚细线箭头图标（文字「→」在等宽时间字之间显得突兀），用辅助色弱化。
+        Icon(
+            Icons.AutoMirrored.Outlined.ArrowRightAlt, contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(22.dp).testTag("时间箭头"),
+        )
         TimeField(if (nextDay && endConfirm !is QuickTimeInputParser.Confirm.Incomplete) "次日 $endText" else endText,
             active = keypadVisible && state.editingEnd, "结束时间", small = nextDay) {
             onEdit(); vm.onEditEnd()
@@ -651,7 +659,7 @@ private fun StartDateMenu(state: QuickCreateUiState, vm: QuickCreateViewModel, o
     }
 }
 
-/** 提醒控件：定时事件为 不提醒 / 准时 / 提前 5、10、15、30、60 分钟，全天事件为 不提醒 / 当天 09:00 / 前一天 21:00。 */
+/** 提醒控件：定时事件为 不提醒 / 准时 / 5、10、15、30、60 分钟（提前量），全天事件为 不提醒 / 当天 09:00 / 前一天 21:00。 */
 @Composable
 private fun ReminderMenu(state: QuickCreateUiState, vm: QuickCreateViewModel, block: Boolean = false) {
     val current = state.reminder
@@ -674,7 +682,10 @@ private fun ReminderMenu(state: QuickCreateUiState, vm: QuickCreateViewModel, bl
 
 private val ALL_DAY_REMINDERS = ReminderOptions.ALL_DAY_DEFAULT_CHOICES
 
-/** 提醒的简短文案（菜单锚点与选项共用）。 */
+/**
+ * 提醒的简短文案（菜单锚点与选项共用）。定时提醒必然早于开始时间，文案只写提前量、不再重复「提前」
+ * （「提醒 15 分钟」），与全天提醒的「当天 09:00」同为「提醒 + 时间」的读法。
+ */
 internal fun reminderLabel(spec: ReminderSpec?, allDay: Boolean): String = when {
     spec == null -> "不提醒"
     allDay && spec is ReminderSpec.AllDayAt -> when {
@@ -684,8 +695,8 @@ internal fun reminderLabel(spec: ReminderSpec?, allDay: Boolean): String = when 
     }
     spec is ReminderSpec.BeforeStart -> when {
         spec.minutes == 0 -> "准时"
-        spec.minutes < 60 -> "提前 ${spec.minutes} 分"
-        else -> "提前 ${spec.minutes / 60} 小时"
+        spec.minutes < 60 -> "${spec.minutes} 分钟"
+        else -> "${spec.minutes / 60} 小时"
     }
     else -> "不提醒"
 }
@@ -912,11 +923,13 @@ internal fun EditorTitleField(
 ) {
     val focused = remember { mutableStateOf(false) }
     val borderColor = if (focused.value) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
+    // 带边框时文字离左缘更近：M3 TextField 自带 16dp 内容内距（此版本不可配置），外框只再留 2dp，
+    // 文字距边框 18dp；外框内距若再大，文字就显得偏右。
     val box = if (outlined) {
         Modifier
             .onFocusChanged { focused.value = it.isFocused }
             .border(1.dp, borderColor, RoundedCornerShape(12.dp))
-            .padding(horizontal = 10.dp, vertical = 2.dp)
+            .padding(horizontal = 2.dp, vertical = 2.dp)
     } else {
         Modifier
     }

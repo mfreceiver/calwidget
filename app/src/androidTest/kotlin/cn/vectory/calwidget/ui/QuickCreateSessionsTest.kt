@@ -288,7 +288,7 @@ class QuickCreateSessionsTest {
                     compose.waitUntil(5_000) {
                         runCatching {
                             compose.onNodeWithText("全天").getUnclippedBoundsInRoot().top >
-                                compose.onNodeWithText("→", substring = true).getUnclippedBoundsInRoot().bottom
+                                compose.onNodeWithTag("时间箭头").getUnclippedBoundsInRoot().bottom
                         }.getOrDefault(false)
                     }
                     compose.waitForIdle()
