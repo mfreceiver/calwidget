@@ -77,7 +77,7 @@ class WidgetAgendaProjectorTest {
         assertEquals(listOf(0, 1, 1, 2), r.rows.map { it.dayOffsetDays })
         assertEquals(listOf("14:30", "全天", "09:30", "10:00"), r.rows.map { it.timeText })
         assertEquals(listOf("今天", "明天", "明天", "11月29日"), r.rows.map { it.dateText })
-        assertEquals("11月27日 周五", r.dateLabel)
+        assertEquals("近期日程", r.title)
     }
 
     @Test

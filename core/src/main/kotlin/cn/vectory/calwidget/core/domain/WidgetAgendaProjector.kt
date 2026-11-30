@@ -32,7 +32,8 @@ data class WidgetRow(
 data class WidgetAgenda(
     val rows: List<WidgetRow>,
     val overflowCount: Int,
-    val dateLabel: String,
+    /** 表头标题：挂件显示今天起 7 天，不标某一天的日期。 */
+    val title: String,
 ) {
     val isEmpty: Boolean get() = rows.isEmpty() && overflowCount == 0
 }
@@ -58,10 +59,10 @@ object WidgetAgendaProjector {
             .map { (input, occ) -> row(input, occ, now, today, zone) }
             .toList()
         val shown = visible.take(maxItems)
-        return WidgetAgenda(shown, (visible.size - shown.size).coerceAtLeast(0), dateLabel(today))
+        return WidgetAgenda(shown, (visible.size - shown.size).coerceAtLeast(0), TITLE)
     }
 
-    fun dateLabel(today: LocalDate): String = "${today.monthValue}月${today.dayOfMonth}日 ${QuickCreateDefaults.weekdayLabel(today.dayOfWeek)}"
+    const val TITLE = "近期日程"
 
     fun wideDateLabel(dayOffsetDays: Int, date: LocalDate): String = when {
         dayOffsetDays <= 0 -> "今天"

@@ -67,7 +67,7 @@ object WidgetAgendaLoader {
         val zone = ZoneId.systemDefault()
         val now = Instant.now()
         val today = LocalDate.now(zone)
-        val agenda = runCatching { build(context, now, today, zone) }.getOrElse { WidgetAgenda(emptyList(), 0, WidgetAgendaProjector.dateLabel(today)) }
+        val agenda = runCatching { build(context, now, today, zone) }.getOrElse { WidgetAgenda(emptyList(), 0, WidgetAgendaProjector.TITLE) }
         val hasConflicts = runCatching { AppGraph.events.listConflicts().isNotEmpty() }.getOrDefault(false)
         val noAccount = !AppGraph.credentialStore.isAvailable
         val ctx = context.applicationContext
@@ -94,7 +94,7 @@ object WidgetAgendaLoader {
         val events = ep.events()
         val calendars = ep.calendars()
         val visible = calendars.list().filter { it.isVisible }
-        if (visible.isEmpty()) return WidgetAgenda(emptyList(), 0, WidgetAgendaProjector.dateLabel(today))
+        if (visible.isEmpty()) return WidgetAgenda(emptyList(), 0, WidgetAgendaProjector.TITLE)
         val ids = visible.map { it.id }
         val colorOf = visible.associate { it.id to it.effectiveColor }
         val windowStart = today.atStartOfDay(zone).toInstant()

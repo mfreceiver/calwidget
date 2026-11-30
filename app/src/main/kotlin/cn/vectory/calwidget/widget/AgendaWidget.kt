@@ -85,7 +85,6 @@ private val WIDGET_BG = DayNight(day = Color(0xFFFFFFFF), night = Color(0xFF151A
 private val TEXT_PRIMARY = DayNight(day = Color(0xFF161B26), night = Color(0xFFE5EAF3))
 private val TEXT_SECONDARY = DayNight(day = Color(0xFF5B6475), night = Color(0xFFAAB4C8))
 private val ACCENT_PRIMARY = DayNight(day = Color(0xFF2F6BFF), night = Color(0xFFA9C5FF))
-private val ADD_BUTTON_BG = DayNight(day = Color(0xFFEEF3FC), night = Color(0xFF232C3D))
 private val TODAY_BADGE_BG = DayNight(day = Color(0xFFEAF1FF), night = Color(0xFF1E3259))
 private val BADGE_BG = DayNight(day = Color(0xFFF0F4FA), night = Color(0xFF252D3D))
 private val BADGE_TEXT = DayNight(day = Color(0xFF4B5568), night = Color(0xFFC2CCE0))
@@ -123,7 +122,7 @@ private fun AgendaContent(loaded: WidgetAgendaLoader.Loaded, variant: AgendaWidg
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                loaded.agenda.dateLabel,
+                loaded.agenda.title,
                 modifier = GlanceModifier.defaultWeight(),
                 style = TextStyle(color = TEXT_PRIMARY, fontWeight = FontWeight.Medium, fontSize = fs(14f)),
                 maxLines = 1,
@@ -132,12 +131,12 @@ private fun AgendaContent(loaded: WidgetAgendaLoader.Loaded, variant: AgendaWidg
                 Box(GlanceModifier.size(8.dp).background(CONFLICT_RED).cornerRadius(4.dp)) {}
                 Spacer(GlanceModifier.width(8.dp))
             }
+            // 「+」：无底色的加大加号（不用圆圈包裹），保留 26dp 的点击区。
             Box(
-                GlanceModifier.size(26.dp).background(ADD_BUTTON_BG).cornerRadius(13.dp)
-                    .clickable(action(Intent(loaded.quickCreateIntent))),
+                GlanceModifier.size(26.dp).clickable(action(Intent(loaded.quickCreateIntent))),
                 contentAlignment = Alignment.Center,
             ) {
-                Text("+", style = TextStyle(color = ACCENT_PRIMARY, fontWeight = FontWeight.Bold, fontSize = fs(16f)))
+                Text("+", style = TextStyle(color = ACCENT_PRIMARY, fontWeight = FontWeight.Bold, fontSize = fs(24f)))
             }
         }
         Spacer(GlanceModifier.height(6.dp))
