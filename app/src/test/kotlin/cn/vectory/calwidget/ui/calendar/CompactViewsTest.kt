@@ -102,6 +102,56 @@ class BlockColorTest {
 }
 
 class AgendaItemsTest {
+    @Test
+    fun `跨年方向以可见范围为准 量不到时用跳前选中日`() {
+        val last = LocalDate.of(2026, 12, 31)
+        val next = last.plusDays(1)
+        val visible = last..next
+        assertEquals(-1, jumpDirection(last.minusDays(1), visible, last.minusYears(1)))
+        assertEquals(1, jumpDirection(next.plusDays(1), visible, next.plusYears(1)))
+        assertEquals(0, jumpDirection(last, visible, next.plusYears(1)))
+        assertEquals(0, jumpDirection(next, visible, last.minusYears(1)))
+        assertEquals(-1, jumpDirection(last, null, next))
+        assertEquals(1, jumpDirection(next, null, last))
+        assertEquals(0, jumpDirection(next, null, next))
+    }
+
+    @Test
+    fun `定位只选精确组头或空日提示 过滤同日扩窗入口和日程行`() {
+        val date = LocalDate.of(2026, 12, 31)
+        val next = date.plusDays(1)
+        val before = listOf(AgendaItem.More(false, date), AgendaItem.Row(entry("a", date)))
+        assertEquals(-1, targetIndex(before, date))
+        val items = before + listOf(
+            AgendaItem.Heading(date, 2), AgendaItem.Row(entry("b", date)), AgendaItem.Hint(next), AgendaItem.More(true, next),
+        )
+        assertEquals(2, targetIndex(items, date))
+        assertEquals(4, targetIndex(items, next))
+        assertEquals(-1, targetIndex(items, date.minusDays(1)))
+        for (gap in listOf(8, 9)) {
+            val spaced = List(gap) { AgendaItem.Row(entry("gap$it", date)) } + AgendaItem.Hint(next)
+            assertEquals(gap, targetIndex(spaced, next))
+        }
+    }
+
+    @Test
+    fun `两段沿同一个屏幕方向运动且入口稳定时位移归零`() {
+        for (direction in listOf(-1, 1)) {
+            val distance = 48f
+            assertEquals(0f, agendaJumpOffset(direction, distance, 0f, entering = false), 0f)
+            assertEquals(-direction * distance, agendaJumpOffset(direction, distance, 1f, entering = false), 0f)
+            assertEquals(direction * distance, agendaJumpOffset(direction, distance, 0f, entering = true), 0f)
+            assertEquals(0f, agendaJumpOffset(direction, distance, 1f, entering = true), 0f)
+            for (entering in listOf(false, true)) {
+                val first = agendaJumpOffset(direction, distance, 0.25f, entering)
+                val second = agendaJumpOffset(direction, distance, 0.75f, entering)
+                assertEquals(-direction * distance / 2, second - first, 0f)
+            }
+        }
+        assertEquals(0f, agendaJumpOffset(0, 48f, 0.5f, entering = true), 0f)
+        assertEquals(0f, agendaJumpOffset(0, 48f, 0.5f, entering = false), 0f)
+    }
+
     private fun entry(id: String, date: LocalDate): DayEntry {
         val s = scheduled(id, timed(at(date.year, date.monthValue, date.dayOfMonth, 9, 0), at(date.year, date.monthValue, date.dayOfMonth, 10, 0)))
         return CalendarProjection.dayEntries(listOf(s), DateWindow(date, date), ZONE).single()

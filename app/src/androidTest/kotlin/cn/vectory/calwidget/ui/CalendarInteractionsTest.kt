@@ -342,8 +342,11 @@ class CalendarInteractionsTest {
             }
             ActivityScenario.launch(MainActivity::class.java).use {
                 cycleTo(CalendarViewMode.MONTH, CalendarViewMode.LIST)
-                compose.onNodeWithTag("列表日期-$today").assertIsDisplayed()
+                val todayHeading = hasTestTag("列表日期-$today")
+                compose.waitUntil(5_000) { compose.onAllNodes(todayHeading).fetchSemanticsNodes().isNotEmpty() }
+                compose.onNode(todayHeading).assertIsDisplayed()
                 returnButton(today).assertDoesNotExist()
+                val fab = newEventFab().fetchSemanticsNode().boundsInRoot
 
                 compose.onNodeWithTag("列表").performTouchInput { swipeUp(); swipeUp() }
                 compose.waitForIdle()
@@ -352,8 +355,9 @@ class CalendarInteractionsTest {
 
                 returnButton(today).performClick()
                 compose.waitForIdle()
-                compose.onNodeWithTag("列表日期-$today").assertIsDisplayed()
+                compose.onNode(todayHeading).assertIsDisplayed()
                 returnButton(today).assertDoesNotExist()
+                assertEquals(fab, newEventFab().fetchSemanticsNode().boundsInRoot)
             }
         }
     }

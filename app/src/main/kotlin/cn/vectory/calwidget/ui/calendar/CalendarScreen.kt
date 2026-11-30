@@ -235,7 +235,9 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
                                 vm.onAgendaVisibleDay(pager, first)
                             },
                             onReachEdge = { towardPast, towardFuture -> vm.extendAgenda(pager, towardPast, towardFuture) },
-                            onJumpTo = { date -> vm.showDate(date) },
+                            prepareJump = { request -> vm.prepareAgendaJump(pager, request) },
+                            commitJump = vm::commitAgendaJump,
+                            finishJump = vm::finishAgendaJump,
                         ),
                     )
                 }

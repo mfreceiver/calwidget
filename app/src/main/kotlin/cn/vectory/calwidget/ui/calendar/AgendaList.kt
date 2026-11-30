@@ -1,6 +1,12 @@
 package cn.vectory.calwidget.ui.calendar
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutLinearInEasing
+import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,6 +20,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyListLayoutInfo
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -32,11 +40,21 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.MotionDurationScale
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -53,8 +71,11 @@ import cn.vectory.calwidget.ui.theme.CalSectionCard
 import cn.vectory.calwidget.ui.theme.CalWidgetColors
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import java.time.LocalDate
 import java.time.ZoneId
+import kotlin.coroutines.coroutineContext
+import kotlin.math.min
 import kotlin.math.abs
 
 internal class AgendaCallbacks(
@@ -63,8 +84,9 @@ internal class AgendaCallbacks(
     val onVisibleRange: (first: LocalDate, last: LocalDate) -> Unit,
     /** 滚动到列表边缘：向对应方向扩展加载窗口。 */
     val onReachEdge: (towardPast: Boolean, towardFuture: Boolean) -> Unit,
-    /** 「今」/ 外部跳转：以该日期为中心重新定位（超出已加载窗口时重建窗口）。 */
-    val onJumpTo: (LocalDate) -> Unit,
+    val prepareJump: suspend (AgendaJumpRequest) -> PreparedAgendaJump?,
+    val commitJump: (PreparedAgendaJump) -> Long?,
+    val finishJump: (AgendaJumpRequest) -> Unit,
 )
 
 /** 列表条目。日期用于定位与可见首日计算。 */
@@ -85,16 +107,6 @@ internal sealed interface AgendaItem {
 }
 
 private const val EDGE_ITEMS = 5
-
-/** 目标与当前位置相隔不超过这么多项时才用滚动过渡；更远时直接落位（见 [Pending]）。 */
-private const val NEAR_JUMP_ITEMS = 8
-
-/**
- * 待定位的日期：[animate] 为 true 时是用户主动跳转（「今」、外部跳转），否则直接落位（进入列表）。
- * 即使是主动跳转，也只在目标与当前位置相隔不超过 [NEAR_JUMP_ITEMS] 项、且加载窗口没有为此重建时才滚动过渡——
- * `animateScrollToItem` 对远处目标会先瞬移到目标附近再补一小段动画，看起来像方向不对的跳动，不如直接落位。
- */
-private class Pending(val date: LocalDate, val animate: Boolean, val window: DateWindow? = null)
 
 /** 组装列表条目：日期组头与行、定位日没有日程时的一行提示、两端「查看更早 / 更晚」入口；既没有日程也没有定位目标时只有一条空态。 */
 internal fun agendaItems(
@@ -133,6 +145,72 @@ private fun AgendaItem.key(): String = when (this) {
     is AgendaItem.Empty -> "empty"
 }
 
+internal fun targetIndex(items: List<AgendaItem>, date: LocalDate): Int =
+    items.indexOfFirst { it.date == date && (it is AgendaItem.Heading || it is AgendaItem.Hint) }
+
+private fun LazyListLayoutInfo.visibleKeys(): List<Any> = visibleItemsInfo
+    .filter { it.offset < viewportEndOffset && it.offset + it.size > viewportStartOffset }
+    .map { it.key }
+
+private fun visibleDates(layout: LazyListLayoutInfo, datesByKey: Map<String, LocalDate>): ClosedRange<LocalDate>? {
+    val dates = layout.visibleKeys().mapNotNull { datesByKey[it] }
+    return dates.minOrNull()?.let { it..dates.maxOrNull()!! }
+}
+
+private class AgendaLayout(
+    val state: CalendarUiState,
+    val window: DateWindow?,
+    val items: List<AgendaItem>,
+) {
+    fun targetKey(date: LocalDate): String? = items.getOrNull(targetIndex(items, date))?.key()
+
+    fun coversTarget(date: LocalDate): Boolean = window?.contains(date) == true &&
+        window.start == state.agendaStart && window.end == state.agendaEnd && targetKey(date) != null
+}
+
+private class AgendaTransition(val request: AgendaJumpRequest, val animate: Boolean) {
+    val progress = Animatable(0f)
+    var entering by mutableStateOf(false)
+    var handingOff by mutableStateOf(false)
+    var interrupted by mutableStateOf(false)
+}
+
+/** 透明时按最新的目标键落位。换测量期间若同步把组头改成提示行，继续按新键查找。 */
+private suspend fun placeAgendaTarget(
+    listState: LazyListState,
+    date: LocalDate,
+    currentLayout: () -> AgendaLayout,
+    handoff: AgendaTransition?,
+): Boolean {
+    val placement = currentLayout().state.agendaPlacementRevision
+    while (true) {
+        val layout = currentLayout()
+        if (layout.state.agendaTarget != date || layout.window?.contains(date) != true) return false
+        val index = targetIndex(layout.items, date)
+        val key = layout.items.getOrNull(index)?.key() ?: return false
+        val beforeScroll = listState.layoutInfo
+        if (handoff?.interrupted == true && listState.isScrollInProgress) {
+            // 手势已到达新数据首帧，先建立一次有效起点，再把后续输入交还列表。
+            listState.requestScrollToItem(index)
+        } else {
+            listState.scrollToItem(index)
+        }
+        val settled = snapshotFlow {
+            val latest = currentLayout()
+            val measured = listState.layoutInfo
+            when {
+                latest.state.agendaPlacementRevision != placement || latest.state.agendaTarget != date ||
+                    latest.window?.contains(date) != true || latest.targetKey(date) != key -> false
+                key in measured.visibleKeys() -> true
+                // 测量已经更新，拖动也可能让目标移出视口。交还后不再补一次定位。
+                handoff?.interrupted == true && measured !== beforeScroll -> false
+                else -> null
+            }
+        }.filterNotNull().first()
+        if (settled || handoff?.interrupted == true) return settled
+    }
+}
+
 /**
  * 列表视图：只显示事件清单。按日分组、自定位目标向前后双向加载；没有横向翻页。
  * 阅读位置（首个可见日期）回报给 ViewModel 作为选中日。
@@ -158,48 +236,117 @@ internal fun AgendaList(
         window?.let { agendaItems(groups, state.agendaTarget, state.agendaStartReached, state.agendaEndReached, it) } ?: emptyList()
     }
     val listState = rememberLazyListState()
-    // 待定位的日期：进入列表、「今」、外部跳转时记下，等窗口覆盖它且加载完成后滚到它的组头（或提示行）。
-    var pending by remember { mutableStateOf(state.agendaTarget?.let { Pending(it, animate = false) }) }
+    val layout by rememberUpdatedState(remember(state, window, items) { AgendaLayout(state, window, items) })
+    val latestCallbacks by rememberUpdatedState(callbacks)
+    val datesByKey = remember(items) {
+        items.filter { it is AgendaItem.Heading || it is AgendaItem.Row || it is AgendaItem.Hint }
+            .associate { it.key() to it.date }
+    }
+    val latestDatesByKey by rememberUpdatedState(datesByKey)
+    var lastVisible by remember { mutableStateOf<ClosedRange<LocalDate>?>(null) }
+    var pending by remember {
+        mutableStateOf(state.agendaTarget?.let { AgendaJumpRequest(it, AgendaJumpSource.ENTER) })
+    }
+    var transition by remember { mutableStateOf<AgendaTransition?>(null) }
+
     LaunchedEffect(jump) {
-        val date = jump ?: return@LaunchedEffect
-        callbacks.onJumpTo(date)
-        pending = Pending(date, animate = true, window = window)
+        val target = jump?.coerceIn(pageableRange(CalendarViewMode.LIST, state.weekStartDay())) ?: return@LaunchedEffect
+        if (pending?.date != target) {
+            val visible = visibleDates(listState.layoutInfo, latestDatesByKey) ?: lastVisible
+            pending = AgendaJumpRequest(
+                date = target,
+                source = AgendaJumpSource.ACTIVE,
+                visible = visible,
+                departureWindow = window,
+                direction = jumpDirection(target, visible, state.selectedDate),
+                departurePlacement = state.agendaPlacementRevision,
+            )
+        }
         onJumpConsumed()
     }
-    LaunchedEffect(pending, items, state.loading, window) {
+    LaunchedEffect(pending) {
         val request = pending ?: return@LaunchedEffect
-        val target = request.date
-        if (state.loading || window == null || target !in window) return@LaunchedEffect
-        val index = items.indexOfFirst { it.date >= target }
-        if (index >= 0) {
-            // 进入列表时直接落位；主动跳转只在目标附近、加载窗口未重建（复用窗口）时滚动过渡，否则直接落位。
-            val delta = index - listState.firstVisibleItemIndex
-            val animate = request.animate && request.window != null && request.window === window && abs(delta) in 1..NEAR_JUMP_ITEMS
-            try {
-                if (animate) listState.animateScrollToItem(index) else listState.scrollToItem(index)
-            } finally {
-                // 手势抢占会取消滚动过渡：无论怎样都要结束这次定位，否则 pending 残留会一直压住可见日期的上报。
-                // 只清理仍是本次的请求：效果因新请求重启时，不能把新请求清掉。
-                if (pending === request) pending = null
+        val date = request.date
+        try {
+            if (request.source == AgendaJumpSource.ENTER) {
+                val ready = snapshotFlow { layout }.first {
+                    it.state.agendaTarget != date || it.coversTarget(date) || !it.state.loading
+                }
+                if (ready.state.agendaTarget == date && ready.coversTarget(date)) {
+                    placeAgendaTarget(listState, date, { layout }, null)
+                }
+                return@LaunchedEffect
+            }
+
+            val animate = coroutineContext[MotionDurationScale]?.scaleFactor != 0f
+            val motion = AgendaTransition(request, animate)
+            while (pending === request) {
+                val prepared = latestCallbacks.prepareJump(request) ?: return@LaunchedEffect
+                if (pending !== request) return@LaunchedEffect
+                transition = motion
+                if (animate) {
+                    motion.progress.animateTo(1f, tween(100, easing = FastOutLinearInEasing))
+                }
+                if (pending !== request) return@LaunchedEffect
+                val placement = latestCallbacks.commitJump(prepared)
+                if (placement == null) {
+                    // 准备与出口之间可能完成同步刷新，恢复原页后用最新数据重试。
+                    transition = null
+                    motion.progress.snapTo(0f)
+                    continue
+                }
+                motion.handingOff = true
+                val ready = snapshotFlow { layout }.first { it.state.agendaPlacementRevision >= placement }
+                if (ready.state.agendaPlacementRevision != placement || ready.state.agendaTarget != date || !ready.coversTarget(date)) {
+                    return@LaunchedEffect
+                }
+                val settled = placeAgendaTarget(listState, date, { layout }, motion)
+                if (animate && settled && !motion.interrupted && pending === request && layout.state.agendaPlacementRevision == placement) {
+                    motion.progress.snapTo(0f)
+                    motion.entering = true
+                    motion.handingOff = false
+                    motion.progress.animateTo(1f, tween(180, easing = LinearOutSlowInEasing))
+                }
+                return@LaunchedEffect
+            }
+        } finally {
+            if (pending === request) pending = null
+            if (transition?.request === request) transition = null
+            if (request.source == AgendaJumpSource.ACTIVE) latestCallbacks.finishJump(request)
+        }
+    }
+
+    val onReadingInput by rememberUpdatedState {
+        val request = pending
+        if (request?.source == AgendaJumpSource.ACTIVE) {
+            val motion = transition?.takeIf { it.request === request }
+            if (motion?.handingOff == true) {
+                motion.interrupted = true
+            } else {
+                pending = null
             }
         }
     }
-    // 可见日期范围：定位完成前不回报（首帧还在窗口顶部，不是目标日期）。只统计日程条目（组头、行、提示），
-    // 两端的「查看更早 / 更晚」入口与空态不算；没有任何日程条目可见时保留上一次的范围。
-    LaunchedEffect(listState, items) {
-        snapshotFlow {
-            if (pending != null) {
-                null
-            } else {
-                val dates = listState.layoutInfo.visibleItemsInfo.mapNotNull { v ->
-                    items.getOrNull(v.index)?.takeIf { it is AgendaItem.Heading || it is AgendaItem.Row || it is AgendaItem.Hint }?.date
-                }
-                dates.minOrNull()?.let { it to dates.maxOrNull()!! }
+    val readingScroll = remember {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput && available.y != 0f) onReadingInput()
+                return Offset.Zero
             }
         }
+    }
+    // 定位结束后启动新收集，立即回报实际视口，即使范围与跳前相同。
+    LaunchedEffect(listState, pending) {
+        if (pending != null) return@LaunchedEffect
+        snapshotFlow { visibleDates(listState.layoutInfo, latestDatesByKey) }
             .filterNotNull()
             .distinctUntilChanged()
-            .collect { (first, last) -> callbacks.onVisibleRange(first, last) }
+            .collect { range ->
+                if (pending == null) {
+                    lastVisible = range
+                    latestCallbacks.onVisibleRange(range.start, range.endInclusive)
+                }
+            }
     }
     val nearStart by remember(listState, items) {
         derivedStateOf {
@@ -214,7 +361,7 @@ internal fun AgendaList(
         }
     }
     // 滚动到边缘时自动扩展；该方向已探明没有日程时停止，由「查看更早 / 更晚」入口接管。
-    // 定位进行中不扩展：扩窗会重建加载窗口，正在滚动过渡的近距离跳转就会被改成直接落位（落位后再按位置扩展）。
+    // 定位进行中保留当前窗口，落位后再按位置扩展。
     LaunchedEffect(nearStart, nearEnd, state.loading, items.size, state.agendaStartReached, state.agendaEndReached, pending) {
         if (state.loading || window == null || pending != null) return@LaunchedEffect
         val towardPast = nearStart && !state.agendaStartReached
@@ -222,26 +369,59 @@ internal fun AgendaList(
         if (towardPast || towardFuture) callbacks.onReachEdge(towardPast, towardFuture)
     }
 
-    LazyColumn(
-        state = listState,
-        modifier = modifier.fillMaxSize().testTag("列表"),
-        contentPadding = PaddingValues(bottom = 96.dp),
-    ) {
-        items(items, key = { it.key() }) { item ->
-            when (item) {
-                is AgendaItem.Heading -> AgendaHeading(item.date, today, state.showLunar, zone)
-                is AgendaItem.Row -> AgendaRow(
-                    entry = item.entry,
-                    day = item.date,
-                    zone = zone,
-                    color = CalendarColors.parse(state.calendarById(item.entry.item.event.calendarId)?.effectiveColor),
-                    calendarName = state.calendarById(item.entry.item.event.calendarId)?.displayName.orEmpty(),
-                ) {
-                    callbacks.onOpenDetail(item.entry.item.event.id, item.entry.item.occurrence.start.toEpochMilli())
+    Box(
+        modifier.fillMaxSize().clipToBounds().background(MaterialTheme.colorScheme.background)
+            .nestedScroll(readingScroll)
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!change.pressed) break
+                        val delta = change.position - down.position
+                        if (abs(delta.y) > viewConfiguration.touchSlop && abs(delta.y) > abs(delta.x)) {
+                            onReadingInput()
+                            break
+                        }
+                    }
                 }
-                is AgendaItem.Hint -> HintRow(item.date)
-                is AgendaItem.More -> MoreRow(item.towardFuture) { callbacks.onReachEdge(!item.towardFuture, item.towardFuture) }
-                is AgendaItem.Empty -> EmptyRow()
+            },
+    ) {
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize().graphicsLayer {
+                val motion = transition?.takeIf { it.animate && it.request === pending }
+                val progress = motion?.progress?.value ?: 0f
+                val entering = motion?.entering == true
+                alpha = when {
+                    motion == null -> 1f
+                    motion.handingOff -> 0f
+                    entering -> progress
+                    else -> 1f - progress
+                }
+                translationY = agendaJumpOffset(motion?.request?.direction ?: 0, min(size.height * 0.12f, 48.dp.toPx()), progress, entering)
+            }.testTag("列表"),
+            contentPadding = PaddingValues(bottom = 96.dp),
+        ) {
+            items(items, key = { it.key() }) { item ->
+                when (item) {
+                    is AgendaItem.Heading -> AgendaHeading(item.date, today, state.showLunar, zone)
+                    is AgendaItem.Row -> AgendaRow(
+                        entry = item.entry,
+                        day = item.date,
+                        zone = zone,
+                        color = CalendarColors.parse(state.calendarById(item.entry.item.event.calendarId)?.effectiveColor),
+                        calendarName = state.calendarById(item.entry.item.event.calendarId)?.displayName.orEmpty(),
+                    ) {
+                        callbacks.onOpenDetail(item.entry.item.event.id, item.entry.item.occurrence.start.toEpochMilli())
+                    }
+                    is AgendaItem.Hint -> HintRow(item.date)
+                    is AgendaItem.More -> MoreRow(item.towardFuture) {
+                        if (pending == null) callbacks.onReachEdge(!item.towardFuture, item.towardFuture)
+                    }
+                    is AgendaItem.Empty -> EmptyRow()
+                }
             }
         }
     }

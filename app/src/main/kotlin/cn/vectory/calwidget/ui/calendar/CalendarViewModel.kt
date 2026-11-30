@@ -17,6 +17,7 @@ import cn.vectory.calwidget.core.sync.SyncRunState
 import cn.vectory.calwidget.core.sync.SyncSource
 import cn.vectory.calwidget.data.settings.SyncDiagnostics
 import cn.vectory.calwidget.di.AppGraph
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import cn.vectory.calwidget.data.settings.SettingsRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -109,6 +110,8 @@ data class CalendarUiState(
     val agendaEnd: LocalDate = anchorDate,
     /** 列表视图的显式定位目标（进入列表、「今」、外部跳转）：该日没有日程时显示一行提示，保证有处可落。 */
     val agendaTarget: LocalDate? = null,
+    /** 透明交接时，列表据此区分已提交的窗口与上一轮组合。 */
+    internal val agendaPlacementRevision: Long = 0,
     /** 该方向扩展后仍没有日程：停止自动扩展，改为显示「查看更早 / 更晚」入口。 */
     val agendaStartReached: Boolean = false,
     val agendaEndReached: Boolean = false,
@@ -143,7 +146,7 @@ data class CalendarUiState(
 
     /**
      * 列表「今」与外部跳转：月、周视图同 [showingDate]；列表视图若 [date] 已在当前加载窗口内则**复用窗口**，只更新定位目标
-     * 与选中日（条目不必重建，近距离跳转才能做滚动过渡；目标日没有日程时仍按定位目标插入提示行），否则以它为中心重建窗口。
+     * 与选中日（目标日没有日程时按定位目标插入提示行），否则以它为中心重建窗口。
      */
     fun jumpToDate(date: LocalDate): CalendarUiState {
         if (mode != CalendarViewMode.LIST || date !in agendaStart..agendaEnd) return showingDate(date)
@@ -350,6 +353,19 @@ class CalendarViewModel @Inject constructor(
     /** 数据版本号：任何本地写入（详情页删除、编辑器保存、同步完成）后 +1 触发重载。 */
     private val dataVersion = MutableStateFlow(0L)
 
+    private var reloadJob: Job? = null
+    private var reloadRevision = 0L
+    private var loadedRevision: AgendaDataRevision? = null
+    private fun agendaRevision() = AgendaDataRevision(reloadRevision, dataVersion.value)
+    private val agendaJumps = AgendaJumpPreparation(
+        state = state,
+        revision = ::agendaRevision,
+        loadedRevision = { loadedRevision },
+        awaitReload = { reloadJob?.join() },
+        query = ::queryWindow,
+        zone = zone,
+    )
+
     init {
         viewModelScope.launch {
             combine(settings.settings, dataVersion) { s, v -> s to v }.collect { (s, _) ->
@@ -409,12 +425,30 @@ class CalendarViewModel @Inject constructor(
         reload()
     }
 
-    /** 跳转到指定日期（列表「今」、外部 deep link）：列表视图在目标已加载时复用窗口，否则以它为中心重建。 */
+    /** 跳转到指定日期（外部 deep link）：列表视图在目标已加载时复用窗口，否则以它为中心重建。 */
     fun showDate(date: LocalDate) {
         userTouched = true
-        _state.update { it.jumpToDate(date) }
+        _state.update {
+            val next = it.jumpToDate(date)
+            if (it.mode == CalendarViewMode.LIST) next.copy(agendaPlacementRevision = it.agendaPlacementRevision + 1) else next
+        }
         reload()
     }
+
+    internal suspend fun prepareAgendaJump(page: PagerIdentity, request: AgendaJumpRequest): PreparedAgendaJump? =
+        agendaJumps.prepare(page, request)
+
+    internal fun commitAgendaJump(prepared: PreparedAgendaJump): Long? {
+        val destination = agendaJumps.commit(prepared) ?: return null
+        userTouched = true
+        reloadRevision++
+        loadedRevision = agendaRevision()
+        val placement = destination.agendaPlacementRevision + 1
+        _state.value = destination.copy(agendaPlacementRevision = placement)
+        return placement
+    }
+
+    internal fun finishAgendaJump(request: AgendaJumpRequest) = agendaJumps.finish(request)
 
     fun requestSync() = AppGraph.requestSyncIfConfigured(SyncSource.MANUAL)
 
@@ -451,8 +485,6 @@ class CalendarViewModel @Inject constructor(
         }
     }
 
-    private var reloadJob: Job? = null
-
     private fun reload(): Job {
         val s = _state.value
         // 月：前一个月到后一个月（Pager 预组合相邻页，横向滑动时相邻月直接有数据）；周：前两周到后三周（快速连滑也有数据）；
@@ -464,20 +496,33 @@ class CalendarViewModel @Inject constructor(
             CalendarViewMode.LIST -> s.agendaStart to s.agendaEnd
         }
         reloadJob?.cancel()
-        return viewModelScope.launch(Dispatchers.IO) {
-            _state.update { it.copy(loading = true) }
-            val visibleIds = _state.value.visibleCalendars.map { it.id }
-            val rows = if (visibleIds.isEmpty()) emptyList() else {
-                val startMs = start.atStartOfDay(zone).toInstant().toEpochMilli()
-                val endMs = end.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
-                events.listInRange(startMs, endMs, visibleIds) + events.listRecurringMasters().filter { it.calendarId in visibleIds }
+        val revision = AgendaDataRevision(++reloadRevision, dataVersion.value)
+        val visibleIds = s.visibleCalendars.map { it.id }
+        _state.value = s.copy(loading = true)
+        return viewModelScope.launch {
+            val items = try {
+                queryWindow(DateWindow(start, end), visibleIds)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (reloadRevision == revision.reload) _state.update { it.copy(loading = false) }
+                return@launch
             }
-            val items = schedule.occurrences(rows, start.atStartOfDay(zone).toInstant(), end.plusDays(1).atStartOfDay(zone).toInstant(), zone)
-            withContext(Dispatchers.Main.immediate) {
-                _state.update { it.copy(items = items, windowStart = start, windowEnd = end, loading = false).agendaProbed(items, zone) }
-            }
+            if (reloadRevision != revision.reload) return@launch
+            loadedRevision = revision
+            _state.update { it.copy(items = items, windowStart = start, windowEnd = end, loading = false).agendaProbed(items, zone) }
         }.also { reloadJob = it }
     }
+
+    private suspend fun queryWindow(window: DateWindow, visibleIds: List<String>): List<EventSchedule.Scheduled> =
+        withContext(Dispatchers.IO) {
+            if (visibleIds.isEmpty()) return@withContext emptyList()
+            val start = window.start.atStartOfDay(zone).toInstant()
+            val end = window.end.plusDays(1).atStartOfDay(zone).toInstant()
+            val rows = events.listInRange(start.toEpochMilli(), end.toEpochMilli(), visibleIds) +
+                events.listRecurringMasters().filter { it.calendarId in visibleIds }
+            schedule.occurrences(rows, start, end, zone)
+        }
 
     /** 翻页落定：新的窗口首日。[page] 是发出回调的 Pager 建立时的身份；切换视图 / 改周首日（含同帧内改回原值）后旧 Pager 的过期回调丢弃。
      * [landing] 是该 Pager 自己持有的「今」目标（只随「今」发起的那次滚动的落页回调带回一次，之后为空）。 */

@@ -1,10 +1,20 @@
 package cn.vectory.calwidget.ui.calendar
 
+import cn.vectory.calwidget.core.domain.DateWindow
 import cn.vectory.calwidget.core.domain.MonthGrid
+import cn.vectory.calwidget.core.ical.EventSchedule
 import cn.vectory.calwidget.core.model.WeekStart
 import cn.vectory.calwidget.ui.calendar.CalendarViewMode.LIST
 import cn.vectory.calwidget.ui.calendar.CalendarViewMode.MONTH
 import cn.vectory.calwidget.ui.calendar.CalendarViewMode.WEEK
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -628,6 +638,150 @@ class CalendarPagingTest {
         val page = PagerIdentity(LIST, WeekStart.MONDAY, state.pagerGeneration)
         assertEquals(today.plusDays(2), state.selectPageDate(page, today.plusDays(2)).anchorDate)
         assertEquals(state, state.selectPageDate(page, today.plusDays(40)))
+    }
+
+    @Test
+    fun agendaJumpWaitsForRefreshAndReusesItsLoadedWindow() = runBlocking {
+        val fixture = JumpFixture(today)
+        val initial = fixture.state.value.copy(loading = true)
+        fixture.state.value = initial
+        val refreshing = CompletableDeferred<Unit>()
+        val preparation = fixture.preparation(awaitReload = { refreshing.await() }) { _, _ ->
+            error("同窗刷新完成后应复用数据")
+        }
+        val target = today.plusDays(5)
+        val pending = async(start = CoroutineStart.UNDISPATCHED) {
+            preparation.prepare(fixture.pager, fixture.request(target))
+        }
+        assertFalse(pending.isCompleted)
+        assertSame(initial, fixture.state.value)
+        val loaded = initial.copy(loading = false, items = listOf(scheduledOn(target)))
+        fixture.state.value = loaded
+        refreshing.complete(Unit)
+        val prepared = checkNotNull(pending.await())
+        assertSame(loaded, fixture.state.value)
+        assertSame(loaded.items, prepared.items)
+
+        fixture.state.value = loaded.copy(showLunar = false)
+        val committed = checkNotNull(preparation.commit(prepared))
+        assertEquals(target, committed.anchorDate)
+        assertEquals(target, committed.selectedDate)
+        assertEquals(target, committed.agendaTarget)
+        assertEquals(loaded.windowStart, committed.windowStart)
+        assertEquals(loaded.windowEnd, committed.windowEnd)
+        assertSame(loaded.items, committed.items)
+        assertFalse(committed.showLunar)
+    }
+
+    @Test
+    fun agendaJumpRebuildsOnlyAtCommitAndRetriesIfRefreshMakesQueryStale() = runBlocking {
+        val fixture = JumpFixture(today)
+        val initial = fixture.state.value
+        val target = today.plusDays(100)
+        val first = CompletableDeferred<List<EventSchedule.Scheduled>>()
+        var queries = 0
+        val newest = listOf(scheduledOn(target))
+        val preparation = fixture.preparation { window, _ ->
+            assertEquals(DateWindow(target.minusDays(14), target.plusDays(15)), window)
+            if (++queries == 1) first.await() else newest
+        }
+        val pending = async(start = CoroutineStart.UNDISPATCHED) {
+            preparation.prepare(fixture.pager, fixture.request(target))
+        }
+        assertSame(initial, fixture.state.value)
+        fixture.revision = AgendaDataRevision(reload = 1, data = 1)
+        first.complete(emptyList())
+        val prepared = checkNotNull(pending.await())
+        assertEquals(2, queries)
+        assertSame(initial, fixture.state.value)
+        val committed = checkNotNull(preparation.commit(prepared))
+        assertEquals(target, committed.selectedDate)
+        assertEquals(target, committed.agendaTarget)
+        assertEquals(prepared.window.start, committed.agendaStart)
+        assertEquals(prepared.window.end, committed.agendaEnd)
+        assertEquals(prepared.window.start, committed.windowStart)
+        assertEquals(prepared.window.end, committed.windowEnd)
+        assertSame(newest, committed.items)
+        assertFalse(committed.agendaStartReached)
+        assertFalse(committed.agendaEndReached)
+    }
+
+    @Test
+    fun olderAgendaJumpCannotOverrideNewRequestOrCommittedWindow() = runBlocking {
+        val fixture = JumpFixture(today)
+        val oldTarget = today.plusDays(100)
+        val newTarget = today.minusDays(100)
+        val oldData = CompletableDeferred<List<EventSchedule.Scheduled>>()
+        val preparation = fixture.preparation { window, _ ->
+            if (oldTarget in window) oldData.await() else listOf(scheduledOn(newTarget))
+        }
+        val old = async(start = CoroutineStart.UNDISPATCHED) {
+            preparation.prepare(fixture.pager, fixture.request(oldTarget))
+        }
+        val request = fixture.request(newTarget)
+        val newer = checkNotNull(preparation.prepare(fixture.pager, request))
+        fixture.state.value = checkNotNull(preparation.commit(newer))
+        oldData.complete(listOf(scheduledOn(oldTarget)))
+        assertNull(old.await())
+        assertEquals(newTarget, fixture.state.value.selectedDate)
+        assertEquals(newer.window.start, fixture.state.value.windowStart)
+        assertEquals(newer.window.end, fixture.state.value.windowEnd)
+    }
+
+    @Test
+    fun lateDataAfterAgendaJumpCancellationAndQueryFailureLeaveReadingPositionIntact() = runBlocking {
+        val fixture = JumpFixture(today)
+        val initial = fixture.state.value
+        val target = today.plusDays(100)
+        val lateData = CompletableDeferred<List<EventSchedule.Scheduled>>()
+        val preparation = fixture.preparation { _, _ ->
+            withContext(NonCancellable) { lateData.await() }
+        }
+        val request = fixture.request(target)
+        val pending = async(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                preparation.prepare(fixture.pager, request)?.let { fixture.state.value = checkNotNull(preparation.commit(it)) }
+            } finally {
+                preparation.finish(request)
+            }
+        }
+        pending.cancel()
+        lateData.complete(listOf(scheduledOn(target)))
+        pending.cancelAndJoin()
+        assertSame(initial, fixture.state.value)
+        val failing = fixture.preparation { _, _ -> throw IllegalStateException("窗口查询失败") }
+        assertNull(failing.prepare(fixture.pager, fixture.request(target)))
+        assertSame(initial, fixture.state.value)
+    }
+
+    @Test
+    fun agendaJumpCommitRejectsNewDataRevisionAndPagerChanges() = runBlocking {
+        val fixture = JumpFixture(today)
+        val target = today.plusDays(100)
+        val preparation = fixture.preparation { _, _ -> emptyList() }
+        val request = fixture.request(target)
+        val prepared = checkNotNull(preparation.prepare(fixture.pager, request))
+        fixture.revision = AgendaDataRevision(reload = 1, data = 0)
+        assertNull(preparation.commit(prepared))
+        val refreshed = checkNotNull(preparation.prepare(fixture.pager, request))
+        fixture.state.value = fixture.state.value.switchedTo(MONTH).switchedTo(LIST)
+        assertNull(preparation.commit(refreshed))
+        assertEquals(today, fixture.state.value.selectedDate)
+    }
+
+    private class JumpFixture(date: LocalDate) {
+        val pager = PagerIdentity(LIST, WeekStart.MONDAY, 0)
+        val state = MutableStateFlow(
+            CalendarUiState().anchoredOn(LIST, date).let {
+                it.copy(windowStart = it.agendaStart, windowEnd = it.agendaEnd, agendaStartReached = true, agendaEndReached = true)
+            },
+        )
+        var revision = AgendaDataRevision(reload = 0, data = 0)
+        fun request(date: LocalDate) = AgendaJumpRequest(date, AgendaJumpSource.ACTIVE)
+        fun preparation(
+            awaitReload: suspend () -> Unit = { error("没有待完成的刷新") },
+            query: suspend (DateWindow, List<String>) -> List<EventSchedule.Scheduled>,
+        ) = AgendaJumpPreparation(state, { revision }, { revision }, awaitReload, query, java.time.ZoneId.of("Asia/Shanghai"))
     }
 
     private fun scheduledOn(date: LocalDate): cn.vectory.calwidget.core.ical.EventSchedule.Scheduled {
