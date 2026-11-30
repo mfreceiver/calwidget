@@ -37,7 +37,7 @@
   `EventDetailSheet` 查看模式（只读日历隐藏编辑/删除）与 `ConflictResolutionSheet`（保留本地 / 采用远端 / 另存副本）。
 - `M5`（快捷创建与完整编辑）已完成：快捷创建弹窗方案 A（标题自动聚焦、点时间切内置 0–9 键盘、全天开关、≤3 平铺日历 / >3 下拉、5 档定时 / 3 档全天持续时间、
   跨午夜「次日 HH:mm 结束」、「完整模式」带草稿切换）与完整编辑页（必填标题、跨日历移动、重复规则 v1、未知 RRULE「自定义（保留原规则）」、提醒选项、仅删本次 / 删整个系列）。
-- `M6`（挂件与提醒）已完成：Glance 2×2 / 2×3 议程挂件（未来 7 天去过去投影 + `+K`、`SizeMode.Responsive`、主题半径）、`WidgetQuickCreateActivity` /
+- `M6`（挂件与提醒）已完成：Glance 2×2 / 2×3 议程挂件（未来 7 天全部展示、挂件内滚动、`SizeMode.Responsive`、主题半径）、`WidgetQuickCreateActivity` /
   `WidgetEventDetailActivity` 透明悬浮卡、`WidgetRerenderScheduler`（下一个定时结束 / 次日 00:00 重绘）、`ReminderScheduler` 链式精确闹钟 + 高优先级通知 +
   「10 分钟后再提醒」、开机 / 时间变更重排、`HyperOsPermissionCard`。
 - `M7`（综合验收与 Release 打包）已完成：全量门禁（`:core:test` 357 / `:app:testDebugUnitTest` 51 / lint 0 问题）、R8 release 产物通过

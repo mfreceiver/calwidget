@@ -328,15 +328,19 @@ CREATE UNIQUE INDEX uniq_events_cal_href ON events(calendar_id, remote_href) WHE
   - **2×2（`Variant.SMALL`）**：色点 + 单行标题 + 可选 `+N` 偏移角标 + `timeText`（`HH:mm` / `全天` / `进行中`）；
   - **4×2（`Variant.WIDE`）**：色点 + 单行标题 + **完整日期胶囊 `dateText`**（今天突出着色，明天与后续 `M月d日` 用柔和胶囊，最多覆盖 7 天）+ `timeText`；
   - **表头**（两种规格共用）：标题固定为「近期日程」（`WidgetAgendaProjector.TITLE`，挂件显示的是今天起 7 天，不标某一天的日期），右侧是 26dp 点击区的无底色加号（24sp 粗体主色，不用圆圈底色）。
-  - **行距**：事件行与末行「+K」统一 `ROW_HEIGHT = 21dp`（13sp 单行标题 + 上下各约 2dp 余量），表头下间距 `HEADER_GAP = 4dp`，上下内边距 `VERTICAL_PAD = 10dp`；此前 26dp 行距 + 6dp 间距在 HyperOS 桌面 4 格宽 × 2 格高的尺寸下显得过疏。
-- **容量与 `+K` 规则**：
-  - 通过 Glance `SizeMode.Responsive` 绑定尺寸档位；`maxItemsFor(height)` = （档位高度 − 上下内边距 − 表头 − 表头下间距）÷ 行距 后向下取整，夹在 `3..MAX_ITEMS(7)`——2×2 / 4×2 默认档位（110–140dp）得 3–4 行，拉伸到 180dp 得 6 行、250dp 封顶 7 行。Glance 只会选中能放进实际尺寸的档位，所以各档位的内容高度（槽位数 × 行距 + 固定开销）都不超过挂件高度（仅最小档位的 3 行下限允许 3dp 溢出）；
-  - 溢出时末行槽位让给「+K」：`totalCount > maxItems` 则只展示 `maxItems − 1` 条事件，末行以 `+K`（12sp 次要色，缩进到标题列）占同高的一个槽位，而不是在事件行之外再追加一行——内容高度恒为「槽位数 × 行距」，不会多出一行被裁掉；`K = totalCount − (maxItems − 1)`。
+  - **行距**：列表中每一行固定 `ROW_HEIGHT = 21dp`（13sp 单行标题 + 上下各约 2dp 余量），表头下间距 `HEADER_GAP = 4dp`，上下内边距 `VERTICAL_PAD = 10dp`；此前 26dp 行距 + 6dp 间距在 HyperOS 桌面 4 格宽 × 2 格高的尺寸下显得过疏。
+- **全部展示与滚动规则**：
+  - 窗口内全部未结束实例投影为行（`WidgetAgendaLoader.MAX_ROWS = 200` 仅作 RemoteViews 包体护栏），不再按尺寸档位截断、没有 `+K`；
+  - 列表区用 `androidx.glance.appwidget.lazy.LazyColumn`（`@ExperimentalGlanceApi`），Glance 翻译为 `ListView`（库内 `glance_list.xml`：无分隔线、透明 selector）；`GlanceModifier.fillMaxWidth().defaultWeight()` 占满表头以下剩余高度，放不下时由启动器的 ListView 原生上下滚动；API 31+ 走 `RemoteCollectionItems` + `setRemoteAdapter`（`GlanceRemoteViewsService` 仅 < 31 使用，已由库 manifest 合并）；
+  - 行 id = `rowItemId(eventId, occurrenceStart)`（事件 id 哈希高 31 位 + 开始分钟低 32 位，恒非负），`RemoteCollectionItems` 以 `setHasStableIds(true)` 声明，刷新后同一实例 id 不变；
+  - 行点击经 `setPendingIntentTemplate`（Glance 给的是空模板）+ `setOnClickFillInIntent`（完整详情 Intent，含 `eventId` / `occurrenceStart` extras）。`Intent.fillIn` 不合并 flags，所以列表行拉起的详情卡不带 `NEW_TASK / CLEAR_TOP`；`WidgetEventDetailActivity` 已是 `taskAffinity=""` + `excludeFromRecents`，照常以独立任务弹出；
+  - `SizeMode.Responsive` 保留，`LocalSize` 只决定左右内边距（≥ 220dp 取 14dp，否则 12dp）。
 - **交互映射（`actionStartActivity`）**：
   - `+` 按钮 → `WidgetQuickCreateActivity`
   - 单条事件行 → `WidgetEventDetailActivity`（传入 `eventId` 与 `occurrenceStartEpochMs`，默认进只读查看模式）
   - 头部日期/空白区 → `MainActivity`
 - **刷新调度**：
+  - `WidgetUpdater.update` **按 Receiver 各自枚举实例**（`AppWidgetManager.getAppWidgetIds`）并用对应规格的实例逐个 `update`，不用 `updateAll`——Glance 1.1.1 的 `updateAll` 以挂件类的 canonical name 匹配 Receiver，2×2 / 4×2 共用 `AgendaWidget` 会被互相匹配，两个协程竞争后任一挂件都可能被对方的行布局覆盖（已在模拟器上复现并验证修复）；
   - `HourlySyncWorker`（`PeriodicWorkRequestBuilder<HourlySyncWorker>(1, TimeUnit.HOURS)`，约束 `NetworkType.CONNECTED`）每小时后台同步后刷新全部 Glance 实例；
   - `WidgetRerenderScheduler` 计算未来 7 天列表中**最早的定时事件结束时间**与**次日 00:00:01**，以 `AlarmManager.setExactAndAllowWhileIdle` 预约一次本地重绘广播，到期仅重投影本地 SQLite 并更新挂件，不触发网络。
 
