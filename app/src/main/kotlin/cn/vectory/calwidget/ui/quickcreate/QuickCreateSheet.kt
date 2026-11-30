@@ -555,7 +555,9 @@ private fun TimePreview(state: QuickCreateUiState, vm: QuickCreateViewModel, key
     val endConfirm = state.endParser.confirm()
     // 控件用定宽掩码文本：未输入的数位显示为「-」，宽度与 HH:mm 相同，逐位输入时不撑开。
     val endText = state.endParser.maskText
-    val nextDay = state.endDateTime.toLocalDate() == state.date.plusDays(1)
+    // 「次日」只在起止都已确认且跨午夜时成立；清空后残留的旧开始时间不能让占位的结束字段缩小字号。
+    val nextDay = state.timeParser.confirm() is QuickTimeInputParser.Confirm.Ok && endConfirm is QuickTimeInputParser.Confirm.Ok &&
+        state.endDateTime.toLocalDate() == state.date.plusDays(1)
     // 开始 → 结束：放得下时同行；行宽不足（大字号、日历下拉占了右端）时结束时间换到下一行，而不是被裁掉。
     FlowRow(
         modifier.heightIn(min = 48.dp).padding(horizontal = 4.dp),
@@ -571,7 +573,7 @@ private fun TimePreview(state: QuickCreateUiState, vm: QuickCreateViewModel, key
             tint = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.size(22.dp).testTag("时间箭头"),
         )
-        TimeField(if (nextDay && endConfirm is QuickTimeInputParser.Confirm.Ok) "次日 $endText" else endText,
+        TimeField(if (nextDay) "次日 $endText" else endText,
             active = keypadVisible && state.editingEnd, "结束时间", small = nextDay) {
             onEdit(); vm.onEditEnd()
         }
@@ -628,7 +630,11 @@ private fun KeypadWorkspace(
             ReminderMenu(state, vm, block = true)
             errors.forEach { QuickError(it, Modifier.padding(horizontal = 6.dp, vertical = 4.dp)) }
         }
-        EmbeddedTimeKeypad(state.activeParser, vm::onKeypadChange, Modifier.weight(0.62f), compact = true)
+        // 快捷创建没有「清空」键：退格经 onBackspace 单独通知，在结束时间上退格即清空开始时间。
+        EmbeddedTimeKeypad(
+            state.activeParser, vm::onKeypadChange, Modifier.weight(0.62f), compact = true,
+            showClear = false, onBackspace = vm::onKeypadBackspace,
+        )
     }
 }
 
@@ -662,6 +668,7 @@ private fun CompactKeypadWorkspace(
             EmbeddedTimeKeypad(
                 state.activeParser, vm::onKeypadChange, Modifier.weight(0.62f),
                 compact = true, keyHeight = keyHeight, rowSpacing = CompactSpacing,
+                showClear = false, onBackspace = vm::onKeypadBackspace,
             )
         }
     }

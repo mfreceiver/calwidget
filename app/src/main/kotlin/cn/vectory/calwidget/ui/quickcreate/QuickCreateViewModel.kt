@@ -90,17 +90,11 @@ data class QuickCreateUiState(
     }
 
     /**
-     * 拨盘输入作用于当前字段（开始或结束）。开始时间输满 4 位成为合法时间后，结束时间按默认时长预填、焦点跳到结束时间；
-     * 在结束时间上按退格而没有可删的数字时退回开始时间（开始时间恢复为可逐位删除的状态）。
+     * 拨盘数字键作用于当前字段（开始或结束）。开始时间输满 4 位成为合法时间后，结束时间按默认时长预填、焦点跳到结束时间。
+     * 被解析器忽略的按键（非法数字、缓冲已满）不改变任何状态——退格不经过这里，见 [withKeypadBackspace]。
      */
     fun withKeypadInput(next: QuickTimeInputParser): QuickCreateUiState {
-        if (next == activeParser) {
-            return if (editingEnd) copy(
-                editingEnd = false,
-                timeParser = QuickTimeInputParser(timeParser.prefilled, digitsOf(time), editing = true),
-                error = error.takeIf { it != END_ORDER_MESSAGE },
-            ) else this
-        }
+        if (next == activeParser) return this
         if (editingEnd) {
             return copy(
                 endParser = next,
@@ -127,6 +121,21 @@ data class QuickCreateUiState(
         }
     }
 
+    /**
+     * 拨盘退格作用于当前字段。在结束时间上而已无可删的数字时（自动预填或已删空），直接清空开始时间并回到开始时间——
+     * 这是快捷创建里唯一的清空方式（拨盘没有「清空」键）。按下的数字被忽略时不会走到这里。
+     */
+    fun withKeypadBackspace(): QuickCreateUiState {
+        if (!editingEnd) return withKeypadInput(timeParser.onBackspace())
+        if (endParser.buffer.isNotEmpty()) return withKeypadInput(endParser.onBackspace())
+        return copy(
+            editingEnd = false,
+            timeParser = QuickTimeInputParser(timeParser.prefilled, "", editing = true),
+            endParser = QuickTimeInputParser(endParser.prefilled, "", editing = true),
+            error = error.takeIf { it != END_ORDER_MESSAGE },
+        )
+    }
+
     internal fun handoff(sessionId: String): DraftHandoff.Pending? = confirmedInput()?.let { input ->
         DraftHandoff.Pending(
             sessionId = sessionId,
@@ -141,7 +150,6 @@ data class QuickCreateUiState(
     }
 
     companion object {
-        private fun digitsOf(time: LocalTime) = String.format(java.util.Locale.ROOT, "%02d%02d", time.hour, time.minute)
 
         internal fun initial(date: LocalDate, time: LocalTime, defaultDuration: QuickDurationOption = QuickDurationOption.DEFAULT) =
             QuickCreateUiState(
@@ -151,6 +159,19 @@ data class QuickCreateUiState(
                 endParser = QuickTimeInputParser(time.plus(defaultDuration.duration)),
                 allDayDuration = AllDayDurationOption.DEFAULT,
             )
+
+        /**
+         * 新建事件且入口没有带时间：开始、结束都未输入（显示 `--:--`），由用户键入开始时间后再按默认时长预填结束。
+         * [time] 只是个占位值，保存 / 扩展前会因未输完而被拒绝。
+         */
+        internal fun blank(date: LocalDate, defaultDuration: QuickDurationOption = QuickDurationOption.DEFAULT) = QuickCreateUiState(
+            date = date,
+            time = LocalTime.MIDNIGHT,
+            defaultDuration = defaultDuration,
+            timeParser = QuickTimeInputParser(LocalTime.MIDNIGHT, "", editing = true),
+            endParser = QuickTimeInputParser(LocalTime.MIDNIGHT.plus(defaultDuration.duration), "", editing = true),
+            allDayDuration = AllDayDurationOption.DEFAULT,
+        )
     }
 }
 
@@ -189,6 +210,8 @@ internal class QuickCreateViewModel(
             val restored = savedStateHandle.get<Bundle>(QuickCreateHost.DRAFT)
             val restoredTime = restored?.getString("time")?.let(LocalTime::parse) ?: start.toLocalTime()
             val prefilled = restored?.getString("prefilled")?.let(LocalTime::parse) ?: start.toLocalTime()
+            // 新建事件不预填开始时间：只有带时间的入口或恢复草稿时才有预填值，其余情况开始 / 结束都从「--:--」开始由用户输入。
+            val blank = if (restored == null && presetTime == null) QuickCreateUiState.blank(start.toLocalDate(), prefs.defaultDuration) else null
             val selected = editable.firstOrNull { it.id == calendarArg } ?: editable.firstOrNull { it.id == prefs.defaultCalendarId } ?: editable.firstOrNull()
             _state.update {
                 it.copy(
@@ -196,10 +219,11 @@ internal class QuickCreateViewModel(
                     title = restored?.getString("title").orEmpty(),
                     error = restored?.getString("error"),
                     date = restored?.getString("date")?.let(LocalDate::parse) ?: start.toLocalDate(),
-                    time = restoredTime,
-                    timeParser = QuickTimeInputParser(prefilled, restored?.getString("digits").orEmpty(), restored?.getBoolean("editing") == true),
+                    time = blank?.time ?: restoredTime,
+                    timeParser = blank?.timeParser
+                        ?: QuickTimeInputParser(prefilled, restored?.getString("digits").orEmpty(), restored?.getBoolean("editing") == true),
                     allDay = restored?.getBoolean("allDay") == true,
-                    endParser = QuickTimeInputParser(
+                    endParser = blank?.endParser ?: QuickTimeInputParser(
                         restored?.getString("endPrefilled")?.let(LocalTime::parse) ?: start.toLocalTime().plus(prefs.defaultDuration.duration),
                         restored?.getString("endDigits").orEmpty(), restored?.getBoolean("endEditing") == true,
                     ),
@@ -241,6 +265,7 @@ internal class QuickCreateViewModel(
     fun setKeypadActive(active: Boolean, editingEnd: Boolean? = null) = updateDraft {
         it.copy(keypadActive = active, editingEnd = editingEnd ?: it.editingEnd)
     }
+    fun onKeypadBackspace() = updateDraft { it.withKeypadBackspace() }
     fun onKeypadChange(next: QuickTimeInputParser) = updateDraft { it.withKeypadInput(next) }
 
     private fun updateDraft(transform: (QuickCreateUiState) -> QuickCreateUiState) {
@@ -324,11 +349,12 @@ internal class QuickCreateViewModel(
     }
 }
 
-internal fun quickCreateStart(now: ZonedDateTime, date: LocalDate, time: LocalTime?): ZonedDateTime {
-    if (time != null) return QuickCreateDefaults.fromCell(date, time, now.zone)
-    val computed = QuickCreateDefaults.nextStartTime(now)
-    return if (date == now.toLocalDate()) computed else date.atTime(computed.toLocalTime()).atZone(now.zone)
-}
+/**
+ * 快捷创建的起点：带时间的入口（深链、挂件）用传入的时间；没有传入时间时只取日期，
+ * 开始时间不预填、留给用户输入（此前会预填下一个半点）。
+ */
+internal fun quickCreateStart(now: ZonedDateTime, date: LocalDate, time: LocalTime?): ZonedDateTime =
+    if (time != null) QuickCreateDefaults.fromCell(date, time, now.zone) else date.atStartOfDay(now.zone)
 
 /** 草稿里的提醒编码：`none` / `before:N` / `allday:offset:HH:mm`。 */
 internal fun formatReminder(spec: ReminderSpec?): String = when (spec) {

@@ -1,6 +1,7 @@
 package cn.vectory.calwidget.ui.quickcreate
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -29,10 +30,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.rememberTextMeasurer
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import cn.vectory.calwidget.core.domain.QuickTimeInputParser
@@ -40,8 +41,13 @@ import cn.vectory.calwidget.ui.theme.CalTypography
 import cn.vectory.calwidget.ui.theme.CalWidgetColors
 import java.time.LocalTime
 
-private val keypadRows = listOf("123", "456", "789", "C0⌫")
+private val keypadRows = listOf("123", "456", "789")
 
+/**
+ * 内嵌数字拨盘：1–9 三行，末行在 [showClear] 时是「清空 / 0 / 退格」，否则是两格宽的 0 与退格
+ * （快捷创建不设「清空」键：在结束时间上退格就清空开始时间，由 [onBackspace] 单独通知）。
+ * [onBackspace] 非空时退格键不再走 [onChange]——调用方需要区分「退格按在空缓冲上」与「非法数字被忽略」，两者都表现为解析器状态不变。
+ */
 @Composable
 fun EmbeddedTimeKeypad(
     parser: QuickTimeInputParser,
@@ -50,44 +56,57 @@ fun EmbeddedTimeKeypad(
     compact: Boolean = false,
     keyHeight: Dp = 48.dp,
     rowSpacing: Dp = 6.dp,
+    showClear: Boolean = true,
+    onBackspace: (() -> Unit)? = null,
 ) {
     val haptics = LocalHapticFeedback.current
-    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(rowSpacing)) {
-        keypadRows.forEach { row ->
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 8.dp)) {
-                row.forEach { key ->
-                    Surface(
-                        onClick = {
-                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onChange(
-                                when (key) {
-                                    'C' -> parser.onClear()
-                                    '⌫' -> parser.onBackspace()
-                                    else -> parser.onDigitKey(key)
-                                },
-                            )
-                        },
-                        shape = RoundedCornerShape(14.dp),
-                        color = if (key.isDigit()) CalWidgetColors.controlContainer else MaterialTheme.colorScheme.surfaceContainer,
-                        modifier = Modifier.weight(1f).heightIn(min = keyHeight),
-                    ) {
-                        BoxWithConstraints(contentAlignment = Alignment.Center) {
-                            when (key) {
-                                'C' -> {
-                                    val style = MaterialTheme.typography.labelLarge
-                                    val textWidth = with(LocalDensity.current) {
-                                        rememberTextMeasurer().measure("清空", style, maxLines = 1).size.width.toDp()
-                                    }
-                                    if (compact && textWidth > maxWidth - 4.dp) Icon(Icons.Outlined.Clear, contentDescription = "清空")
-                                    else Text("清空", style = style, softWrap = false)
-                                }
-                                '⌫' -> Icon(Icons.AutoMirrored.Outlined.Backspace, contentDescription = "退格")
-                                else -> Text(key.toString(), style = CalTypography.keypadDigit)
-                            }
+    @Composable
+    fun Key(key: Char, modifier: Modifier) {
+        Surface(
+            onClick = {
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                when {
+                    key == '⌫' && onBackspace != null -> onBackspace()
+                    key == 'C' -> onChange(parser.onClear())
+                    key == '⌫' -> onChange(parser.onBackspace())
+                    else -> onChange(parser.onDigitKey(key))
+                }
+            },
+            shape = RoundedCornerShape(14.dp),
+            color = if (key.isDigit()) CalWidgetColors.controlContainer else MaterialTheme.colorScheme.surfaceContainer,
+            modifier = modifier.heightIn(min = keyHeight),
+        ) {
+            BoxWithConstraints(contentAlignment = Alignment.Center) {
+                when (key) {
+                    'C' -> {
+                        val style = MaterialTheme.typography.labelLarge
+                        val textWidth = with(LocalDensity.current) {
+                            rememberTextMeasurer().measure("清空", style, maxLines = 1).size.width.toDp()
                         }
+                        if (compact && textWidth > maxWidth - 4.dp) Icon(Icons.Outlined.Clear, contentDescription = "清空")
+                        else Text("清空", style = style, softWrap = false, maxLines = 1)
                     }
+                    '⌫' -> Icon(Icons.AutoMirrored.Outlined.Backspace, contentDescription = "退格")
+                    else -> Text(key.toString(), style = CalTypography.keypadDigit)
                 }
             }
+        }
+    }
+    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(rowSpacing)) {
+        val spacing = if (compact) 6.dp else 8.dp
+        keypadRows.forEach { row ->
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(spacing)) {
+                row.forEach { key -> Key(key, Modifier.weight(1f)) }
+            }
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(spacing)) {
+            if (showClear) {
+                Key('C', Modifier.weight(1f))
+                Key('0', Modifier.weight(1f))
+            } else {
+                Key('0', Modifier.weight(2f))
+            }
+            Key('⌫', Modifier.weight(1f))
         }
     }
 }

@@ -29,19 +29,70 @@ class QuickCreateEndTimeTest {
     }
 
     @Test
-    fun `在结束时间上退格先回到开始时间再删开始时间`() {
+    fun `在结束时间上退格直接清空开始时间 重新输入后结束再次预填`() {
         val typed = type(QuickCreateUiState.initial(date, prefilled), 9, 3, 0)
-        val back = typed.withKeypadInput(typed.endParser.onBackspace())
-        assertFalse(back.editingEnd)
-        assertEquals("09:30", back.timeParser.displayText)
-        // 开始被删成不完整：自动预填的结束时间失效（待补全）
-        val partial = back.withKeypadInput(back.timeParser.onBackspace())
+        // 焦点在结束时间时退格：开始、结束一起清空，回到开始时间（这是唯一的清空方式）
+        val cleared = typed.withKeypadBackspace()
+        assertFalse(cleared.editingEnd)
+        assertEquals("--:--", cleared.timeParser.maskText)
+        assertEquals("--:--", cleared.endParser.maskText)
+        assertEquals(QuickTimeInputParser.INCOMPLETE_MESSAGE, cleared.validationError())
+        val again = type(cleared, 1, 4, 3, 0)
+        assertEquals("14:30", again.timeParser.maskText)
+        assertEquals("15:30", again.endParser.maskText)
+        assertTrue(again.editingEnd)
+    }
+
+    @Test
+    fun `结束时间上被忽略的数字不清空时间`() {
+        val typed = type(QuickCreateUiState.initial(date, prefilled), 9, 3, 0) // 09:30 → 10:30，焦点在结束时间
+        // 小时第二位按 9 非法（29 时）：解析器忽略，状态不变——不能当成退格而清空起止时间
+        val invalid = typed.withKeypadInput(typed.endParser.onDigit(2)).withKeypadInput(typed.endParser.onDigit(2).onDigit(9))
+        assertEquals("2", invalid.endParser.buffer)
+        assertEquals("09:30", invalid.timeParser.maskText)
+        assertTrue(invalid.editingEnd)
+        // 结束时间已输满 4 位后再按数字：同样被忽略
+        val full = listOf(1, 5, 0, 0).fold(typed.endParser) { p, d -> p.onDigit(d) }.let { typed.withKeypadInput(it) }
+        assertEquals("15:00", full.endParser.maskText)
+        assertEquals(full, full.withKeypadInput(full.endParser.onDigit(7)))
+        assertEquals("09:30", full.timeParser.maskText)
+    }
+
+    @Test
+    fun `手输的结束时间先逐位退格 删空后再退格才清空开始时间`() {
+        val typed = type(QuickCreateUiState.initial(date, prefilled), 9, 3, 0)
+        val end = listOf(1, 5, 0, 0).fold(typed.endParser) { p, d -> p.onDigit(d) }.let { typed.withKeypadInput(it) }
+        var state = end
+        for (expected in listOf("15:0-", "15:--", "1-:--", "--:--")) {
+            state = state.withKeypadBackspace()
+            assertEquals(expected, state.endParser.maskText)
+            assertEquals("09:30", state.timeParser.maskText)
+            assertTrue(state.editingEnd)
+        }
+        // 结束时间已空（仍在结束时间上）：再一次退格才清空开始时间
+        state = state.withKeypadBackspace()
+        assertFalse(state.editingEnd)
+        assertEquals("--:--", state.timeParser.maskText)
+        assertEquals("--:--", state.endParser.maskText)
+        // 开始时间上的退格只删开始时间的末位
+        val restarted = listOf(1, 4, 3, 0).fold(state.timeParser) { p, d -> p.onDigit(d) }.let { state.withKeypadInput(it) }
+        assertEquals("14:30", restarted.timeParser.maskText)
+        val partial = restarted.copy(editingEnd = false).withKeypadBackspace()
+        assertEquals("14:3", partial.timeParser.displayText)
+    }
+
+    @Test
+    fun `点回开始时间删成不完整时结束失效 补全后重新预填`() {
+        val typed = type(QuickCreateUiState.initial(date, prefilled), 9, 3, 0)
+        // 点开始时间字段回到开始时间（editingEnd = false），退格删成不完整：自动预填的结束失效（待补全）
+        val partial = typed.copy(editingEnd = false).let { it.withKeypadInput(it.timeParser.onBackspace()) }
         assertEquals("09:3", partial.timeParser.displayText)
         assertTrue(partial.endParser.confirm() is QuickTimeInputParser.Confirm.Incomplete)
+        assertEquals("--:--", partial.endParser.maskText)
         assertEquals(QuickTimeInputParser.INCOMPLETE_MESSAGE, partial.validationError())
         // 补全后结束时间按默认时长重新预填，焦点跳到结束时间
         val completed = partial.withKeypadInput(partial.timeParser.onDigit(0))
-        assertEquals("10:30", completed.endParser.displayText)
+        assertEquals("10:30", completed.endParser.maskText)
         assertTrue(completed.editingEnd)
     }
 

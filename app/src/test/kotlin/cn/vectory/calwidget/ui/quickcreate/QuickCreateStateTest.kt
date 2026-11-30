@@ -30,15 +30,27 @@ class QuickCreateStateTest {
         val entered = state.withKeypadInput(state.timeParser.onDigit(9))
         assertEquals("09", entered.timeParser.displayText)
         assertNull(entered.confirmedInput())
-        assertEquals(prefilled, entered.withKeypadInput(entered.timeParser.onClear()).confirmedInput()?.time)
+        // 快捷拨盘没有「清空」键：重新键入完整时间后恢复可确认
+        val retyped = listOf(1, 4, 3, 0).fold(state.timeParser) { p, d -> p.onDigit(d) }.let { state.withKeypadInput(it) }
+        assertEquals(LocalTime.of(14, 30), retyped.confirmedInput()?.time)
     }
 
     @Test
-    fun fabAndWidgetPlusStartWithKeypad() {
-        val defaultStart = quickCreateStart(date.atTime(8, 5).atZone(ZoneId.systemDefault()), date, null)
-        val state = QuickCreateUiState.initial(defaultStart.toLocalDate(), defaultStart.toLocalTime())
+    fun fabPlusStartsWithEmptyTimeForUserInput() {
+        // 没有传入时间的入口只取日期，不再预填下一个半点。
+        val start = quickCreateStart(date.atTime(8, 5).atZone(ZoneId.systemDefault()), date, null)
+        assertEquals(date.atStartOfDay(ZoneId.systemDefault()), start)
+        val state = QuickCreateUiState.blank(date)
         assertTrue(state.keypadActive)
-        assertEquals(LocalTime.of(8, 30), state.confirmedInput()?.time)
+        assertNull(state.confirmedInput())
+        assertEquals(QuickTimeInputParser.INCOMPLETE_MESSAGE, state.validationError())
+        assertEquals("--:--", state.timeParser.maskText)
+        assertEquals("--:--", state.endParser.maskText)
+        // 输完开始时间：结束时间按默认时长预填，焦点跳到结束时间
+        val typed = listOf(9, 3, 0).fold(state.activeParser) { p, d -> p.onDigit(d) }.let { state.withKeypadInput(it) }
+        assertEquals("09:30", typed.timeParser.maskText)
+        assertEquals("10:30", typed.endParser.maskText)
+        assertTrue(typed.editingEnd)
     }
 
     @Test
@@ -56,15 +68,12 @@ class QuickCreateStateTest {
         assertEquals(LocalTime.of(9, 30), complete.time)
         assertEquals(LocalTime.of(10, 30), complete.endDateTime.toLocalTime())
 
-        // 输完开始时间后焦点在结束时间：第一次退格先回到开始时间，再退格才删开始时间的末位。
-        val backToStart = complete.withKeypadInput(complete.activeParser.onBackspace())
-        assertFalse(backToStart.editingEnd)
-        val backspace = backToStart.withKeypadInput(backToStart.timeParser.onBackspace())
-        assertEquals(LocalTime.of(9, 30), backspace.time)
-        assertEquals("09:3", backspace.timeParser.displayText)
-        val cleared = backspace.withKeypadInput(backspace.timeParser.onClear())
-        assertEquals(prefilled, cleared.time)
-        assertEquals("14:30", cleared.timeParser.displayText)
+        // 输完开始时间后焦点在结束时间：此时退格直接清空开始时间并回到开始时间（拨盘没有「清空」键）。
+        val cleared = complete.withKeypadBackspace()
+        assertFalse(cleared.editingEnd)
+        assertEquals("--:--", cleared.timeParser.maskText)
+        assertEquals("--:--", cleared.endParser.maskText)
+        assertEquals(QuickTimeInputParser.INCOMPLETE_MESSAGE, cleared.validationError())
     }
 
     @Test
@@ -99,11 +108,12 @@ class QuickCreateStateTest {
     }
 
     @Test
-    fun explicitTodayAfter2330DefaultsToTomorrowAtNine() {
+    fun startTimeComesOnlyFromAnExplicitTime() {
         val now = date.atTime(23, 45).atZone(ZoneId.of("Asia/Taipei"))
-        assertEquals(date.plusDays(1).atTime(9, 0).atZone(now.zone), quickCreateStart(now, date, null))
+        // 没有传入时间：只取日期，开始时间留给用户输入（不再预填下一个半点、也不再顺延到次日 09:00）。
+        assertEquals(date.atStartOfDay(now.zone), quickCreateStart(now, date, null))
+        assertEquals(date.plusDays(3).atStartOfDay(now.zone), quickCreateStart(now, date.plusDays(3), null))
         assertEquals(date.atTime(23, 30).atZone(now.zone), quickCreateStart(now, date, LocalTime.of(23, 30)))
-        assertEquals(date.plusDays(3).atTime(9, 0).atZone(now.zone), quickCreateStart(now, date.plusDays(3), null))
     }
 
     @Test
@@ -132,17 +142,14 @@ class QuickCreateStateTest {
         assertEquals("073", partial.timeParser.buffer)
         val complete = partial.withKeypadInput(partial.timeParser.onDigit(0))
         assertEquals(LocalTime.of(7, 30), complete.handoff("session")?.startTime)
-        // 开始时间输完后焦点在结束时间：第一次退格先回到开始时间，再退格才删开始时间的末位。
-        val backToStart = complete.withKeypadInput(complete.activeParser.onBackspace())
-        assertFalse(backToStart.editingEnd)
-        val backspace = backToStart.withKeypadInput(backToStart.timeParser.onBackspace())
-        assertNull(backspace.handoff("session"))
-        assertEquals("073", backspace.timeParser.buffer)
-        val empty = (1..3).fold(backspace) { state, _ -> state.withKeypadInput(state.timeParser.onBackspace()) }
-        assertTrue(empty.timeParser.editing)
-        assertEquals("", empty.timeParser.buffer)
-        assertNull(empty.handoff("session"))
-        assertEquals(prefilled, empty.withKeypadInput(empty.timeParser.onClear()).handoff("session")?.startTime)
+        // 开始时间输完后焦点在结束时间：退格直接清空开始时间，交接随之被拒绝；「清空」回到预填时间后可交接。
+        val cleared = complete.withKeypadBackspace()
+        assertFalse(cleared.editingEnd)
+        assertTrue(cleared.timeParser.editing)
+        assertEquals("", cleared.timeParser.buffer)
+        assertNull(cleared.handoff("session"))
+        val retyped = listOf(1, 4, 3, 0).fold(cleared.timeParser) { p, d -> p.onDigit(d) }.let { cleared.withKeypadInput(it) }
+        assertEquals(LocalTime.of(14, 30), retyped.handoff("session")?.startTime)
         val allDay = requireNotNull(partial.copy(allDay = true).handoff("session"))
         assertTrue(allDay.allDay)
         assertEquals(prefilled, allDay.startTime)

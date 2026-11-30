@@ -98,9 +98,17 @@ class QuickCreateSessionsTest {
             compose.onNodeWithContentDescription("新建日程").performClick()
             title.assertIsDisplayed()
             compose.onNodeWithText("First draft").assertDoesNotExist()
+            // 新会话开始时间为空：此时点「完整模式」会被拦截（时间未输完），抽屉与编辑器都有「日程标题」，不能拿它判断已交接。
+            compose.onNodeWithContentDescription("开始时间 待补全").assertIsDisplayed()
             compose.onNodeWithContentDescription("完整模式").performClick()
-            compose.onNodeWithContentDescription("日程标题").assertIsDisplayed()
+            compose.onNodeWithContentDescription("保存").assertDoesNotExist()
+            for (digit in listOf("1", "4", "3", "0")) compose.onNode(hasTextExactly(digit)).performClick()
+            compose.onNodeWithContentDescription("完整模式").performClick()
+            // 已切到完整编辑器：顶栏有编辑器专属的「保存」，交接的是刚确认的时间；返回后两边都关闭。
+            compose.onNodeWithContentDescription("保存").assertIsDisplayed()
+            compose.onNodeWithContentDescription("开始时间 14:30").assertIsDisplayed()
             scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
+            compose.onNodeWithContentDescription("保存").assertDoesNotExist()
             compose.onNodeWithText("新建日程").assertDoesNotExist()
         }
     }
@@ -161,12 +169,17 @@ class QuickCreateSessionsTest {
     fun unfinishedTimeBlocksExpansionUntilCorrected() {
         grantNotifications()
         ActivityScenario.launch<MainActivity>(DeepLink.intent(context, Routes.quickCreate(null, null, null))).use {
+            // 没有带时间的入口：开始时间为空，由用户输入（等抽屉入场动画结束再断言）。
+            compose.waitUntil(5_000) { compose.onAllNodesWithContentDescription("开始时间 待补全").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithContentDescription("开始时间 待补全").assertIsDisplayed()
             for (digit in listOf("7", "3", "0")) compose.onNode(hasTextExactly(digit)).performClick()
-            // 输满 4 位后焦点跳到结束时间（已按默认时长预填 08:30）：第一次退格退回开始时间，第二次才删开始时间的末位。
+            // 输满 4 位后焦点跳到结束时间（已按默认时长预填 08:30）；此时退格直接清空开始时间（没有「清空」键）。
             compose.onNodeWithContentDescription("结束时间 08:30").assertIsDisplayed()
             compose.onNodeWithContentDescription("退格").performClick()
-            compose.onNodeWithContentDescription("开始时间 07:30").assertIsDisplayed()
-            compose.onNodeWithContentDescription("退格").performClick()
+            compose.onNodeWithContentDescription("开始时间 待补全").assertIsDisplayed()
+            compose.onNodeWithContentDescription("结束时间 待补全").assertIsDisplayed()
+            // 重新输入但停在 3 位：未输完的开始时间
+            for (digit in listOf("7", "3")) compose.onNode(hasTextExactly(digit)).performClick()
             val expand = compose.onNodeWithContentDescription("完整模式")
             repeat(2) {
                 expand.performClick()
@@ -514,8 +527,10 @@ class QuickCreateSessionsTest {
     fun widgetSaveRejectsSecondSubmissionInSameSession() {
         withTestCalendars(context, listOf("测试日历")) { ids ->
             val id = ids.single()
+            // 带时间的入口才有预填开始时间（不带时间的入口开始时间为空、由用户输入）；本用例考察保存期间的二次提交。
             val intent = Intent(context, WidgetQuickCreateActivity::class.java)
                 .putExtra(WidgetQuickCreateActivity.EXTRA_CALENDAR_ID, id)
+                .putExtra(WidgetQuickCreateActivity.EXTRA_TIME, "09:30")
             ActivityScenario.launch<WidgetQuickCreateActivity>(intent).use { scenario ->
                 compose.onNodeWithContentDescription("日程标题").performClick().performTextInput("One saved event")
                 scenario.onActivity { activity ->

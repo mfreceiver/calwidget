@@ -113,7 +113,7 @@ class QuickCreateCompactLayoutTest {
                     key(digit).assertHeightIsAtLeast(44.dp).inside(visible)
                 }
                 inSheet(hasContentDescription("退格")).assertIsDisplayed().inside(visible)
-                inSheet(hasTextExactly("清空")).assertIsDisplayed().inside(visible)
+                inSheet(hasTextExactly("清空")).assertDoesNotExist()  // 没有「清空」键：在结束时间上退格即清空开始时间
 
                 val save = inSheet(hasTextExactly("保存日程")).assertHeightIsAtLeast(44.dp).inside(visible)
                 assertTrue("保存按钮在左列，不应与拨盘重叠：$save vs $keyOne", save.right <= keyOne.left)
@@ -395,7 +395,7 @@ class QuickCreateCompactLayoutTest {
                     inSheet(hasText("12:10")).assertIsDisplayed().inside(visible)
                     for (digit in listOf("1", "5", "9", "0")) key(digit).assertHeightIsAtLeast(44.dp).inside(visible)
                     inSheet(hasContentDescription("退格")).assertIsDisplayed().inside(visible)
-                    inSheet(hasTextExactly("清空")).assertIsDisplayed().inside(visible)
+                    inSheet(hasTextExactly("清空")).assertDoesNotExist()  // 没有「清空」键：在结束时间上退格即清空开始时间
                     val save = inSheet(hasTextExactly("保存日程")).assertHeightIsAtLeast(44.dp).inside(visible)
                     assertTrue("保存按钮在左列，不应与拨盘重叠", save.right <= key("1").getUnclippedBoundsInRoot().left)
                 } finally {
