@@ -40,7 +40,7 @@ data class WidgetAgenda(
 
 /**
  * 桌面挂件数据投影（docs/DESIGN.md §8.2）：窗口 `[today 00:00, today+7d 00:00)`，排除已结束实例，
- * 排序=发生日期升序 → 全天置顶 → 定时按开始时间；固定条数 + `+K`。
+ * 排序=发生日期升序 → 全天置顶 → 定时按开始时间；按 `maxItems` 截断并返回溢出数（挂件传 `MAX_ROWS`，即全部展示）。
  */
 object WidgetAgendaProjector {
     const val WINDOW_DAYS = 7L

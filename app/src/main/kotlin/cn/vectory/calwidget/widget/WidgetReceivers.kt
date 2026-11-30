@@ -2,11 +2,15 @@ package cn.vectory.calwidget.widget
 
 import android.app.AlarmManager
 import android.app.PendingIntent
+import android.appwidget.AppWidgetManager
+import android.appwidget.AppWidgetProvider
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import androidx.glance.appwidget.GlanceAppWidget
+import androidx.glance.appwidget.GlanceAppWidgetManager
 import androidx.glance.appwidget.GlanceAppWidgetReceiver
-import androidx.glance.appwidget.updateAll
 import cn.vectory.calwidget.di.AppGraph
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CoroutineScope
@@ -33,12 +37,26 @@ class Widget4x2Receiver : GlanceAppWidgetReceiver() {
 object WidgetUpdater {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
+    /**
+     * 按 Receiver 各自枚举实例并用对应规格更新。不能用 `updateAll`：Glance 1.1.1 以挂件类的 canonical name
+     * 匹配 Receiver，2×2 与 4×2 共用 `AgendaWidget` 会被互相匹配，两个协程竞争后任一挂件都可能被对方的
+     * 行布局（角标 / 日期胶囊）覆盖。
+     */
     fun update(context: Context) {
         val ctx = context.applicationContext
         scope.launch {
-            runCatching { AgendaWidget.SMALL.updateAll(ctx) }
-            runCatching { AgendaWidget.WIDE.updateAll(ctx) }
+            runCatching { AgendaWidget.SMALL.updateInstances(ctx, Widget2x2Receiver::class.java) }
+            runCatching { AgendaWidget.WIDE.updateInstances(ctx, Widget4x2Receiver::class.java) }
         }
+    }
+}
+
+/** 更新 [receiver] 名下的全部挂件实例（`GlanceAppWidgetReceiver.onUpdate` 之外的唯一刷新入口）。 */
+private suspend fun GlanceAppWidget.updateInstances(context: Context, receiver: Class<out AppWidgetProvider>) {
+    val manager = AppWidgetManager.getInstance(context) ?: return
+    val glance = GlanceAppWidgetManager(context)
+    for (id in manager.getAppWidgetIds(ComponentName(context, receiver))) {
+        update(context, glance.getGlanceIdBy(id))
     }
 }
 

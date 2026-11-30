@@ -38,7 +38,7 @@ internal fun Context.appEntryPoint(): AppEntryPoint =
     EntryPointAccessors.fromApplication(applicationContext, AppEntryPoint::class.java)
 
 /**
- * 挂件数据加载：可见日历、窗口 [今天 0 点, 今天+7 天 0 点)，投影为固定条数的行。
+ * 挂件数据加载：可见日历、窗口 [今天 0 点, 今天+7 天 0 点)，窗口内未结束的日程**全部**投影为行，挂件内滚动展示。
  * 全部在 IO 线程完成；任何异常降级为空列表（挂件永不崩溃）。
  */
 object WidgetAgendaLoader {
@@ -46,9 +46,14 @@ object WidgetAgendaLoader {
     const val NO_ACCOUNT_TEXT = WidgetAgendaProjector.NO_ACCOUNT_TEXT
     const val WINDOW_DAYS = 7L
 
+    /**
+     * 单次投影最多渲染的行数：7 天内全部展示，此上限只防极端日历撑爆 RemoteViews 的 binder 包体（每行约 1KB），
+     * 正常使用远不会触达。
+     */
+    const val MAX_ROWS = 200
+
     class Loaded(
         val agenda: WidgetAgenda,
-        val totalCount: Int,
         val hasConflicts: Boolean,
         val noAccount: Boolean,
         val openMainIntent: Intent,
@@ -73,7 +78,6 @@ object WidgetAgendaLoader {
         val ctx = context.applicationContext
         Loaded(
             agenda = agenda,
-            totalCount = agenda.rows.size + agenda.overflowCount,
             hasConflicts = hasConflicts,
             noAccount = noAccount,
             openMainIntent = Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),
@@ -106,7 +110,7 @@ object WidgetAgendaLoader {
         val items = schedule.occurrences(rows, windowStart, windowEnd, zone)
             .filter { it.event.syncStatus != SyncStatus.DELETED_LOCAL }
             .map { AgendaInput(it.event.id, it.event.summary.ifBlank { "(无标题)" }, colorOf[it.event.calendarId] ?: "#2F6BFF", it.occurrence) }
-        return WidgetAgendaProjector.project(now, zone, items, AgendaWidget.MAX_ITEMS.coerceAtLeast(1) * 2)
+        return WidgetAgendaProjector.project(now, zone, items, MAX_ROWS)
     }
 
     /** 可用于提醒/重绘：某窗口内的日程（仅可见日历）。 */

@@ -10,15 +10,19 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.graphics.toColorInt
+import androidx.glance.ExperimentalGlanceApi
 import androidx.glance.GlanceId
 import androidx.glance.GlanceModifier
 import androidx.glance.LocalSize
+import androidx.glance.action.Action
 import androidx.glance.action.clickable
 import androidx.glance.appwidget.GlanceAppWidget
 import androidx.glance.appwidget.SizeMode
 import androidx.glance.appwidget.action.actionStartActivity
 import androidx.glance.appwidget.appWidgetBackground
 import androidx.glance.appwidget.cornerRadius
+import androidx.glance.appwidget.lazy.LazyColumn
+import androidx.glance.appwidget.lazy.items
 import androidx.glance.appwidget.provideContent
 import androidx.glance.background
 import androidx.glance.color.ColorProvider as DayNight
@@ -37,21 +41,21 @@ import androidx.glance.text.FontWeight
 import androidx.glance.text.Text
 import androidx.glance.text.TextStyle
 import androidx.glance.unit.ColorProvider
+import cn.vectory.calwidget.core.domain.WidgetRow
 
 /**
- * 桌面挂件（REQUIREMENTS §5，DESIGN §8）：Glance 1.1.1，`SizeMode.Responsive` + `LocalSize` 决定行槽位数
- * （2×2 / 4×2 默认 3–4 条，纵向拉伸可扩展至 6–7 条）。窗口 [今天, 今天+6]，隐藏已结束（进行中强调）。
+ * 桌面挂件（REQUIREMENTS §5，DESIGN §8）：Glance 1.1.1。窗口 [今天, 今天+6] 内未结束的日程**全部**展示，
+ * 列表区可上下滚动（`LazyColumn` → `ListView`），表头固定不滚；`SizeMode.Responsive` + `LocalSize` 只决定左右内边距。
  * 统一纯净白色浅色卡片 / 深灰蓝深色卡片，无壁纸取色染色；
- * 内容 = 表头（日期标签 + 「+」 + 冲突红点）+ 等高行（色点 + 单行标题 + 右对齐日期/偏移与紧凑时间）；
- * 放不下时末行槽位让给「+K」，内容高度恒为「槽位数 × 行距」。
+ * 内容 = 表头（日期标签 + 「+」 + 冲突红点）+ 等高行（色点 + 单行标题 + 右对齐日期/偏移与紧凑时间）。
  * 4×2 宽卡显示完整日期标签（「今天」「明天」及后续 `M月d日`）；2×2 保留紧凑 `+N` 角标。
- * 行点击 → WidgetEventDetailActivity；「+」 → WidgetQuickCreateActivity；表头/空白 → MainActivity。
+ * 行点击 → WidgetEventDetailActivity；「+」 → WidgetQuickCreateActivity；表头/空态 → MainActivity 或快捷创建。
  */
 class AgendaWidget private constructor(private val variant: Variant) : GlanceAppWidget() {
 
     enum class Variant { SMALL, WIDE }
 
-    /** 候选尺寸：覆盖 2×2 与 4×2 的默认格子及纵向拉伸尺寸，LocalSize 取最接近的一档决定条数。 */
+    /** 候选尺寸：覆盖 2×2 与 4×2 的默认格子及纵向拉伸尺寸，LocalSize 取最接近的一档决定左右内边距。 */
     override val sizeMode: SizeMode = SizeMode.Responsive(
         setOf(
             DpSize(110.dp, 110.dp), DpSize(140.dp, 140.dp), DpSize(180.dp, 150.dp),
@@ -67,8 +71,6 @@ class AgendaWidget private constructor(private val variant: Variant) : GlanceApp
     }
 
     companion object {
-        /** 设计上限：任意尺寸最多展示 7 行（纵向拉满）。 */
-        const val MAX_ITEMS = 7
         val SMALL: AgendaWidget = AgendaWidget(Variant.SMALL)
         val WIDE: AgendaWidget = AgendaWidget(Variant.WIDE)
     }
@@ -78,22 +80,18 @@ class AgendaWidget private constructor(private val variant: Variant) : GlanceApp
 internal val VERTICAL_PAD = 10.dp
 /** 表头行高：24sp 加号需要的最小高度，同时是「+」的点击区。 */
 internal val HEADER_HEIGHT = 26.dp
-/** 表头与首行之间的间距。 */
+/** 表头与列表之间的间距。 */
 internal val HEADER_GAP = 4.dp
-/** 行距：事件行与末行「+K」统一高度（13sp 单行文字 + 上下各约 2dp 余量）。 */
+/** 行距：列表中每一行的高度（13sp 单行文字 + 上下各约 2dp 余量）。 */
 internal val ROW_HEIGHT = 21.dp
-/** 「+K」行的起始缩进：与标题列对齐（色点 7dp + 间距 7dp）。 */
-private val TITLE_INSET = 14.dp
-/** 任意尺寸至少展示的行槽位数（REQUIREMENTS §5：默认高度 3–4 条）。 */
-private const val MIN_ITEMS = 3
 
 /**
- * 行槽位数：挂件高度扣掉上下内边距与表头后按 [ROW_HEIGHT] 整除，最少 [MIN_ITEMS]、最多 [AgendaWidget.MAX_ITEMS]。
- * 溢出时末行槽位显示「+K」，所以内容高度恒为「槽位数 × 行距」——Glance 只选能放进实际尺寸的档位，各档位都不会裁剪。
+ * `LazyColumn` 的稳定行 id：事件 id 哈希（高 31 位）+ 实例开始分钟（低 32 位）。
+ * ListView 按 id 复用行视图，同一实例刷新前后 id 不变，不会串行；恒为非负。
  */
-internal fun maxItemsFor(height: Dp): Int =
-    (((height - VERTICAL_PAD * 2 - HEADER_HEIGHT - HEADER_GAP) / ROW_HEIGHT).toInt())
-        .coerceIn(MIN_ITEMS, AgendaWidget.MAX_ITEMS)
+internal fun rowItemId(eventId: String, occurrenceStartEpochMs: Long): Long =
+    (eventId.hashCode().toLong() and 0x7FFFFFFFL) shl 32 or
+        ((occurrenceStartEpochMs / 60_000L) and 0xFFFFFFFFL)
 
 private val WIDGET_BG = DayNight(day = Color(0xFFFFFFFF), night = Color(0xFF151A24))
 private val TEXT_PRIMARY = DayNight(day = Color(0xFF161B26), night = Color(0xFFE5EAF3))
@@ -111,17 +109,14 @@ private fun colorOf(hex: String): ColorProvider {
     return DayNight(day = Color(parsed), night = Color(parsed))
 }
 
-private fun action(intent: Intent): androidx.glance.action.Action =
+private fun action(intent: Intent): Action =
     actionStartActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP))
 
+@OptIn(ExperimentalGlanceApi::class)
 @Composable
 private fun AgendaContent(loaded: WidgetAgendaLoader.Loaded, variant: AgendaWidget.Variant) {
     val size = LocalSize.current
-    val slots = maxItemsFor(size.height)
     val horizontalPad = if (size.width >= 220.dp) 14.dp else 12.dp
-    // 放不下时末行槽位让给「+K」：内容高度恒为 槽位数 × 行距，不会多出一行被裁掉。
-    val overflow = if (loaded.totalCount > slots) loaded.totalCount - (slots - 1) else 0
-    val rows = loaded.agenda.rows.take(if (overflow > 0) slots - 1 else slots)
     val openMain = action(Intent(loaded.openMainIntent))
     val isWide = variant == AgendaWidget.Variant.WIDE
     Column(
@@ -158,90 +153,87 @@ private fun AgendaContent(loaded: WidgetAgendaLoader.Loaded, variant: AgendaWidg
         when {
             loaded.noAccount -> Centered(loaded.openMainIntent, WidgetAgendaLoader.NO_ACCOUNT_TEXT, TEXT_SECONDARY)
             loaded.agenda.rows.isEmpty() -> Centered(loaded.createTodayIntent, WidgetAgendaLoader.EMPTY_TEXT, TEXT_SECONDARY)
-            else -> Column(GlanceModifier.fillMaxWidth().defaultWeight()) {
-                rows.forEach { row ->
-                    Row(
-                        GlanceModifier.fillMaxWidth().height(ROW_HEIGHT)
-                            .clickable(action(loaded.detailIntent(row.eventId, row.occurrenceStart))),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Box(GlanceModifier.size(7.dp).background(colorOf(row.color)).cornerRadius(4.dp)) {}
-                        Spacer(GlanceModifier.width(7.dp))
-                        Text(
-                            row.title.ifBlank { "(无标题)" },
-                            modifier = GlanceModifier.defaultWeight(),
-                            style = TextStyle(
-                                color = TEXT_PRIMARY,
-                                fontSize = fs(13f),
-                                fontWeight = if (row.ongoing) FontWeight.Bold else FontWeight.Normal,
-                            ),
-                            maxLines = 1,
-                        )
-                        Spacer(GlanceModifier.width(6.dp))
-                        if (isWide) {
-                            val dateLabel = row.dateText.ifBlank {
-                                if (row.dayOffsetDays == 0) "今天" else "+${row.dayOffsetDays}"
-                            }
-                            val isTodayRow = row.dayOffsetDays == 0
-                            Box(
-                                GlanceModifier
-                                    .background(if (isTodayRow) TODAY_BADGE_BG else BADGE_BG)
-                                    .cornerRadius(8.dp)
-                                    .padding(horizontal = 6.dp, vertical = 2.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    dateLabel,
-                                    style = TextStyle(
-                                        color = if (isTodayRow) ACCENT_PRIMARY else BADGE_TEXT,
-                                        fontSize = fs(11f),
-                                        fontWeight = FontWeight.Medium,
-                                    ),
-                                    maxLines = 1,
-                                )
-                            }
-                            Spacer(GlanceModifier.width(5.dp))
-                        } else if (row.dayOffsetDays > 0) {
-                            Box(
-                                GlanceModifier
-                                    .background(BADGE_BG)
-                                    .cornerRadius(10.dp)
-                                    .padding(horizontal = 4.dp, vertical = 1.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    "+${row.dayOffsetDays}",
-                                    style = TextStyle(color = BADGE_TEXT, fontSize = fs(10f), fontWeight = FontWeight.Medium),
-                                    maxLines = 1,
-                                )
-                            }
-                            Spacer(GlanceModifier.width(3.dp))
-                        }
-                        Text(
-                            row.timeText,
-                            style = TextStyle(
-                                color = if (row.ongoing) ACCENT_PRIMARY else TEXT_SECONDARY,
-                                fontSize = fs(12f),
-                                fontWeight = if (row.ongoing) FontWeight.Medium else FontWeight.Normal,
-                            ),
-                            maxLines = 1,
-                        )
-                    }
+            // 7 天内全部展示：列表区占满表头以下的剩余高度，放不下时在挂件内上下滚动。
+            else -> LazyColumn(GlanceModifier.fillMaxWidth().defaultWeight()) {
+                items(
+                    loaded.agenda.rows,
+                    itemId = { row -> rowItemId(row.eventId, row.occurrenceStart.toEpochMilli()) },
+                ) { row ->
+                    AgendaRow(row, isWide, action(loaded.detailIntent(row.eventId, row.occurrenceStart)))
                 }
-                if (overflow > 0) {
-                    // 末行「+K」：与事件行等高、缩进到标题列，不再额外占一行。
-                    Row(GlanceModifier.fillMaxWidth().height(ROW_HEIGHT), verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            "+$overflow",
-                            modifier = GlanceModifier.padding(start = TITLE_INSET),
-                            style = TextStyle(color = TEXT_SECONDARY, fontSize = fs(12f)),
-                            maxLines = 1,
-                        )
-                    }
-                }
-                if (variant != AgendaWidget.Variant.SMALL) Spacer(GlanceModifier.defaultWeight())
             }
         }
+    }
+}
+
+/** 一行日程：色点 + 单行标题 + （2×2）偏移角标 / （4×2）日期胶囊 + 右对齐时间。 */
+@Composable
+private fun AgendaRow(row: WidgetRow, isWide: Boolean, onClick: Action) {
+    Row(
+        GlanceModifier.fillMaxWidth().height(ROW_HEIGHT).clickable(onClick),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(GlanceModifier.size(7.dp).background(colorOf(row.color)).cornerRadius(4.dp)) {}
+        Spacer(GlanceModifier.width(7.dp))
+        Text(
+            row.title.ifBlank { "(无标题)" },
+            modifier = GlanceModifier.defaultWeight(),
+            style = TextStyle(
+                color = TEXT_PRIMARY,
+                fontSize = fs(13f),
+                fontWeight = if (row.ongoing) FontWeight.Bold else FontWeight.Normal,
+            ),
+            maxLines = 1,
+        )
+        Spacer(GlanceModifier.width(6.dp))
+        if (isWide) {
+            val dateLabel = row.dateText.ifBlank {
+                if (row.dayOffsetDays == 0) "今天" else "+${row.dayOffsetDays}"
+            }
+            val isTodayRow = row.dayOffsetDays == 0
+            Box(
+                GlanceModifier
+                    .background(if (isTodayRow) TODAY_BADGE_BG else BADGE_BG)
+                    .cornerRadius(8.dp)
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    dateLabel,
+                    style = TextStyle(
+                        color = if (isTodayRow) ACCENT_PRIMARY else BADGE_TEXT,
+                        fontSize = fs(11f),
+                        fontWeight = FontWeight.Medium,
+                    ),
+                    maxLines = 1,
+                )
+            }
+            Spacer(GlanceModifier.width(5.dp))
+        } else if (row.dayOffsetDays > 0) {
+            Box(
+                GlanceModifier
+                    .background(BADGE_BG)
+                    .cornerRadius(10.dp)
+                    .padding(horizontal = 4.dp, vertical = 1.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    "+${row.dayOffsetDays}",
+                    style = TextStyle(color = BADGE_TEXT, fontSize = fs(10f), fontWeight = FontWeight.Medium),
+                    maxLines = 1,
+                )
+            }
+            Spacer(GlanceModifier.width(3.dp))
+        }
+        Text(
+            row.timeText,
+            style = TextStyle(
+                color = if (row.ongoing) ACCENT_PRIMARY else TEXT_SECONDARY,
+                fontSize = fs(12f),
+                fontWeight = if (row.ongoing) FontWeight.Medium else FontWeight.Normal,
+            ),
+            maxLines = 1,
+        )
     }
 }
 
