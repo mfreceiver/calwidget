@@ -142,6 +142,16 @@ data class CalendarUiState(
     fun showingDate(date: LocalDate): CalendarUiState = anchoredOn(mode, date)
 
     /**
+     * 列表「今」与外部跳转：月、周视图同 [showingDate]；列表视图若 [date] 已在当前加载窗口内则**复用窗口**，只更新定位目标
+     * 与选中日（条目不必重建，近距离跳转才能做滚动过渡；目标日没有日程时仍按定位目标插入提示行），否则以它为中心重建窗口。
+     */
+    fun jumpToDate(date: LocalDate): CalendarUiState {
+        if (mode != CalendarViewMode.LIST || date !in agendaStart..agendaEnd) return showingDate(date)
+        val clamped = date.coerceIn(pageableRange(mode, weekStartDay()))
+        return copy(selectedDate = clamped, anchorDate = clamped, agendaTarget = clamped)
+    }
+
+    /**
      * 切到 [mode] 并定位到含 [date] 的页：月视图锚点为 [date] 所在月（夹到可翻页月份）并选中其网格内最近的日期，
      * 周视图锚点为它所在周（夹到可翻页范围）的周首日，列表视图以它为阅读起点并重建加载窗口。
      */
@@ -399,10 +409,10 @@ class CalendarViewModel @Inject constructor(
         reload()
     }
 
-    /** 跳转到指定日期（列表「今」、外部 deep link）：列表视图会以它为中心重建加载窗口。 */
+    /** 跳转到指定日期（列表「今」、外部 deep link）：列表视图在目标已加载时复用窗口，否则以它为中心重建。 */
     fun showDate(date: LocalDate) {
         userTouched = true
-        _state.update { it.showingDate(date) }
+        _state.update { it.jumpToDate(date) }
         reload()
     }
 

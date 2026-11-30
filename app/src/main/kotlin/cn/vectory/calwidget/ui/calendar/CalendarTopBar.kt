@@ -17,7 +17,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CalendarViewMonth
 import androidx.compose.material.icons.outlined.CalendarViewWeek
@@ -33,11 +33,17 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.LocalContentColor
+
 import androidx.compose.material3.Text
+import androidx.compose.runtime.CompositionLocalProvider
+
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
@@ -52,7 +58,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import cn.vectory.calwidget.ui.common.EventText
 import cn.vectory.calwidget.ui.theme.CalTypography
-import cn.vectory.calwidget.ui.theme.CalWidgetColors
 import java.time.LocalDate
 
 /** 顶栏动作由日历页处理。 */
@@ -179,7 +184,6 @@ private fun ViewModeButton(mode: CalendarViewMode, height: Dp, onMode: () -> Uni
         label = null,
         description = mode.switchDescription(),
         height = height,
-        container = CalWidgetColors.controlContainer,
         content = MaterialTheme.colorScheme.onSurface,
         onClick = onMode,
     ) { Icon(mode.nextIcon(), contentDescription = null, modifier = Modifier.size(20.dp)) }
@@ -206,14 +210,14 @@ private fun syncLabels(sync: SyncStatusUi): SyncLabels = when {
 private fun SyncIndicator(sync: SyncStatusUi, label: String?, description: String, height: Dp, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val problem = sync.hasAccount && !sync.isSyncing && (sync.showConflictDot || sync.lastSyncHadProblems)
+    // 无底色：正常态用次要色，出问题时用错误色图标。
     StatusCapsule(
         label, description, height,
-        if (problem) colors.errorContainer else colors.secondaryContainer,
-        if (problem) colors.onErrorContainer else colors.onSecondaryContainer,
+        if (problem) colors.error else colors.onSurfaceVariant,
         onClick = onClick,
     ) {
         if (sync.isSyncing) {
-            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = colors.onSecondaryContainer)
+            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = colors.onSurfaceVariant)
         } else {
             val icon = when {
                 problem -> Icons.Outlined.SyncProblem
@@ -227,12 +231,15 @@ private fun SyncIndicator(sync: SyncStatusUi, label: String?, description: Strin
     }
 }
 
+/**
+ * 顶栏的动作胶囊：只有图标（或图标 + 文字），没有底色。按下时的反馈裁成胶囊形——与内容轮廓一致，
+ * 不再是 48dp 点击区的矩形；点击区仍保证至少 48dp。
+ */
 @Composable
 private fun StatusCapsule(
     label: String?,
     description: String,
     height: Dp,
-    container: Color,
     content: Color,
     iconAfterLabel: Boolean = false,
     onClick: () -> Unit,
@@ -240,18 +247,19 @@ private fun StatusCapsule(
 ) {
     Box(
         Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+            .clip(RoundedCornerShape(50))
             .clickable(role = Role.Button, onClick = onClick)
             .semantics { contentDescription = description },
         contentAlignment = Alignment.Center,
     ) {
-        Surface(shape = CircleShape, color = container, contentColor = content, modifier = Modifier.clearAndSetSemantics { }) {
+        CompositionLocalProvider(LocalContentColor provides content) {
             Row(
                 Modifier.widthIn(min = height).heightIn(min = height).padding(horizontal = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (!iconAfterLabel) icon()
-                if (label != null) Text(label, style = capsuleStyle, maxLines = 1, softWrap = false, overflow = TextOverflow.Clip)
+                if (label != null) Text(label, style = capsuleStyle, color = content, maxLines = 1, softWrap = false, overflow = TextOverflow.Clip)
                 if (iconAfterLabel) icon()
             }
         }

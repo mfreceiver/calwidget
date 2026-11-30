@@ -55,6 +55,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
 import java.time.LocalDate
 import java.time.ZoneId
+import kotlin.math.abs
 
 internal class AgendaCallbacks(
     val onOpenDetail: (eventId: String, occurrenceStart: Long?) -> Unit,
@@ -85,8 +86,15 @@ internal sealed interface AgendaItem {
 
 private const val EDGE_ITEMS = 5
 
-/** 待定位的日期：[animate] 为 true 时用滚动过渡（「今」、外部跳转），否则直接落位（进入列表）。 */
-private class Pending(val date: LocalDate, val animate: Boolean)
+/** 目标与当前位置相隔不超过这么多项时才用滚动过渡；更远时直接落位（见 [Pending]）。 */
+private const val NEAR_JUMP_ITEMS = 8
+
+/**
+ * 待定位的日期：[animate] 为 true 时是用户主动跳转（「今」、外部跳转），否则直接落位（进入列表）。
+ * 即使是主动跳转，也只在目标与当前位置相隔不超过 [NEAR_JUMP_ITEMS] 项、且加载窗口没有为此重建时才滚动过渡——
+ * `animateScrollToItem` 对远处目标会先瞬移到目标附近再补一小段动画，看起来像方向不对的跳动，不如直接落位。
+ */
+private class Pending(val date: LocalDate, val animate: Boolean, val window: DateWindow? = null)
 
 /** 组装列表条目：日期组头与行、定位日没有日程时的一行提示、两端「查看更早 / 更晚」入口；既没有日程也没有定位目标时只有一条空态。 */
 internal fun agendaItems(
@@ -155,7 +163,7 @@ internal fun AgendaList(
     LaunchedEffect(jump) {
         val date = jump ?: return@LaunchedEffect
         callbacks.onJumpTo(date)
-        pending = Pending(date, animate = true)
+        pending = Pending(date, animate = true, window = window)
         onJumpConsumed()
     }
     LaunchedEffect(pending, items, state.loading, window) {
@@ -164,9 +172,16 @@ internal fun AgendaList(
         if (state.loading || window == null || target !in window) return@LaunchedEffect
         val index = items.indexOfFirst { it.date >= target }
         if (index >= 0) {
-            // 进入列表时直接落位；点「今」或外部跳转时滚动过渡过去。
-            if (request.animate) listState.animateScrollToItem(index) else listState.scrollToItem(index)
-            pending = null
+            // 进入列表时直接落位；主动跳转只在目标附近、加载窗口未重建（复用窗口）时滚动过渡，否则直接落位。
+            val delta = index - listState.firstVisibleItemIndex
+            val animate = request.animate && request.window != null && request.window === window && abs(delta) in 1..NEAR_JUMP_ITEMS
+            try {
+                if (animate) listState.animateScrollToItem(index) else listState.scrollToItem(index)
+            } finally {
+                // 手势抢占会取消滚动过渡：无论怎样都要结束这次定位，否则 pending 残留会一直压住可见日期的上报。
+                // 只清理仍是本次的请求：效果因新请求重启时，不能把新请求清掉。
+                if (pending === request) pending = null
+            }
         }
     }
     // 可见日期范围：定位完成前不回报（首帧还在窗口顶部，不是目标日期）。只统计日程条目（组头、行、提示），
@@ -199,8 +214,9 @@ internal fun AgendaList(
         }
     }
     // 滚动到边缘时自动扩展；该方向已探明没有日程时停止，由「查看更早 / 更晚」入口接管。
-    LaunchedEffect(nearStart, nearEnd, state.loading, items.size, state.agendaStartReached, state.agendaEndReached) {
-        if (state.loading || window == null) return@LaunchedEffect
+    // 定位进行中不扩展：扩窗会重建加载窗口，正在滚动过渡的近距离跳转就会被改成直接落位（落位后再按位置扩展）。
+    LaunchedEffect(nearStart, nearEnd, state.loading, items.size, state.agendaStartReached, state.agendaEndReached, pending) {
+        if (state.loading || window == null || pending != null) return@LaunchedEffect
         val towardPast = nearStart && !state.agendaStartReached
         val towardFuture = nearEnd && !state.agendaEndReached
         if (towardPast || towardFuture) callbacks.onReachEdge(towardPast, towardFuture)

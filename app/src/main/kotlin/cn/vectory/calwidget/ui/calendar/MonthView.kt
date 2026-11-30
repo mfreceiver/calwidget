@@ -6,7 +6,6 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Arrangement
@@ -41,6 +40,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.Measurable
 import androidx.compose.ui.layout.Placeable
@@ -283,7 +283,7 @@ private fun MonthWeekRow(
                 )
             }
             // 选中日整格高亮：在日期格点击区之上、日期带与色块之下（不消费点击）。
-            SelectedCellHighlight(selectedCol >= 0)
+            SelectedCellHighlight(bandPx, selectedCol >= 0)
             Box(Modifier.clearAndSetSemantics { }) { Text(weekNumber, style = CalTypography.weekNumber, color = MaterialTheme.colorScheme.onSurfaceVariant) }
             dates.forEach { date ->
                 DayBand(
@@ -368,13 +368,13 @@ private fun MonthWeekRow(
     }
 }
 
-/** 日期带：日号（今天红字加粗，选中日加粗；选中日的强调由整格高亮 [SelectedCellHighlight] 承担）+ 内联农历。语义由外层日期格提供，这里的文字对读屏隐藏。 */
+/** 日期带：日号（今天红字加粗，选中日加粗；选中日的强调由整格高亮 [SelectedCellHighlight] 承担，这里不改色）+ 内联农历。语义由外层日期格提供，这里的文字对读屏隐藏。 */
 /**
- * 选中日的整格高亮（直角矩形，与网格格完全对齐）：日期-农历那一条整条填充主色，其余部分铺淡主色，
- * 外框主色描边的透明度缓慢呼吸。本身不带点击（点击由最底层的日期格消费），只画图；测试环境会停用无限动画。
+ * 选中日的整格高亮：主色直角描边包住整个日期格（与网格格完全对齐，透明度缓慢呼吸），淡主色底只铺在日期带**下方**——
+ * 日期-农历那一条保持常规配色。本身不带点击（点击由最底层的日期格消费），只画图；测试环境会停用无限动画。
  */
 @Composable
-private fun SelectedCellHighlight(active: Boolean, modifier: Modifier = Modifier) {
+private fun SelectedCellHighlight(bandPx: Float, active: Boolean, modifier: Modifier = Modifier) {
     if (!active) {
         Box(modifier)
         return
@@ -387,21 +387,20 @@ private fun SelectedCellHighlight(active: Boolean, modifier: Modifier = Modifier
         animationSpec = infiniteRepeatable(tween(1_500, easing = FastOutSlowInEasing), RepeatMode.Reverse),
         label = "描边透明度",
     )
-    Column(
+    Box(
         modifier
-            .border(1.5.dp, primary.copy(alpha = borderAlpha))
-            .background(primary.copy(alpha = 0.12f)),
-    ) {
-        Box(Modifier.fillMaxWidth().height(BAND_HEIGHT).background(primary))
-    }
+            .drawBehind {
+                val top = bandPx.coerceIn(0f, size.height)
+                drawRect(primary.copy(alpha = 0.12f), topLeft = Offset(0f, top), size = Size(size.width, size.height - top))
+            }
+            .border(1.5.dp, primary.copy(alpha = borderAlpha)),
+    )
 }
 
 @Composable
 private fun DayBand(date: LocalDate, isToday: Boolean, isSelected: Boolean, inMonth: Boolean, lunar: String?) {
     val scheme = MaterialTheme.colorScheme
-    // 选中日的日期带整条填充主色，日号与农历在上层用 onPrimary；其余按今天 / 本月 / 相邻月取色。
     val numberColor = when {
-        isSelected -> scheme.onPrimary
         isToday -> CalWidgetColors.weekendTint
         inMonth -> scheme.onSurface
         // 相邻月日期弱化但不至于读不出：62% 在浅 / 深色下约 4.7 : 1 / 7 : 1（本月 16 : 1），仍一眼可辨。
@@ -425,11 +424,7 @@ private fun DayBand(date: LocalDate, isToday: Boolean, isSelected: Boolean, inMo
             Text(
                 lunar,
                 style = CalTypography.lunarInline,
-                color = when {
-                    isSelected -> scheme.onPrimary
-                    inMonth -> scheme.onSurfaceVariant
-                    else -> scheme.onSurfaceVariant.copy(alpha = 0.8f) // 浅色约 4.3 : 1（本月农历 7 : 1）
-                },
+                color = if (inMonth) scheme.onSurfaceVariant else scheme.onSurfaceVariant.copy(alpha = 0.8f), // 浅色约 4.3 : 1（本月农历 7 : 1）
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false),

@@ -470,6 +470,30 @@ class CalendarPagingTest {
     }
 
     @Test
+    fun jumpToDateReusesTheLoadedAgendaWindowAndRebuildsOtherwise() {
+        val state = month().switchedTo(LIST)
+        assertTrue(state.agendaStart < state.selectedDate && state.selectedDate < state.agendaEnd)
+        // 目标已在加载窗口内：复用窗口，只更新定位目标与选中日（列表不必重建条目，近距离跳转才能滚动过渡）
+        val loaded = state.agendaEnd.minusDays(2)
+        val near = state.jumpToDate(loaded)
+        assertEquals(state.agendaStart, near.agendaStart)
+        assertEquals(state.agendaEnd, near.agendaEnd)
+        assertEquals(loaded, near.agendaTarget)
+        assertEquals(loaded, near.selectedDate)
+        // 目标在窗口外：以它为中心重建窗口
+        val far = state.agendaEnd.plusDays(20)
+        val rebuilt = state.jumpToDate(far)
+        assertEquals(far, rebuilt.agendaTarget)
+        assertTrue(rebuilt.agendaStart > state.agendaEnd)
+        assertTrue(far in rebuilt.agendaStart..rebuilt.agendaEnd)
+        // 月、周视图与 showingDate 一致
+        for (mode in listOf(WEEK, MONTH)) {
+            val other = month().switchedTo(mode)
+            assertEquals(other.showingDate(loaded), other.jumpToDate(loaded))
+        }
+    }
+
+    @Test
     fun showDateAnchorsEveryViewOnTheDate() {
         val target = LocalDate.of(2026, 12, 3)
         for (mode in listOf(WEEK, MONTH, LIST)) {
