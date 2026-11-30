@@ -39,10 +39,11 @@ import androidx.glance.text.TextStyle
 import androidx.glance.unit.ColorProvider
 
 /**
- * 桌面挂件（REQUIREMENTS §5，DESIGN §8）：Glance 1.1.1，`SizeMode.Responsive` + `LocalSize` 决定固定条数
+ * 桌面挂件（REQUIREMENTS §5，DESIGN §8）：Glance 1.1.1，`SizeMode.Responsive` + `LocalSize` 决定行槽位数
  * （2×2 / 4×2 默认 3–4 条，纵向拉伸可扩展至 6–7 条）。窗口 [今天, 今天+6]，隐藏已结束（进行中强调）。
  * 统一纯净白色浅色卡片 / 深灰蓝深色卡片，无壁纸取色染色；
- * 内容 = 表头（日期标签 + 「+」 + 冲突红点）+ 行（色点 + 单行标题 + 右对齐日期/偏移与紧凑时间）+ 「+K」。
+ * 内容 = 表头（日期标签 + 「+」 + 冲突红点）+ 等高行（色点 + 单行标题 + 右对齐日期/偏移与紧凑时间）；
+ * 放不下时末行槽位让给「+K」，内容高度恒为「槽位数 × 行距」。
  * 4×2 宽卡显示完整日期标签（「今天」「明天」及后续 `M月d日`）；2×2 保留紧凑 `+N` 角标。
  * 行点击 → WidgetEventDetailActivity；「+」 → WidgetQuickCreateActivity；表头/空白 → MainActivity。
  */
@@ -73,13 +74,26 @@ class AgendaWidget private constructor(private val variant: Variant) : GlanceApp
     }
 }
 
-/** 按挂件高度决定固定条数：2×2 / 4×2 默认 3–4 条，纵向拉伸可扩展至 6–7 条。 */
-internal fun maxItemsFor(height: Dp): Int = when {
-    height <= 140.dp -> 3
-    height <= 180.dp -> 4
-    height <= 220.dp -> 6
-    else -> 7
-}
+/** 挂件内容的上下内边距。 */
+internal val VERTICAL_PAD = 10.dp
+/** 表头行高：24sp 加号需要的最小高度，同时是「+」的点击区。 */
+internal val HEADER_HEIGHT = 26.dp
+/** 表头与首行之间的间距。 */
+internal val HEADER_GAP = 4.dp
+/** 行距：事件行与末行「+K」统一高度（13sp 单行文字 + 上下各约 2dp 余量）。 */
+internal val ROW_HEIGHT = 21.dp
+/** 「+K」行的起始缩进：与标题列对齐（色点 7dp + 间距 7dp）。 */
+private val TITLE_INSET = 14.dp
+/** 任意尺寸至少展示的行槽位数（REQUIREMENTS §5：默认高度 3–4 条）。 */
+private const val MIN_ITEMS = 3
+
+/**
+ * 行槽位数：挂件高度扣掉上下内边距与表头后按 [ROW_HEIGHT] 整除，最少 [MIN_ITEMS]、最多 [AgendaWidget.MAX_ITEMS]。
+ * 溢出时末行槽位显示「+K」，所以内容高度恒为「槽位数 × 行距」——Glance 只选能放进实际尺寸的档位，各档位都不会裁剪。
+ */
+internal fun maxItemsFor(height: Dp): Int =
+    (((height - VERTICAL_PAD * 2 - HEADER_HEIGHT - HEADER_GAP) / ROW_HEIGHT).toInt())
+        .coerceIn(MIN_ITEMS, AgendaWidget.MAX_ITEMS)
 
 private val WIDGET_BG = DayNight(day = Color(0xFFFFFFFF), night = Color(0xFF151A24))
 private val TEXT_PRIMARY = DayNight(day = Color(0xFF161B26), night = Color(0xFFE5EAF3))
@@ -103,10 +117,11 @@ private fun action(intent: Intent): androidx.glance.action.Action =
 @Composable
 private fun AgendaContent(loaded: WidgetAgendaLoader.Loaded, variant: AgendaWidget.Variant) {
     val size = LocalSize.current
-    val maxItems = maxItemsFor(size.height)
+    val slots = maxItemsFor(size.height)
     val horizontalPad = if (size.width >= 220.dp) 14.dp else 12.dp
-    val rows = loaded.agenda.rows.take(maxItems)
-    val overflow = (loaded.totalCount - rows.size).coerceAtLeast(0)
+    // 放不下时末行槽位让给「+K」：内容高度恒为 槽位数 × 行距，不会多出一行被裁掉。
+    val overflow = if (loaded.totalCount > slots) loaded.totalCount - (slots - 1) else 0
+    val rows = loaded.agenda.rows.take(if (overflow > 0) slots - 1 else slots)
     val openMain = action(Intent(loaded.openMainIntent))
     val isWide = variant == AgendaWidget.Variant.WIDE
     Column(
@@ -114,11 +129,11 @@ private fun AgendaContent(loaded: WidgetAgendaLoader.Loaded, variant: AgendaWidg
             .appWidgetBackground()
             .cornerRadius(android.R.dimen.system_app_widget_background_radius)
             .background(WIDGET_BG)
-            .padding(horizontal = horizontalPad, vertical = 10.dp),
+            .padding(horizontal = horizontalPad, vertical = VERTICAL_PAD),
     ) {
         // 表头：日期标签 | 冲突红点 | 「+」
         Row(
-            GlanceModifier.fillMaxWidth().height(26.dp).clickable(openMain),
+            GlanceModifier.fillMaxWidth().height(HEADER_HEIGHT).clickable(openMain),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
@@ -133,20 +148,20 @@ private fun AgendaContent(loaded: WidgetAgendaLoader.Loaded, variant: AgendaWidg
             }
             // 「+」：无底色的加大加号（不用圆圈包裹），保留 26dp 的点击区。
             Box(
-                GlanceModifier.size(26.dp).clickable(action(Intent(loaded.quickCreateIntent))),
+                GlanceModifier.size(HEADER_HEIGHT).clickable(action(Intent(loaded.quickCreateIntent))),
                 contentAlignment = Alignment.Center,
             ) {
                 Text("+", style = TextStyle(color = ACCENT_PRIMARY, fontWeight = FontWeight.Bold, fontSize = fs(24f)))
             }
         }
-        Spacer(GlanceModifier.height(6.dp))
+        Spacer(GlanceModifier.height(HEADER_GAP))
         when {
             loaded.noAccount -> Centered(loaded.openMainIntent, WidgetAgendaLoader.NO_ACCOUNT_TEXT, TEXT_SECONDARY)
             loaded.agenda.rows.isEmpty() -> Centered(loaded.createTodayIntent, WidgetAgendaLoader.EMPTY_TEXT, TEXT_SECONDARY)
             else -> Column(GlanceModifier.fillMaxWidth().defaultWeight()) {
                 rows.forEach { row ->
                     Row(
-                        GlanceModifier.fillMaxWidth().height(26.dp)
+                        GlanceModifier.fillMaxWidth().height(ROW_HEIGHT)
                             .clickable(action(loaded.detailIntent(row.eventId, row.occurrenceStart))),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -214,8 +229,15 @@ private fun AgendaContent(loaded: WidgetAgendaLoader.Loaded, variant: AgendaWidg
                     }
                 }
                 if (overflow > 0) {
-                    Spacer(GlanceModifier.height(4.dp))
-                    Text("+$overflow", modifier = GlanceModifier.padding(start = 14.dp), style = TextStyle(color = TEXT_SECONDARY, fontSize = fs(12f)))
+                    // 末行「+K」：与事件行等高、缩进到标题列，不再额外占一行。
+                    Row(GlanceModifier.fillMaxWidth().height(ROW_HEIGHT), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "+$overflow",
+                            modifier = GlanceModifier.padding(start = TITLE_INSET),
+                            style = TextStyle(color = TEXT_SECONDARY, fontSize = fs(12f)),
+                            maxLines = 1,
+                        )
+                    }
                 }
                 if (variant != AgendaWidget.Variant.SMALL) Spacer(GlanceModifier.defaultWeight())
             }
