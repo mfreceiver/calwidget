@@ -1,10 +1,12 @@
 package cn.vectory.calwidget.ui.calendar
 
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import cn.vectory.calwidget.core.domain.AgendaWindow
 import cn.vectory.calwidget.core.domain.CalendarProjection
 import cn.vectory.calwidget.core.domain.DateWindow
+import cn.vectory.calwidget.core.model.AppSettings
 import cn.vectory.calwidget.core.series.Completeness
 import cn.vectory.calwidget.core.series.DateRange
 import cn.vectory.calwidget.core.series.ExpansionResult
@@ -19,16 +21,21 @@ import cn.vectory.calwidget.core.sync.SyncCoordinator
 import cn.vectory.calwidget.core.sync.SyncRunState
 import cn.vectory.calwidget.core.sync.SyncSource
 import cn.vectory.calwidget.data.settings.SyncDiagnostics
+import cn.vectory.calwidget.data.credential.CredentialStore
 import cn.vectory.calwidget.di.AppGraph
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import cn.vectory.calwidget.data.settings.SettingsRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -83,12 +90,17 @@ internal fun CalendarUiState.withSettings(
 ): CalendarUiState {
     val rebuilt = if (untouched && this.weekStart != weekStart && isInitial(initial)) initialCalendarState(today, weekStart) else null
     val anchored = if (rebuilt != null) {
-        copy(mode = rebuilt.mode, anchorDate = rebuilt.anchorDate, selectedDate = rebuilt.selectedDate, weekStart = weekStart, pagerGeneration = pagerGeneration + 1)
+        copy(
+            mode = rebuilt.mode, anchorDate = rebuilt.anchorDate, selectedDate = rebuilt.selectedDate,
+            weekStart = weekStart, pagerGeneration = pagerGeneration + 1, positionGeneration = positionGeneration + 1,
+        )
     } else {
         withWeekStart(weekStart)
     }
     return anchored.copy(showLunar = showLunar)
 }
+
+private val EMPTY_AGENDA_READ = AgendaRead(emptyMap(), ExpansionResult(emptyList(), Completeness.Complete))
 
 /**
  * 日历页数据状态。[windowStart]…[windowEnd] 为当前已加载的日期区间（含翻页余量），[read] 为该区间内的读取快照。
@@ -100,10 +112,10 @@ data class CalendarUiState(
     val anchorDate: LocalDate = LocalDate.now(),
     val selectedDate: LocalDate = LocalDate.now(),
     val weekStart: WeekStart = WeekStart.MONDAY,
-    /** Pager 代次：每次实际切换视图或改周首日加一。参与 Pager 的组合键与回调校验。 */
+    /** 回调代次。进入年页时作废普通 Pager 的回调，并用同一代次标识年页会话。 */
     val pagerGeneration: Int = 0,
     val showLunar: Boolean = true,
-    val read: AgendaRead = AgendaRead(emptyMap(), ExpansionResult(emptyList(), Completeness.Complete)),
+    val read: AgendaRead = EMPTY_AGENDA_READ,
     val zone: ZoneId = ZoneId.systemDefault(),
     val windowStart: LocalDate = LocalDate.now(),
     val windowEnd: LocalDate = LocalDate.now(),
@@ -120,12 +132,41 @@ data class CalendarUiState(
     val agendaEndReached: Boolean = false,
     /** 待核对的扩展区间（见 [AgendaProbe]）。 */
     internal val agendaProbes: List<AgendaProbe> = emptyList(),
+    val yearPickerYear: Int? = null,
+    /** 定位改变时换保存键；仅打开或返回年页时复用原键。 */
+    internal val positionGeneration: Int = 0,
 ) {
     fun weekStartDay(): DayOfWeek = weekStart.dayOfWeek()
+    internal val hasRead: Boolean get() = read !== EMPTY_AGENDA_READ
 
     /** 回调是否来自当前组合中的那一代 Pager。 */
     internal fun acceptsCallbacksFrom(page: PagerIdentity): Boolean =
-        page.mode == mode && page.weekStart == weekStart && page.generation == pagerGeneration
+        yearPickerYear == null && page.mode == mode && page.weekStart == weekStart && page.generation == pagerGeneration
+
+    internal fun openingYearPicker(): CalendarUiState {
+        if (yearPickerYear != null) return this
+        val year = titleReferenceDate(mode, anchorDate).year
+        return copy(yearPickerYear = year.clampToPageableYears(), pagerGeneration = pagerGeneration + 1, loading = false)
+    }
+
+    internal fun settlingYear(session: Int, year: Int): CalendarUiState =
+        if (acceptsYearPickerSession(session) && year == year.clampToPageableYears()) copy(yearPickerYear = year) else this
+
+    internal fun dismissingYearPicker(session: Int): CalendarUiState =
+        if (acceptsYearPickerSession(session)) copy(yearPickerYear = null) else this
+
+    internal fun selectingYearMonth(session: Int, month: YearMonth): CalendarUiState {
+        if (!acceptsYearPickerSession(session) || month.year != yearPickerYear || month !in pageableMonths) return this
+        return anchoredOn(CalendarViewMode.MONTH, month.atDay(1)).copy(
+            yearPickerYear = null,
+            pagerGeneration = pagerGeneration + 1,
+            positionGeneration = positionGeneration + 1,
+            read = EMPTY_AGENDA_READ,
+            agendaProbes = emptyList(),
+        )
+    }
+
+    private fun acceptsYearPickerSession(session: Int): Boolean = yearPickerYear != null && session == pagerGeneration
 
     /** 当前页覆盖的日期：月视图为网格里的全部日期（含相邻月溢出格），周视图为一周七天，列表为当前阅读日期。 */
     fun pageDates(): List<LocalDate> = pageDatesFor(anchorDate, mode, weekStartDay())
@@ -138,7 +179,10 @@ data class CalendarUiState(
 
     /** 切换到 [mode]：以选中日为锚点落到包含它的页。模式不变时不动（状态原样返回）。 */
     fun switchedTo(mode: CalendarViewMode): CalendarUiState =
-        if (mode == this.mode) this else anchoredOn(mode, selectedDate).copy(pagerGeneration = pagerGeneration + 1)
+        if (mode == this.mode) this else anchoredOn(mode, selectedDate).withNewPosition()
+
+    internal fun withNewPosition(): CalendarUiState =
+        copy(pagerGeneration = pagerGeneration + 1, positionGeneration = positionGeneration + 1)
 
     /** 定位到 [date] 并选中它（外部跳转入口）：锚点取它所在页的首日，超出可翻页范围时同样夹到范围内最近的日期。 */
     fun showingDate(date: LocalDate): CalendarUiState = anchoredOn(mode, date)
@@ -162,7 +206,7 @@ data class CalendarUiState(
         val anchor: LocalDate
         val selected: LocalDate
         if (mode == CalendarViewMode.MONTH) {
-            val months = PagerEpoch.DATE.withDayOfMonth(1)..YearMonth.from(PagerEpoch.monthFor(PagerEpoch.MONTH_PAGES - 1)).atEndOfMonth()
+            val months = pageableMonths.start.atDay(1)..pageableMonths.endInclusive.atEndOfMonth()
             anchor = pageStartFor(CalendarViewMode.MONTH, date.coerceIn(months), weekStart)
             selected = date.coerceIn(monthGridRange(anchor, weekStart))
         } else {
@@ -180,7 +224,11 @@ data class CalendarUiState(
      */
     fun withWeekStart(weekStart: WeekStart): CalendarUiState {
         if (weekStart == this.weekStart) return this
-        val next = copy(weekStart = weekStart, pagerGeneration = pagerGeneration + 1)
+        val next = copy(
+            weekStart = weekStart,
+            pagerGeneration = if (yearPickerYear == null) pagerGeneration + 1 else pagerGeneration,
+            positionGeneration = if (mode == CalendarViewMode.LIST && yearPickerYear != null) positionGeneration else positionGeneration + 1,
+        )
         val day = next.weekStartDay()
         val page: ClosedRange<LocalDate>? = when (mode) {
             CalendarViewMode.MONTH -> monthGridRange(next.anchorDate, day)
@@ -302,6 +350,47 @@ data class CalendarUiState(
     }
 }
 
+private fun Int.clampToPageableYears(): Int = coerceIn(pageableMonths.start.year, pageableMonths.endInclusive.year)
+
+internal const val CALENDAR_POSITION_KEY = "calendar_position"
+private const val NO_DATE = Long.MIN_VALUE
+private const val NO_YEAR = Long.MIN_VALUE
+
+/** 仅保存日历定位。列表的像素偏移和页码由 Compose 各自保存。 */
+internal fun CalendarUiState.savedCalendarPosition(): LongArray = longArrayOf(
+    mode.ordinal.toLong(), weekStart.ordinal.toLong(), anchorDate.toEpochDay(), selectedDate.toEpochDay(),
+    agendaStart.toEpochDay(), agendaEnd.toEpochDay(), agendaTarget?.toEpochDay() ?: NO_DATE,
+    if (agendaStartReached) 1L else 0L, if (agendaEndReached) 1L else 0L,
+    pagerGeneration.toLong(), positionGeneration.toLong(), yearPickerYear?.toLong() ?: NO_YEAR,
+)
+
+internal fun CalendarUiState.restoringCalendarPosition(saved: LongArray?): CalendarUiState {
+    if (saved == null || saved.size != 12) return this
+    val mode = CalendarViewMode.entries.getOrNull(saved[0].toInt()) ?: return this
+    val weekStart = WeekStart.entries.getOrNull(saved[1].toInt()) ?: return this
+    val day = weekStart.dayOfWeek()
+    val range = pageableRange(mode, day)
+    fun dateAt(index: Int): LocalDate =
+        LocalDate.ofEpochDay(saved[index].coerceIn(range.start.toEpochDay(), range.endInclusive.toEpochDay()))
+    val base = copy(weekStart = weekStart).anchoredOn(mode, dateAt(2))
+    val selection = dateAt(3).coerceIn(base.pageDates().let { it.first()..it.last() })
+    val restored = base.copy(
+        selectedDate = selection,
+        pagerGeneration = saved[9].toInt(),
+        positionGeneration = saved[10].toInt(),
+        yearPickerYear = saved[11].takeUnless { it == NO_YEAR }
+            ?.coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong())?.toInt()?.clampToPageableYears(),
+    )
+    if (mode != CalendarViewMode.LIST) return restored
+    return restored.copy(
+        agendaStart = minOf(dateAt(4), restored.anchorDate),
+        agendaEnd = maxOf(dateAt(5), restored.anchorDate),
+        agendaTarget = if (saved[6] == NO_DATE) null else dateAt(6),
+        agendaStartReached = saved[7] == 1L,
+        agendaEndReached = saved[8] == 1L,
+    )
+}
+
 /** 当前页覆盖的日期（与 [CalendarUiState.pageDates] 同一规则，供标题与「今」的显隐判断使用）。 */
 internal fun pageDatesFor(anchorDate: LocalDate, mode: CalendarViewMode, weekStart: DayOfWeek): List<LocalDate> = when (mode) {
     CalendarViewMode.MONTH -> monthGridRange(anchorDate, weekStart).let { grid ->
@@ -326,25 +415,69 @@ data class SyncStatusUi(
     val showConflictDot: Boolean get() = conflictCount > 0
 }
 
+internal data class SyncCounts(
+    val pendingCount: Int,
+    val conflictCount: Int,
+    val firstConflictId: String?,
+    val hasAccount: Boolean,
+)
+
 @HiltViewModel
-class CalendarViewModel @Inject constructor(
-    private val events: EventRepository,
-    private val outbox: OutboxRepository,
-    private val settings: SettingsRepository,
-    private val syncCoordinator: SyncCoordinator,
-    private val series: SeriesRepository,
-    private val credentialStore: cn.vectory.calwidget.data.credential.CredentialStore,
+class CalendarViewModel internal constructor(
+    settings: Flow<AppSettings>,
+    diagnostics: Flow<SyncDiagnostics>,
+    syncState: Flow<SyncRunState>,
+    clockChanges: Flow<Long>,
+    private val savedState: SavedStateHandle,
+    private val queryWindow: suspend (DateWindow, ZoneId) -> AgendaRead,
+    private val querySyncCounts: suspend () -> SyncCounts,
+    private val zoneProvider: () -> ZoneId,
+    private val manualSync: () -> Unit,
 ) : ViewModel() {
 
-    private val zone: ZoneId get() = ZoneId.systemDefault()
+    @Inject
+    constructor(
+        events: EventRepository,
+        outbox: OutboxRepository,
+        settings: SettingsRepository,
+        syncCoordinator: SyncCoordinator,
+        series: SeriesRepository,
+        credentialStore: CredentialStore,
+        savedState: SavedStateHandle,
+    ) : this(
+        settings = settings.settings,
+        diagnostics = settings.syncDiagnostics,
+        syncState = syncCoordinator.state,
+        clockChanges = AppGraph.clockChanges,
+        savedState = savedState,
+        queryWindow = { window, zone ->
+            withContext(Dispatchers.IO) {
+                series.query(QueryWindow.forDates(DateRange(window.start, window.end.plusDays(1)), zone), zone, OCCURRENCE_READ_BUDGET)
+            }
+        },
+        querySyncCounts = {
+            withContext(Dispatchers.IO) {
+                val pending = outbox.listAll().size
+                ensureActive()
+                val conflicts = events.listConflicts()
+                ensureActive()
+                SyncCounts(pending, conflicts.size, conflicts.firstOrNull()?.id, credentialStore.isAvailable)
+            }
+        },
+        zoneProvider = ZoneId::systemDefault,
+        manualSync = { AppGraph.requestSyncIfConfigured(SyncSource.MANUAL) },
+    )
+
+    private val zone: ZoneId get() = zoneProvider()
 
     // 冷启动与切换到月视图用同一套边界规则：今天超出可翻页月份（末页网格之后）时锚点落在末页，标题与网格一致。
     /** 今天按需取当前日期：ViewModel 跨午夜保留时，「今」与落页规则仍用真实的今天。 */
     private val today: LocalDate get() = LocalDate.now(zone)
     private val initialState = initialCalendarState(today)
-    private val _state = MutableStateFlow(initialState)
+    private val savedPosition = savedState.get<LongArray>(CALENDAR_POSITION_KEY)
+    private val _state = MutableStateFlow(initialState.restoringCalendarPosition(savedPosition))
     private var settingsApplied = false
-    private var userTouched = false
+    private var userTouched = savedPosition != null
 
     val state: StateFlow<CalendarUiState> = _state.asStateFlow()
 
@@ -352,24 +485,34 @@ class CalendarViewModel @Inject constructor(
     val syncStatus: StateFlow<SyncStatusUi> = _syncStatus.asStateFlow()
 
     /** 数据版本号：任何本地写入（详情页删除、编辑器保存、同步完成）后 +1 触发重载。 */
-    private val dataVersion = MutableStateFlow(0L)
+    private var dataVersion = 0L
 
     private var reloadJob: Job? = null
     private var reloadRevision = 0L
     private var loadedRevision: AgendaDataRevision? = null
-    private fun agendaRevision() = AgendaDataRevision(reloadRevision, dataVersion.value)
+    private var syncCountsJob: Job? = null
+    private var syncCountsRevision = 0L
+    private var syncCountsLoaded = false
+    private var reloadAfterYearPicker = false
+    private var syncCountsAfterYearPicker = false
+    private fun agendaRevision() = AgendaDataRevision(reloadRevision, dataVersion)
     private val agendaJumps = AgendaJumpPreparation(
         state = state,
         revision = ::agendaRevision,
         loadedRevision = { loadedRevision },
         awaitReload = { reloadJob?.join() },
-        query = ::queryWindow,
+        query = queryWindow,
         zoneProvider = { zone },
     )
 
     init {
         viewModelScope.launch {
-            combine(settings.settings, dataVersion, AppGraph.clockChanges) { settings, _, _ -> settings }.collect { s ->
+            state.map { it.savedCalendarPosition() }.distinctUntilChanged(LongArray::contentEquals).collect {
+                savedState[CALENDAR_POSITION_KEY] = it
+            }
+        }
+        viewModelScope.launch {
+            combine(settings, clockChanges) { settings, _ -> settings }.collect { s ->
                 val loadsData = _state.value.mode == CalendarViewMode.MONTH && _state.value.read.occurrences.items.isEmpty()
                 val untouched = !settingsApplied && !userTouched
                 settingsApplied = true
@@ -379,7 +522,7 @@ class CalendarViewModel @Inject constructor(
             }
         }
         viewModelScope.launch {
-            settings.syncDiagnostics.collect { diagnostics ->
+            diagnostics.collect { diagnostics ->
                 _syncStatus.update {
                     it.copy(diagnostics = diagnostics, lastSyncAtMs = diagnostics.successMs, lastSyncHadProblems = diagnostics.hasProblems)
                 }
@@ -388,7 +531,7 @@ class CalendarViewModel @Inject constructor(
             }
         }
         viewModelScope.launch {
-            syncCoordinator.state.collect { run ->
+            syncState.collect { run ->
                 _syncStatus.update { it.copy(isSyncing = run != SyncRunState.IDLE, resetting = run == SyncRunState.RESETTING) }
                 if (run == SyncRunState.IDLE) refreshSyncCounts()
             }
@@ -396,8 +539,57 @@ class CalendarViewModel @Inject constructor(
     }
 
     fun refresh() {
-        dataVersion.update { it + 1 }
-        viewModelScope.launch { refreshSyncCounts() }
+        dataVersion++
+        reload()
+        refreshSyncCounts()
+    }
+
+    internal fun openYearPicker(): Boolean {
+        val before = _state.value
+        val next = before.openingYearPicker()
+        if (next === before) return false
+        userTouched = true
+        reloadAfterYearPicker = before.loading || loadedRevision != agendaRevision() || before.zone != zone
+        syncCountsAfterYearPicker = syncCountsJob?.isActive == true || !syncCountsLoaded
+        reloadRevision++
+        if (!reloadAfterYearPicker) loadedRevision = agendaRevision()
+        syncCountsRevision++
+        _state.value = next
+        agendaJumps.cancel()
+        reloadJob?.cancel()
+        reloadJob = null
+        syncCountsJob?.cancel()
+        syncCountsJob = null
+        return true
+    }
+
+    internal fun settleYearPicker(session: Int, year: Int) {
+        _state.update { it.settlingYear(session, year) }
+    }
+
+    internal fun dismissYearPicker(session: Int) {
+        val before = _state.value
+        val next = before.dismissingYearPicker(session)
+        if (next === before) return
+        _state.value = next
+        finishYearPicker()
+    }
+
+    internal fun selectYearMonth(session: Int, month: YearMonth) {
+        val before = _state.value
+        val next = before.selectingYearMonth(session, month)
+        if (next === before) return
+        _state.value = next
+        finishYearPicker(selectedMonth = true)
+    }
+
+    private fun finishYearPicker(selectedMonth: Boolean = false) {
+        val needsReload = reloadAfterYearPicker || loadedRevision == null || _state.value.zone != zone
+        val needsCounts = syncCountsAfterYearPicker || !syncCountsLoaded
+        reloadAfterYearPicker = false
+        syncCountsAfterYearPicker = false
+        if (selectedMonth || needsReload) reload(onlyCurrentMonth = selectedMonth)
+        if (needsCounts) refreshSyncCounts()
     }
 
     /** 「今」被点击时现取今天（ViewModel 跨午夜保留时仍正确）；目标日期由发起它的 Pager 自己持有并随落页回调带回。 */
@@ -408,25 +600,27 @@ class CalendarViewModel @Inject constructor(
 
     /** 切换视图：以当前选中日为锚点，[mode] 与 [CalendarUiState.anchorDate] 同一次更新写入，首帧即落在含选中日的页。 */
     fun setMode(mode: CalendarViewMode) {
-        if (_state.value.mode == mode) return
+        if (_state.value.mode == mode || _state.value.yearPickerYear != null) return
         userTouched = true
         _state.update { it.switchedTo(mode) }
         reload()
     }
 
     /** 在 [mode] 中打开 [date]（周视图小月历的整格入口）。已是该视图时只更新锚点与选中日，由界面驱动滚动到它。 */
-    fun openDateIn(mode: CalendarViewMode, date: LocalDate) {
+    internal fun openDateIn(page: PagerIdentity, mode: CalendarViewMode, date: LocalDate) {
+        if (!_state.value.acceptsCallbacksFrom(page)) return
         if (mode == _state.value.mode) {
             showDate(date)
             return
         }
         userTouched = true
-        _state.update { it.anchoredOn(mode, date).copy(pagerGeneration = it.pagerGeneration + 1) }
+        _state.update { it.anchoredOn(mode, date).withNewPosition() }
         reload()
     }
 
     /** 跳转到指定日期（外部 deep link）：列表视图在目标已加载时复用窗口，否则以它为中心重建。 */
     fun showDate(date: LocalDate) {
+        if (_state.value.yearPickerYear != null) return
         userTouched = true
         _state.update {
             val next = it.jumpToDate(date)
@@ -450,45 +644,64 @@ class CalendarViewModel @Inject constructor(
 
     internal fun finishAgendaJump(request: AgendaJumpRequest) = agendaJumps.finish(request)
 
-    fun requestSync() = AppGraph.requestSyncIfConfigured(SyncSource.MANUAL)
+    fun requestSync() {
+        if (_state.value.yearPickerYear == null) manualSync()
+    }
 
     suspend fun refreshAfterQuickCreate() {
         var reload = reload()
-        do {
+        while (reload != null) {
             reload.join()
             val latest = reloadJob
             if (latest == null || latest === reload) break
             reload = latest
-        } while (true)
-        refreshSyncCounts()
-    }
-
-    private suspend fun refreshSyncCounts() = withContext(Dispatchers.IO) {
-        val pending = outbox.listAll().size
-        val conflicts = events.listConflicts()
-        val hasAccount = credentialStore.isAvailable
-        _syncStatus.update {
-            it.copy(
-                pendingCount = pending,
-                conflictCount = conflicts.size,
-                firstConflictId = conflicts.firstOrNull()?.id,
-                hasAccount = hasAccount,
-            )
         }
+        refreshSyncCounts()?.join()
     }
 
-    private fun reload(): Job {
+    private fun refreshSyncCounts(): Job? {
+        if (_state.value.yearPickerYear != null) {
+            syncCountsAfterYearPicker = true
+            return null
+        }
+        syncCountsJob?.cancel()
+        val revision = ++syncCountsRevision
+        return viewModelScope.launch {
+            val counts = querySyncCounts()
+            if (revision != syncCountsRevision) return@launch
+            syncCountsLoaded = true
+            _syncStatus.update {
+                it.copy(
+                    pendingCount = counts.pendingCount,
+                    conflictCount = counts.conflictCount,
+                    firstConflictId = counts.firstConflictId,
+                    hasAccount = counts.hasAccount,
+                )
+            }
+        }.also { syncCountsJob = it }
+    }
+
+    private fun reload(onlyCurrentMonth: Boolean = false): Job? {
         val s = _state.value
+        if (s.yearPickerYear != null) {
+            reloadAfterYearPicker = true
+            return null
+        }
         // 月：前一个月到后一个月（Pager 预组合相邻页，横向滑动时相邻月直接有数据）；周：前两周到后三周（快速连滑也有数据）；
         // 列表：当前加载窗口。
         val (start, end) = when (s.mode) {
-            CalendarViewMode.MONTH -> s.anchorDate.withDayOfMonth(1).minusMonths(1).minusDays(7) to
-                s.anchorDate.withDayOfMonth(1).plusMonths(2).plusDays(6)
+            CalendarViewMode.MONTH -> if (onlyCurrentMonth) {
+                monthGridRange(s.anchorDate, s.weekStartDay()).let { it.start to it.endInclusive }
+            } else {
+                s.anchorDate.withDayOfMonth(1).minusMonths(1).minusDays(7) to
+                    s.anchorDate.withDayOfMonth(1).plusMonths(2).plusDays(6)
+            }
             CalendarViewMode.WEEK -> s.anchorDate.minusDays(14) to s.anchorDate.plusDays(21)
             CalendarViewMode.LIST -> s.agendaStart to s.agendaEnd
         }
         reloadJob?.cancel()
-        val revision = AgendaDataRevision(++reloadRevision, dataVersion.value)
+        reloadRevision++
+        val revision = agendaRevision()
         val readZone = zone
         _state.value = s.copy(loading = true)
         return viewModelScope.launch {
@@ -502,18 +715,13 @@ class CalendarViewModel @Inject constructor(
             }
             if (reloadRevision != revision.reload) return@launch
             if (zone != readZone) {
-                reload()
+                reload(onlyCurrentMonth)
                 return@launch
             }
             loadedRevision = revision
             _state.update { it.copy(read = read, zone = readZone, windowStart = start, windowEnd = end, loading = false).agendaProbed() }
         }.also { reloadJob = it }
     }
-
-    private suspend fun queryWindow(window: DateWindow, zone: ZoneId): AgendaRead =
-        withContext(Dispatchers.IO) {
-            series.query(QueryWindow.forDates(DateRange(window.start, window.end.plusDays(1)), zone), zone, OCCURRENCE_READ_BUDGET)
-        }
 
     /** 翻页落定：新的窗口首日。[page] 是发出回调的 Pager 建立时的身份；切换视图 / 改周首日（含同帧内改回原值）后旧 Pager 的过期回调丢弃。
      * [landing] 是该 Pager 自己持有的「今」目标（只随「今」发起的那次滚动的落页回调带回一次，之后为空）。 */

@@ -3,8 +3,11 @@ package cn.vectory.calwidget.ui.calendar
 import cn.vectory.calwidget.core.domain.DateWindow
 import cn.vectory.calwidget.core.storage.AgendaRead
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.job
 import java.time.LocalDate
 import java.time.ZoneId
 import kotlin.coroutines.coroutineContext
@@ -20,6 +23,12 @@ internal class AgendaJumpRequest(
     val direction: Int = 0,
     val departurePlacement: Long = 0,
 )
+
+internal fun agendaEnterJump(target: LocalDate?, restoringPosition: Boolean): AgendaJumpRequest? =
+    target?.takeUnless { restoringPosition }?.let { AgendaJumpRequest(it, AgendaJumpSource.ENTER) }
+
+internal fun CalendarUiState.restoresAgendaPosition(suspendedPosition: Int?): Boolean =
+    mode == CalendarViewMode.LIST && yearPickerYear == null && suspendedPosition == positionGeneration
 
 internal data class AgendaDataRevision(val reload: Long, val data: Long)
 
@@ -42,10 +51,26 @@ internal class AgendaJumpPreparation(
     private val zoneProvider: () -> ZoneId,
 ) {
     private var active: AgendaJumpRequest? = null
+    private val preparations = mutableSetOf<Job>()
 
-    suspend fun prepare(pager: PagerIdentity, request: AgendaJumpRequest): PreparedAgendaJump? {
+    suspend fun prepare(pager: PagerIdentity, request: AgendaJumpRequest): PreparedAgendaJump? = coroutineScope {
+        val job = coroutineContext.job
+        if (pager.mode != CalendarViewMode.LIST || !isAtDeparture(state.value, pager, request)) return@coroutineScope null
+        preparations += job
+        try {
+            prepareCurrent(pager, request)
+        } finally {
+            preparations -= job
+        }
+    }
+
+    fun cancel() {
+        active = null
+        preparations.toList().forEach { it.cancel() }
+    }
+
+    private suspend fun prepareCurrent(pager: PagerIdentity, request: AgendaJumpRequest): PreparedAgendaJump? {
         coroutineContext.ensureActive()
-        if (pager.mode != CalendarViewMode.LIST || !isAtDeparture(state.value, pager, request)) return null
         active = request
         while (active === request) {
             val current = state.value

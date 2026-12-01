@@ -65,6 +65,7 @@ internal class TopBarCallbacks(
     val onMode: (CalendarViewMode) -> Unit,
     val onSyncTap: () -> Unit,
     val onSettings: () -> Unit,
+    val onOpenYearPicker: () -> Unit = {},
 )
 
 @Composable
@@ -103,13 +104,13 @@ internal fun CalendarTopBar(
             val capsuleHeight = maxOf(32.dp, with(density) { textMeasurer.measure("同步", labelStyle).size.height.toDp() })
             if (fit.stacked) {
                 Column(Modifier.fillMaxWidth()) {
-                    HeaderTitle(title, subtitle, Modifier.padding(top = 6.dp))
+                    HeaderTitle(title, subtitle, callbacks.onOpenYearPicker, Modifier.padding(top = 6.dp))
                     TopBarActions(mode, sync, label, status.description, capsuleHeight, callbacks, Modifier.align(Alignment.End))
                 }
             } else {
                 Row(Modifier.fillMaxWidth().heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    HeaderTitle(title, subtitle, Modifier.weight(1f))
+                    HeaderTitle(title, subtitle, callbacks.onOpenYearPicker, Modifier.weight(1f))
                     TopBarActions(mode, sync, label, status.description, capsuleHeight, callbacks)
                 }
             }
@@ -132,8 +133,16 @@ internal fun chooseTopBarFit(width: Float, title: Float, fixed: Float, full: Flo
 }
 
 @Composable
-private fun HeaderTitle(title: String, subtitle: String, modifier: Modifier) {
-    Column(modifier) {
+private fun HeaderTitle(title: String, subtitle: String, onClick: () -> Unit, modifier: Modifier) {
+    Column(
+        modifier
+            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics(mergeDescendants = true) {
+                contentDescription = listOf(title, subtitle, "选择年份和月份").filter(String::isNotEmpty).joinToString("，")
+            },
+        verticalArrangement = Arrangement.Center,
+    ) {
         Text(title, style = MaterialTheme.typography.titleLarge)
         if (subtitle.isNotEmpty()) {
             Text(subtitle, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -160,10 +169,13 @@ private fun TopBarActions(
  * 周视图（锚点为周首日）取本周周四所在月 + ISO `第W周`（跨月、跨年口径与周数一致）。
  */
 internal fun topBarTitle(mode: CalendarViewMode, anchorDate: LocalDate): Pair<String, String> {
-    val ref = if (mode == CalendarViewMode.WEEK) anchorDate.plusDays(3) else anchorDate
+    val ref = titleReferenceDate(mode, anchorDate)
     val title = "${ref.year}年${ref.monthValue}月"
     return if (mode == CalendarViewMode.WEEK) title to "第${EventText.isoWeekOfYear(ref)}周" else title to ""
 }
+
+internal fun titleReferenceDate(mode: CalendarViewMode, anchorDate: LocalDate): LocalDate =
+    if (mode == CalendarViewMode.WEEK) anchorDate.plusDays(3) else anchorDate
 
 private val capsuleStyle: TextStyle get() = CalTypography.topBarAction
 

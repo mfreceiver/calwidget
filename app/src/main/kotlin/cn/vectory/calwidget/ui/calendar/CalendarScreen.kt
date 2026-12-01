@@ -1,5 +1,8 @@
 package cn.vectory.calwidget.ui.calendar
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -30,14 +33,17 @@ import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.hideFromAccessibility
@@ -55,6 +61,7 @@ import cn.vectory.calwidget.core.series.OccurrenceId
 import cn.vectory.calwidget.core.series.DefaultOccurrenceIdCodec
 import cn.vectory.calwidget.data.PARTIAL_AGENDA_TEXT
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.lifecycle.viewmodel.compose.viewModel
 import cn.vectory.calwidget.ui.quickcreate.QuickCreateHost
 import cn.vectory.calwidget.ui.quickcreate.QuickCreateRequest
@@ -86,16 +93,49 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
     val quickRequest by quickCreate.request.collectAsStateWithLifecycle()
     var showSyncFailure by rememberSaveable { mutableStateOf(false) }
     val state by vm.state.collectAsStateWithLifecycle()
-    val sync by vm.syncStatus.collectAsStateWithLifecycle()
-    val zone = state.zone
+    val positions = rememberSaveableStateHolder()
+    var suspendedPosition by rememberSaveable { mutableStateOf<Int?>(null) }
+    var previousPosition by rememberSaveable { mutableIntStateOf(state.positionGeneration) }
+    SideEffect {
+        if (previousPosition != state.positionGeneration) {
+            positions.removeState(previousPosition)
+            previousPosition = state.positionGeneration
+        }
+    }
     // 「今」的跳转请求属于发起它的那一代 Pager：切换视图 / 改周首日（含同帧内改回原值）后新 Pager 不会读到旧请求。
     var jump by remember(state.mode, state.weekStart, state.pagerGeneration) { mutableStateOf<LocalDate?>(null) }
     var detail by rememberSaveable { mutableStateOf<String?>(null) }
+    var listVisible by remember(state.positionGeneration) { mutableStateOf<ClosedRange<LocalDate>?>(null) }
 
     LifecycleResumeEffect(Unit) {
         vm.refresh()
         onPauseOrDispose { }
     }
+
+    val year = state.yearPickerYear
+    if (year != null) {
+        val session = state.pagerGeneration
+        val close = { vm.dismissYearPicker(session) }
+        BackHandler(onBack = close)
+        key(session) {
+            YearPicker(
+                year = year,
+                bounds = pageableMonths,
+                onSettle = { vm.settleYearPicker(session, it) },
+                onSelect = { vm.selectYearMonth(session, it) },
+                onClose = close,
+                modifier = modifier.calendarContentFade(),
+            )
+        }
+        return
+    }
+
+    val sync by vm.syncStatus.collectAsStateWithLifecycle()
+    val zone = state.zone
+    val returningFromYearPicker = remember { suspendedPosition != null }
+    val restoringAgendaPosition = state.restoresAgendaPosition(suspendedPosition)
+    val waitForAgendaRead = restoringAgendaPosition && state.loading && !state.hasRead
+    if (!waitForAgendaRead) SideEffect { suspendedPosition = null }
     // 今天随状态变化重新取值，并在午夜刷新一次：页面长时间停在今天所在月时「今」按钮的显隐不会停留在前一天。
     var dayTick by remember { mutableIntStateOf(0) }
     LaunchedEffect(zone) {
@@ -111,8 +151,6 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
     val openDetail: (OccurrenceId) -> Unit = remember { { id -> detail = DefaultOccurrenceIdCodec.encode(id) } }
     // 月 / 周网格点空白处：以该日期新建日程（不预填时间，由快捷创建按今天 / 其他日期的规则给出默认时间）。
     val createAt: (LocalDate) -> Unit = remember(actions) { { date -> quickCreate.open(QuickCreateRequest(date.toString(), null, null)) } }
-    // 列表的可见日期范围由列表回报（首次回报前按阅读目标算）；月、周视图整页都在屏幕里，直接用当前页覆盖的日期。
-    var listVisible by remember(state.mode, state.weekStart, state.pagerGeneration) { mutableStateOf<ClosedRange<LocalDate>?>(null) }
     val topBar = TopBarCallbacks(
         onMode = { vm.cycleMode() },
         onSyncTap = {
@@ -126,6 +164,12 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
             }
         },
         onSettings = actions.onOpenSettings,
+        onOpenYearPicker = {
+            if (quickRequest == null && !showSyncFailure && detail == null && vm.openYearPicker()) {
+                suspendedPosition = state.positionGeneration
+                jump = null
+            }
+        },
     )
     val visibleRange = when (state.mode) {
         CalendarViewMode.MONTH -> monthGridRange(state.anchorDate, state.weekStartDay())
@@ -135,7 +179,7 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
     val showReturnToToday = shouldShowReturnToToday(visibleRange, today) && state.canPageTo(today)
 
     Scaffold(
-        modifier = modifier,
+        modifier = if (returningFromYearPicker) modifier.calendarContentFade() else modifier,
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             CalendarTopBar(
@@ -203,11 +247,12 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
         },
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
-            key(state.mode, state.weekStart, state.pagerGeneration) {
+            if (!waitForAgendaRead) positions.SaveableStateProvider(state.positionGeneration) {
                 // 落页与选中回调带上 Pager 的身份：切换视图 / 改周首日的同一帧内，旧 Pager 仍可能落页或补选。
                 val pager = PagerIdentity(state.mode, state.weekStart, state.pagerGeneration)
-                val select: (LocalDate) -> Unit = remember(pager) { { date -> vm.selectPageDate(pager, date) } }
-                val onSettled: (LocalDate, LocalDate?) -> Unit = remember(pager) { { date, landing -> vm.onPageSettled(pager, date, landing) } }
+                val latestPager by rememberUpdatedState(pager)
+                val select: (LocalDate) -> Unit = remember { { date -> vm.selectPageDate(latestPager, date) } }
+                val onSettled: (LocalDate, LocalDate?) -> Unit = remember { { date, landing -> vm.onPageSettled(latestPager, date, landing) } }
                 when (state.mode) {
                     CalendarViewMode.MONTH -> MonthPager(
                         state = state, zone = zone, today = today, jump = jump, onJumpConsumed = { jump = null },
@@ -216,7 +261,7 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
                             onSelect = select,
                             onCreateAt = createAt,
                             onOpenDetail = openDetail,
-                            onOverflow = { date -> vm.openDateIn(CalendarViewMode.LIST, date) },
+                            onOverflow = { date -> vm.openDateIn(pager, CalendarViewMode.LIST, date) },
                         ),
                     )
                     CalendarViewMode.WEEK -> WeekPager(
@@ -226,13 +271,14 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
                             onSelect = select,
                             onCreateAt = createAt,
                             onOpenDetail = openDetail,
-                            onOverflow = { date -> vm.openDateIn(CalendarViewMode.LIST, date) },
+                            onOverflow = { date -> vm.openDateIn(pager, CalendarViewMode.LIST, date) },
                             onJump = { date -> if (jump == null) jump = date },
-                            onOpenMonth = { date -> vm.openDateIn(CalendarViewMode.MONTH, date) },
+                            onOpenMonth = { date -> vm.openDateIn(pager, CalendarViewMode.MONTH, date) },
                         ),
                     )
                     CalendarViewMode.LIST -> AgendaList(
                         state = state, zone = zone, today = today, jump = jump, onJumpConsumed = { jump = null },
+                        restoringPosition = restoringAgendaPosition,
                         callbacks = AgendaCallbacks(
                             onOpenDetail = openDetail,
                             onVisibleRange = { first, last ->
@@ -319,4 +365,11 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
             onDismiss = { detail = null; vm.refresh() },
         )
     }
+}
+
+@Composable
+private fun Modifier.calendarContentFade(): Modifier {
+    val alpha = remember { Animatable(0f) }
+    LaunchedEffect(alpha) { alpha.animateTo(1f, tween(150)) }
+    return graphicsLayer { this.alpha = alpha.value }
 }

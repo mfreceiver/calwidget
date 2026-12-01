@@ -20,6 +20,27 @@ internal object PagerEpoch {
     fun monthFor(page: Int): LocalDate = DATE.withDayOfMonth(1).plusMonths(page.toLong())
 }
 
+/** 可翻到的月页，不含首末月网格的溢出格。 */
+internal val pageableMonths: ClosedRange<YearMonth> =
+    YearMonth.from(PagerEpoch.monthFor(0))..YearMonth.from(PagerEpoch.monthFor(PagerEpoch.MONTH_PAGES - 1))
+
+internal class YearPaging(bounds: ClosedRange<YearMonth>) {
+    private val firstYear = bounds.start.year
+    private val lastYear = bounds.endInclusive.year
+    val pageCount: Int = lastYear - firstYear + 1
+
+    fun yearFor(page: Int): Int = firstYear + page
+    fun pageFor(year: Int): Int = year.coerceIn(firstYear, lastYear) - firstYear
+}
+
+internal data class YearMonthCell(val month: YearMonth, val days: Int, val enabled: Boolean)
+
+internal fun yearMonths(year: Int, bounds: ClosedRange<YearMonth>): List<YearMonthCell> =
+    (1..12).map { number ->
+        val month = YearMonth.of(year, number)
+        YearMonthCell(month, month.lengthOfMonth(), month in bounds)
+    }
+
 /**
  * 视图切换以选中日为锚点（docs/REQUIREMENTS.md §3.1）：切到 [mode] 后新视图首屏的锚点，
  * 也就是 [CalendarUiState.anchorDate] 的新值——首屏必然包含 [selected]。
@@ -44,8 +65,8 @@ internal fun monthGridRange(anchorDate: LocalDate, weekStart: DayOfWeek): Closed
  */
 internal fun pageableRange(mode: CalendarViewMode, weekStart: DayOfWeek): ClosedRange<LocalDate> = when (mode) {
     CalendarViewMode.MONTH -> {
-        val first = cn.vectory.calwidget.core.domain.MonthGrid.cells(YearMonth.from(PagerEpoch.DATE), weekStart).first().first()
-        val last = cn.vectory.calwidget.core.domain.MonthGrid.cells(YearMonth.from(PagerEpoch.monthFor(PagerEpoch.MONTH_PAGES - 1)), weekStart).last().last()
+        val first = monthGridRange(pageableMonths.start.atDay(1), weekStart).start
+        val last = monthGridRange(pageableMonths.endInclusive.atDay(1), weekStart).endInclusive
         first..last
     }
     CalendarViewMode.WEEK, CalendarViewMode.LIST -> {

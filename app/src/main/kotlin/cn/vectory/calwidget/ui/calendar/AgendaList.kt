@@ -229,6 +229,7 @@ internal fun AgendaList(
     onJumpConsumed: () -> Unit,
     callbacks: AgendaCallbacks,
     modifier: Modifier = Modifier,
+    restoringPosition: Boolean = false,
 ) {
     val window = remember(state.windowStart, state.windowEnd) {
         if (state.windowEnd.isBefore(state.windowStart)) null else DateWindow(state.windowStart, state.windowEnd)
@@ -252,7 +253,7 @@ internal fun AgendaList(
     val latestDatesByKey by rememberUpdatedState(datesByKey)
     var lastVisible by remember { mutableStateOf<ClosedRange<LocalDate>?>(null) }
     var pending by remember {
-        mutableStateOf(state.agendaTarget?.let { AgendaJumpRequest(it, AgendaJumpSource.ENTER) })
+        mutableStateOf(agendaEnterJump(state.agendaTarget, restoringPosition))
     }
     var transition by remember { mutableStateOf<AgendaTransition?>(null) }
 

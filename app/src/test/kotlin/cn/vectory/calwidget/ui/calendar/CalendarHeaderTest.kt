@@ -39,6 +39,16 @@ class CalendarHeaderTest {
     }
 
     @Test
+    fun yearPickerUsesTheSameReferenceAsTheTitleForACrossYearWeek() {
+        val monday = LocalDate.of(2024, 12, 30)
+        val week = CalendarUiState(mode = CalendarViewMode.WEEK, anchorDate = monday)
+
+        assertEquals(LocalDate.of(2025, 1, 2), titleReferenceDate(week.mode, week.anchorDate))
+        assertEquals("2025年1月" to "第1周", topBarTitle(week.mode, week.anchorDate))
+        assertEquals(2025, week.openingYearPicker().yearPickerYear)
+    }
+
+    @Test
     fun listShowsTheReadingDatesYearAndMonthWithoutSubtitle() {
         assertEquals("2026年11月" to "", topBarTitle(CalendarViewMode.LIST, LocalDate.of(2026, 11, 28)))
         assertEquals("2027年1月" to "", topBarTitle(CalendarViewMode.LIST, LocalDate.of(2027, 1, 1)))

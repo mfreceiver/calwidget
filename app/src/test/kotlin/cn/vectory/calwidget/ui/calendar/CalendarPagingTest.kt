@@ -32,6 +32,25 @@ import java.time.YearMonth
 
 /** 视图切换以选中日为锚点（docs/REQUIREMENTS.md §3.1）：每种切换都断言新窗口包含选中日且选中日不变。 */
 class CalendarPagingTest {
+    @Test
+    fun yearPagesMapOnlyToActualMonthPages() {
+        val years = YearPaging(pageableMonths)
+        assertEquals(40, years.pageCount)
+        assertEquals(2024, years.yearFor(0))
+        assertEquals(2063, years.yearFor(years.pageCount - 1))
+        assertEquals(0, years.pageFor(2023))
+        assertEquals(years.pageCount - 1, years.pageFor(2064))
+        for (page in 0 until PagerEpoch.MONTH_PAGES) {
+            val date = PagerEpoch.monthFor(page)
+            assertEquals(date.year, years.yearFor(years.pageFor(date.year)))
+            assertTrue(java.time.YearMonth.from(date) in pageableMonths)
+        }
+
+        val first = pageableRange(LIST, DayOfWeek.SUNDAY).start
+        val last = pageableRange(LIST, DayOfWeek.SUNDAY).endInclusive
+        assertEquals(2024, CalendarUiState(mode = LIST, anchorDate = first).openingYearPicker().yearPickerYear)
+        assertEquals(2063, CalendarUiState(mode = LIST, anchorDate = last).openingYearPicker().yearPickerYear)
+    }
     /** 2026-11-28 是周六，所在周（周一起）为 11-23…11-29。 */
     private val today = LocalDate.of(2026, 11, 28)
     private val thisMonday = LocalDate.of(2026, 11, 23)
@@ -307,7 +326,10 @@ class CalendarPagingTest {
         assertEquals(today, back.selectedDate)
         back.assertAnchoredOnSelected()
         assertReturnToToday(back, shown = false)
-        assertEquals(state, back.withWeekStart(monday).copy(pagerGeneration = state.pagerGeneration))
+        val restored = back.withWeekStart(monday)
+        assertEquals(state.pagerGeneration + 2, restored.pagerGeneration)
+        assertEquals(state.positionGeneration + 2, restored.positionGeneration)
+        assertEquals(state, restored.copy(pagerGeneration = state.pagerGeneration, positionGeneration = state.positionGeneration))
         val unchanged = week(nextMonday, nextMonday)
         assertSame(unchanged, unchanged.withWeekStart(monday))
 
@@ -325,10 +347,16 @@ class CalendarPagingTest {
         assertEquals(LocalDate.of(2026, 12, 1), moved.anchorDate)
         moved.assertAnchoredOnSelected()
 
-        // 列表不依赖周首日：阅读位置与加载窗口不变，只换 Pager 代次。
+        // 列表不依赖周首日：阅读日期与加载窗口不变，普通页仍按新周首日重建组合。
         val listState = list(LocalDate.of(2026, 12, 2))
         val listChanged = listState.withWeekStart(sunday)
-        assertEquals(listState.copy(weekStart = sunday, pagerGeneration = listState.pagerGeneration + 1), listChanged)
+        assertEquals(
+            listState.copy(
+                weekStart = sunday, pagerGeneration = listState.pagerGeneration + 1,
+                positionGeneration = listState.positionGeneration + 1,
+            ),
+            listChanged,
+        )
         listChanged.assertAnchoredOnSelected()
 
         // 周日开周的首页（2023-12-31 起）改周一开周：旧页首 2023-12-25 早于纪元，Pager 实际只能显示 2024-01-01 起，选中日夹到 2024-01-01。
