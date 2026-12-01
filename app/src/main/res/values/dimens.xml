@@ -5,5 +5,25 @@
     <dimen name="widget_header_gap">4dp</dimen>
     <dimen name="widget_row_height">21dp</dimen>
     <dimen name="widget_padding_horizontal">14dp</dimen>
+    <dimen name="widget_padding_horizontal_small">6dp</dimen>
     <dimen name="widget_padding_vertical">10dp</dimen>
+    <dimen name="widget_dot_size">7dp</dimen>
+    <dimen name="widget_title_margin_start_small">3dp</dimen>
+    <dimen name="widget_title_margin_end_small">2dp</dimen>
+    <dimen name="widget_title_margin_start_wide">7dp</dimen>
+    <dimen name="widget_title_margin_end_wide">6dp</dimen>
+    <dimen name="widget_date_width_small">22dp</dimen>
+    <dimen name="widget_date_width_wide">66dp</dimen>
+    <dimen name="widget_time_width">40dp</dimen>
+    <dimen name="widget_column_gap_small">2dp</dimen>
+    <dimen name="widget_column_gap_wide">4dp</dimen>
+    <dimen name="widget_badge_padding_horizontal">4dp</dimen>
+    <dimen name="widget_badge_padding_vertical">1dp</dimen>
+    <dimen name="widget_capsule_padding_horizontal">6dp</dimen>
+    <dimen name="widget_capsule_padding_vertical">2dp</dimen>
+    <dimen name="widget_time_padding_horizontal">2dp</dimen>
+    <dimen name="widget_label_min_text_size">9dp</dimen>
+    <dimen name="widget_date_text_size">11sp</dimen>
+    <dimen name="widget_time_text_size">12sp</dimen>
+    <dimen name="widget_title_text_size">13sp</dimen>
 </resources>

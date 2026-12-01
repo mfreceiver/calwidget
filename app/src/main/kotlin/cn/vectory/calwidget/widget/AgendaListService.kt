@@ -2,15 +2,19 @@ package cn.vectory.calwidget.widget
 
 import android.content.Context
 import android.content.Intent
-import android.content.res.ColorStateList
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
 import android.graphics.Typeface
 import android.text.SpannableString
 import android.text.Spanned
 import android.text.style.StyleSpan
 import android.util.Log
+import android.util.LruCache
 import android.view.View
 import android.widget.RemoteViews
 import android.widget.RemoteViewsService
+import androidx.core.graphics.createBitmap
 import cn.vectory.calwidget.R
 import kotlinx.coroutines.runBlocking
 
@@ -32,6 +36,7 @@ private class AgendaListFactory(private val context: Context, intent: Intent) : 
 
     /** 一次 `onDataSetChanged` 发布一份不可变快照；`getCount / getItemId / getViewAt` 是宿主分开的调用，期间只读同一份。 */
     private val rowIds = AgendaRowIds()
+    private val dots = LruCache<Pair<Int, Long>, Bitmap>(32)
     @Volatile
     private var snapshot: List<AgendaSnapshotRow> = emptyList()
 
@@ -50,6 +55,7 @@ private class AgendaListFactory(private val context: Context, intent: Intent) : 
     override fun onDestroy() {
         snapshot = emptyList()
         rowIds.clear()
+        dots.evictAll()
     }
 
     override fun getCount(): Int = snapshot.size
@@ -66,46 +72,70 @@ private class AgendaListFactory(private val context: Context, intent: Intent) : 
     /**
      * 宿主可能拿着旧位置的请求来取行（数据集已缩短）：越界位置返回**同一行布局**的空白行，绝不抛异常，
      * 也不引入第二种行布局——宿主按 getViewAt 返回的布局分配视图类型，超出 getViewTypeCount 的行会被拒绝。
-     * 宿主会原地重应用 RemoteViews，所以空白行必须把每个可选控件都写成 GONE 并把点击 fill-in 清空（null），
-     * 否则会残留被复用那一行的角标 / 胶囊和旧日程的点击；正常行则要把色点写回 VISIBLE。
+     * 正常行和空白行复用同一套绑定，每次写入全部内容与显隐，避免宿主原地重应用时残留旧值。
      */
     override fun getViewAt(position: Int): RemoteViews {
         val row = snapshot.getOrNull(position) ?: return blankRow()
-        val display = row.display
-        val fillIn = Intent().putExtra(WidgetEventDetailActivity.EXTRA_TOKEN, row.token)
-        return RemoteViews(context.packageName, R.layout.widget_agenda_item).apply {
-            // 进行中的标题加粗：RemoteViews 没有 setTypeface，但 CharSequence 的 span 可以跨进程
-            setTextViewText(R.id.widget_row_title, display.title.boldIf(display.ongoing))
-            setViewVisibility(R.id.widget_row_dot, View.VISIBLE)
-            setColorStateList(R.id.widget_row_dot, "setImageTintList", ColorStateList.valueOf(display.dotArgb.toInt()))
-            // 2×2 角标 / 4×2 胶囊：同一行里二选一，另一组保持 GONE
-            setViewVisibility(R.id.widget_row_badge, if (display.badge != null) View.VISIBLE else View.GONE)
-            display.badge?.let { setTextViewText(R.id.widget_row_badge, it) }
-            val capsule = display.capsule
-            setViewVisibility(R.id.widget_row_capsule_today, if (capsule != null && display.capsuleToday) View.VISIBLE else View.GONE)
-            setViewVisibility(R.id.widget_row_capsule_day, if (capsule != null && !display.capsuleToday) View.VISIBLE else View.GONE)
-            if (capsule != null) {
-                setTextViewText(if (display.capsuleToday) R.id.widget_row_capsule_today else R.id.widget_row_capsule_day, capsule)
-            }
-            // 时间：普通 / 进行中 两套 xml 配色，二选一
-            setViewVisibility(R.id.widget_row_time, if (display.ongoing) View.GONE else View.VISIBLE)
-            setViewVisibility(R.id.widget_row_time_ongoing, if (display.ongoing) View.VISIBLE else View.GONE)
-            setTextViewText(if (display.ongoing) R.id.widget_row_time_ongoing else R.id.widget_row_time, display.timeText)
-            setOnClickFillInIntent(R.id.widget_row, fillIn)
-        }
+        return renderRow(row)
     }
 
-    /** 空白行：清掉全部可见内容；fill-in 传 null 直接清除点击响应（空 Intent 仍会触发模板拉起 Activity）。 */
-    private fun blankRow(): RemoteViews = RemoteViews(context.packageName, R.layout.widget_agenda_item).apply {
-        setViewVisibility(R.id.widget_row_dot, View.GONE)
-        setTextViewText(R.id.widget_row_title, "")
-        setViewVisibility(R.id.widget_row_badge, View.GONE)
-        setViewVisibility(R.id.widget_row_capsule_today, View.GONE)
-        setViewVisibility(R.id.widget_row_capsule_day, View.GONE)
-        setViewVisibility(R.id.widget_row_time, View.GONE)
-        setViewVisibility(R.id.widget_row_time_ongoing, View.GONE)
-        setOnClickFillInIntent(R.id.widget_row, null)
+    private fun blankRow(): RemoteViews = renderRow(null)
+
+    private fun renderRow(row: AgendaSnapshotRow?): RemoteViews =
+        RemoteViews(context.packageName, R.layout.widget_agenda_item).apply {
+            val wide = variant == AgendaVariant.WIDE
+            setViewLayoutWidthDimen(
+                R.id.widget_row_date_column,
+                if (wide) R.dimen.widget_date_width_wide else R.dimen.widget_date_width_small,
+            )
+            setViewLayoutMarginDimen(
+                R.id.widget_row_date_column, RemoteViews.MARGIN_END,
+                if (wide) R.dimen.widget_column_gap_wide else R.dimen.widget_column_gap_small,
+            )
+            setViewLayoutMarginDimen(
+                R.id.widget_row_title, RemoteViews.MARGIN_START,
+                if (wide) R.dimen.widget_title_margin_start_wide else R.dimen.widget_title_margin_start_small,
+            )
+            setViewLayoutMarginDimen(
+                R.id.widget_row_title, RemoteViews.MARGIN_END,
+                if (wide) R.dimen.widget_title_margin_end_wide else R.dimen.widget_title_margin_end_small,
+            )
+
+            val display = row?.display
+            // 进行中的标题加粗：RemoteViews 没有 setTypeface，但 CharSequence 的 span 可以跨进程
+            setTextViewText(R.id.widget_row_title, display?.title?.boldIf(display.ongoing) ?: "")
+            setViewVisibility(R.id.widget_row_dot, if (display != null) View.VISIBLE else View.GONE)
+            setImageViewBitmap(R.id.widget_row_dot, display?.let { dotBitmap(it.dotArgb) })
+            bindAgendaLabels(display) { id, text ->
+                setTextViewText(id, text.orEmpty())
+                setViewVisibility(id, if (text == null) View.GONE else View.VISIBLE)
+            }
+            setOnClickFillInIntent(
+                R.id.widget_row,
+                row?.let { Intent().putExtra(WidgetEventDetailActivity.EXTRA_TOKEN, it.token) },
+            )
+        }
+
+    @Synchronized
+    private fun dotBitmap(argb: Long): Bitmap {
+        val px = context.resources.getDimensionPixelSize(R.dimen.widget_dot_size)
+        val key = px to argb
+        dots.get(key)?.let { return it }
+        val bitmap = createBitmap(px, px, Bitmap.Config.ARGB_8888)
+        val radius = px / 2f
+        Canvas(bitmap).drawCircle(radius, radius, radius, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = argb.toInt() })
+        dots.put(key, bitmap)
+        return bitmap
     }
+}
+
+/** 每次都发送所有标签；null 会清除上一次绑定的内容和可见性。 */
+internal fun bindAgendaLabels(display: AgendaRowDisplay?, bind: (Int, String?) -> Unit) {
+    bind(R.id.widget_row_badge, display?.dateText?.takeIf { display.dateStyle == AgendaDateStyle.BADGE })
+    bind(R.id.widget_row_capsule_today, display?.dateText?.takeIf { display.dateStyle == AgendaDateStyle.TODAY })
+    bind(R.id.widget_row_capsule_day, display?.dateText?.takeIf { display.dateStyle == AgendaDateStyle.DAY })
+    bind(R.id.widget_row_time, display?.timeText?.takeUnless { display.ongoing })
+    bind(R.id.widget_row_time_ongoing, display?.timeText?.takeIf { display.ongoing })
 }
 
 private fun String.boldIf(bold: Boolean): CharSequence =

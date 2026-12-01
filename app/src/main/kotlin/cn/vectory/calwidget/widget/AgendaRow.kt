@@ -20,7 +20,7 @@ enum class AgendaVariant { SMALL, WIDE }
 internal data class AgendaRow(
     val id: OccurrenceId,
     val title: String,
-    val color: String,
+    val dotArgb: Long,
     val timeText: String,
     val ongoing: Boolean,
     val dayOffsetDays: Int,
@@ -41,7 +41,7 @@ internal data class AgendaRow(
                 is InstantRange -> span.start < now && now < span.endExcl
             }
             return AgendaRow(
-                entry.occurrence.id, entry.occurrence.effective.summary, entry.calendar.effectiveColor,
+                entry.occurrence.id, entry.occurrence.effective.summary, CalendarColor.parseArgb(entry.calendar.effectiveColor),
                 time, ongoing, dayOffset, WidgetAgendaProjector.wideDateLabel(dayOffset, entry.day), timed?.endExcl,
             )
         }
@@ -94,25 +94,30 @@ data class AgendaRowDisplay(
     val dotArgb: Long,
     /** 正在进行中：标题加粗、时间用主色强调。 */
     val ongoing: Boolean,
-    /** 2×2：未来第 N 天的 `+N` 角标；今天为 null。 */
-    val badge: String?,
-    /** 4×2：完整日期胶囊（`今天` / `明天` / `M月d日`）；2×2 为 null。 */
-    val capsule: String?,
-    /** 日期胶囊是否为「今天」（决定胶囊配色）。 */
-    val capsuleToday: Boolean,
+    val dateText: String?,
+    val dateStyle: AgendaDateStyle,
 )
+
+enum class AgendaDateStyle { NONE, BADGE, TODAY, DAY }
 
 /** 把投影行按规格折算成展示数据。 */
 internal fun AgendaVariant.display(row: AgendaRow): AgendaRowDisplay {
-    val today = row.dayOffsetDays == 0
-    val dateLabel = row.dateText.ifBlank { if (today) "今天" else "+${row.dayOffsetDays}" }
+    val offsetLabel = "+${row.dayOffsetDays}"
+    val dateStyle = when (this) {
+        AgendaVariant.SMALL -> if (row.dayOffsetDays > 0) AgendaDateStyle.BADGE else AgendaDateStyle.NONE
+        AgendaVariant.WIDE -> if (row.dayOffsetDays == 0) AgendaDateStyle.TODAY else AgendaDateStyle.DAY
+    }
     return AgendaRowDisplay(
         title = row.title.ifBlank { "(无标题)" },
         timeText = row.timeText,
-        dotArgb = CalendarColor.parseArgb(row.color),
+        dotArgb = row.dotArgb,
         ongoing = row.ongoing,
-        badge = if (this == AgendaVariant.SMALL && row.dayOffsetDays > 0) "+${row.dayOffsetDays}" else null,
-        capsule = if (this == AgendaVariant.WIDE) dateLabel else null,
-        capsuleToday = today,
+        dateText = when (dateStyle) {
+            AgendaDateStyle.NONE -> null
+            AgendaDateStyle.BADGE -> offsetLabel
+            AgendaDateStyle.TODAY -> row.dateText.ifBlank { "今天" }
+            AgendaDateStyle.DAY -> row.dateText.ifBlank { offsetLabel }
+        },
+        dateStyle = dateStyle,
     )
 }

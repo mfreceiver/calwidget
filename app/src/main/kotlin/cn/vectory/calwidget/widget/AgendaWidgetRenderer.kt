@@ -22,8 +22,7 @@ import cn.vectory.calwidget.data.PARTIAL_AGENDA_TEXT
  * 起的集合挂件链路，小米《小部件适配常见问题》明确支持；但 Android 15/16 的 `remote_adapter_conversion` 可能把服务行
  * 重新打包成 `RemoteCollectionItems`（并按 Parcel 预算截断），目标固件的实际表现必须以 HyperOS 真机验证为准（docs/TODO.md）。
  *
- * 颜色全部在 xml（含 values-night）里，不在代码里设色：小米挂件切换深色时宿主直接用缓存的 RemoteViews 重建，
- * 不会回调应用重新取色。
+ * 主题色沿用 XML 的 values / values-night，日历点使用所属日历的有效色。
  */
 internal object AgendaWidgetRenderer {
     const val EXTRA_VARIANT = "cn.vectory.calwidget.extra.AGENDA_VARIANT"
@@ -35,15 +34,22 @@ internal object AgendaWidgetRenderer {
 
     fun build(context: Context, appWidgetId: Int, variant: AgendaVariant, loaded: WidgetAgendaLoader.Loaded): RemoteViews {
         val ctx = context.applicationContext
+        val layout = if (loaded.noAccount) R.layout.widget_agenda_no_account else R.layout.widget_agenda
+        val horizontal = ctx.resources.getDimensionPixelSize(
+            if (variant == AgendaVariant.WIDE) R.dimen.widget_padding_horizontal else R.dimen.widget_padding_horizontal_small,
+        )
+        val vertical = ctx.resources.getDimensionPixelSize(R.dimen.widget_padding_vertical)
+        val views = RemoteViews(ctx.packageName, layout).apply {
+            setViewPadding(R.id.widget_content, horizontal, vertical, horizontal, vertical)
+            applyHeader(ctx, loaded)
+        }
         if (loaded.noAccount) {
-            return RemoteViews(ctx.packageName, R.layout.widget_agenda_no_account).apply {
-                applyHeader(ctx, loaded)
+            return views.apply {
                 setTextViewText(R.id.widget_message, WidgetAgendaLoader.NO_ACCOUNT_TEXT)
                 setOnClickPendingIntent(R.id.widget_message, fixed(ctx, REQ_MESSAGE, loaded.openMainIntent))
             }
         }
-        return RemoteViews(ctx.packageName, R.layout.widget_agenda).apply {
-            applyHeader(ctx, loaded)
+        return views.apply {
             // 空态文案与点击随外框下发，显隐完全交给 setEmptyView 按适配器的实际行数切换：
             // 这里不再碰 ListView / 文案的可见性，避免外框与适配器两个写入者互相覆盖
             val partial = loaded.agenda.completeness is Completeness.Partial

@@ -97,6 +97,7 @@ android {
             ndk { abiFilters += setOf("x86_64") }
         }
         release {
+            vcsInfo { include = false }
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
