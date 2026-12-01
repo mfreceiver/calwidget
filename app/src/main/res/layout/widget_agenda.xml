@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 已配置账户的挂件框架：表头 + 列表，空态文案以 setEmptyView 绑定（未配置账户用独立的 widget_agenda_no_account.xml）。
+     RemoteViews 只允许 @RemoteView 控件：这里只用 LinearLayout / FrameLayout / TextView / ImageView / ListView，
+     不用 View、Space（二者不是 @RemoteView，宿主会报 Can't load widget）。 -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/widget_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/widget_background"
+    android:clipToOutline="true"
+    android:orientation="vertical">
+
+    <LinearLayout
+        android:id="@+id/widget_content"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:orientation="vertical"
+        android:paddingStart="@dimen/widget_padding_horizontal"
+        android:paddingTop="@dimen/widget_padding_vertical"
+        android:paddingEnd="@dimen/widget_padding_horizontal"
+        android:paddingBottom="@dimen/widget_padding_vertical">
+
+        <include layout="@layout/widget_agenda_header" />
+
+        <TextView
+            android:id="@+id/widget_partial"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/partial_agenda"
+            android:textColor="@color/widget_text_secondary"
+            android:textSize="11sp"
+            android:visibility="gone" />
+
+        <!-- 7 天内全部展示，放不下时在挂件内上下滚动；数据由 AgendaListService 提供 -->
+        <ListView
+            android:id="@+id/agenda_list"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_marginTop="@dimen/widget_header_gap"
+            android:layout_weight="1"
+            android:divider="@null"
+            android:dividerHeight="0dp"
+            android:fadingEdge="none"
+            android:listSelector="@android:color/transparent"
+            android:overScrollMode="never" />
+
+        <!-- 空态：未来 7 天无日程 → 以「今天」预填的快捷创建；由 setEmptyView 随列表行数切换显隐（无账户用的是独立布局） -->
+        <TextView
+            android:id="@+id/widget_message"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_marginTop="@dimen/widget_header_gap"
+            android:layout_weight="1"
+            android:gravity="center"
+            android:textColor="@color/widget_text_secondary"
+            android:textSize="13sp"
+            android:visibility="gone" />
+    </LinearLayout>
+</LinearLayout>

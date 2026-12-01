@@ -56,13 +56,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import cn.vectory.calwidget.core.series.OccurrenceId
+import cn.vectory.calwidget.core.series.DateRange
 import cn.vectory.calwidget.core.domain.CalendarProjection
 import cn.vectory.calwidget.core.domain.DateWindow
 import cn.vectory.calwidget.core.domain.MonthGrid
-import cn.vectory.calwidget.core.domain.WeekBlock
-import cn.vectory.calwidget.core.domain.WeekFit
+import cn.vectory.calwidget.core.domain.WeekBlockV2
+import cn.vectory.calwidget.core.domain.WeekFitV2
 import cn.vectory.calwidget.core.domain.fitWeekBlocks
-import cn.vectory.calwidget.core.ical.EventSchedule
+import cn.vectory.calwidget.core.storage.AgendaRead
 import cn.vectory.calwidget.ui.common.CalendarColors
 import cn.vectory.calwidget.ui.common.EventText
 import cn.vectory.calwidget.ui.theme.CalTypography
@@ -79,7 +81,7 @@ import kotlin.math.roundToInt
 internal class MonthCallbacks(
     val onSelect: (LocalDate) -> Unit,
     val onCreateAt: (LocalDate) -> Unit,
-    val onOpenDetail: (eventId: String, occurrenceStart: Long?) -> Unit,
+    val onOpenDetail: (OccurrenceId) -> Unit,
     val onOverflow: (LocalDate) -> Unit,
 )
 
@@ -94,7 +96,7 @@ private val FAB_CLEARANCE = 72.dp
 
 
 /** 一周行的排布结果（像素）：色块位置、各列隐藏数与行高。 */
-private class MonthRowPlan(val blocks: List<WeekBlock>, val fit: WeekFit, val height: Float)
+private class MonthRowPlan(val blocks: List<WeekBlockV2>, val fit: WeekFitV2, val height: Float)
 
 /** 月视图：横向翻月，每页一个月（周数槽 + 七列网格，色块直接显示日程），严格一屏、不纵向滚动。 */
 @Composable
@@ -157,10 +159,10 @@ internal fun MonthPager(
             today = today,
             showLunar = state.showLunar,
             selectedDate = state.selectedDate,
-            items = state.items,
+            read = state.read,
             zone = zone,
-            colorOf = { id -> state.calendarById(id)?.effectiveColor ?: CalendarColors.DEFAULT_HEX_TEXT },
-            calendarNameOf = { id -> state.calendarById(id)?.displayName.orEmpty() },
+
+
             callbacks = callbacks,
             modifier = Modifier.fillMaxSize().testTag("月历页-$month"),
         )
@@ -174,16 +176,16 @@ internal fun MonthView(
     showLunar: Boolean,
     today: LocalDate,
     selectedDate: LocalDate,
-    items: List<EventSchedule.Scheduled>,
+    read: AgendaRead,
     zone: ZoneId,
-    colorOf: (calendarId: String) -> String,
-    calendarNameOf: (calendarId: String) -> String,
+
+
     callbacks: MonthCallbacks,
     modifier: Modifier = Modifier,
 ) {
     val weekStarts = weeks.map { it.first() }
     val grid = DateWindow(weekStarts.first(), weekStarts.last().plusDays(6))
-    val entries = remember(items, grid, zone) { CalendarProjection.dayEntries(items, grid, zone) }
+    val entries = remember(read, grid, zone) { CalendarProjection.dayEntries(read, DateRange(grid.start, grid.end.plusDays(1)), zone) }
     val blocksByWeek = remember(entries, weekStarts, zone) { weekStarts.map { CalendarProjection.weekBlocks(entries, it, zone) } }
     BoxWithConstraints(modifier) {
         val density = LocalDensity.current
@@ -215,8 +217,8 @@ internal fun MonthView(
                     selectedDate = selectedDate,
                     showLunar = showLunar,
                     zone = zone,
-                    colorOf = colorOf,
-                    calendarNameOf = calendarNameOf,
+
+
                     callbacks = callbacks,
                 )
             }
@@ -254,8 +256,8 @@ private fun MonthWeekRow(
     selectedDate: LocalDate,
     showLunar: Boolean,
     zone: ZoneId,
-    colorOf: (calendarId: String) -> String,
-    calendarNameOf: (calendarId: String) -> String,
+
+
     callbacks: MonthCallbacks,
 ) {
     val density = LocalDensity.current
@@ -298,10 +300,10 @@ private fun MonthWeekRow(
                 val block = placed.block
                 CompactEventBlock(
                     text = monthChipText(block),
-                    color = CalendarColors.parse(colorOf(block.item.event.calendarId)),
+                    color = CalendarColors.parse(block.entry.calendar.effectiveColor),
                     style = CalTypography.chipMonth,
-                    onClick = { callbacks.onOpenDetail(block.item.event.id, block.item.occurrence.start.toEpochMilli()) },
-                    description = chipDescription(block.entry, zone, calendarNameOf(block.item.event.calendarId)),
+                    onClick = { callbacks.onOpenDetail(block.entry.occurrence.id) },
+                    description = chipDescription(block.entry, zone, block.entry.calendar.displayName),
                 )
             }
             plan.fit.hiddenByColumn.forEachIndexed { col, hidden ->

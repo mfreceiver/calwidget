@@ -23,29 +23,25 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.DisposableEffect
+import cn.vectory.calwidget.core.series.OccurrenceId
 import cn.vectory.calwidget.di.DetailEntryPoint
 import cn.vectory.calwidget.ui.theme.CalWidgetColors
 import dagger.hilt.android.EntryPointAccessors
 
-/**
- * 路由版本：以 ModalBottomSheet 呈现查看模式 / 冲突消解。
- * [occurrenceStart] 为重复事件被点击实例的开始时刻（epoch 毫秒），由 [cn.vectory.calwidget.ui.navigation.Routes.detail] 传入。
- */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun EventDetailScreen(
-    eventId: String,
-    conflict: Boolean,
-    onOpenEditor: (eventId: String) -> Unit,
+    onOpenEditor: (eventId: String, occurrence: OccurrenceId?) -> Unit,
+    onOpenRecovery: (eventId: String) -> Unit,
     onClosed: () -> Unit,
     modifier: Modifier = Modifier,
-    occurrenceStart: Long? = null,
 ) {
     val viewModel: RoutedEventDetailViewModel = hiltViewModel()
     Box(modifier.fillMaxSize()) {
         EventDetailSheet(
             viewModel = viewModel,
             onEdit = onOpenEditor,
+            onRecover = onOpenRecovery,
             onDismiss = onClosed,
         )
     }
@@ -56,46 +52,56 @@ fun EventDetailScreen(
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun EventDetailSheet(
-    eventId: String,
-    occurrenceStart: Long?,
-    onEdit: (eventId: String) -> Unit,
+internal fun EventDetailSheet(
+    target: DetailTarget,
+    onEdit: (eventId: String, occurrence: OccurrenceId?) -> Unit,
+    onRecover: (eventId: String) -> Unit,
     onDismiss: () -> Unit,
     fromWidget: Boolean = false,
-    onOpenApp: () -> Unit = onDismiss,
+    onOpenApp: (OccurrenceId) -> Unit = {},
+    onResolved: (OccurrenceId) -> Unit = {},
 ) {
     val context = LocalContext.current.applicationContext
     val entry = remember { EntryPointAccessors.fromApplication(context, DetailEntryPoint::class.java) }
-    val store = remember(eventId, occurrenceStart) { ViewModelStore() }
+    val store = remember(target) { ViewModelStore() }
     DisposableEffect(store) { onDispose { store.clear() } }
-    val viewModel = remember(eventId, occurrenceStart) {
+    val viewModel = remember(target) {
         ViewModelProvider(
             store,
             object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
                 override fun <T : ViewModel> create(modelClass: Class<T>): T = EventDetailViewModel(
-                    entry.events(), entry.calendars(), entry.icsEditor(), entry.syncCoordinator(), entry.credentialStore(), eventId, occurrenceStart,
+                    entry.events(), entry.calendars(), entry.icsEditor(), entry.series(), target,
                 ) as T
             },
         )[EventDetailViewModel::class.java]
     }
-    EventDetailSheet(viewModel, onEdit, onDismiss, fromWidget, onOpenApp)
+    EventDetailSheet(viewModel, onEdit, onRecover, onDismiss, fromWidget, onOpenApp, onResolved)
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun EventDetailSheet(
     viewModel: EventDetailViewModel,
-    onEdit: (String) -> Unit,
+    onEdit: (String, OccurrenceId?) -> Unit,
+    onRecover: (String) -> Unit,
     onDismiss: () -> Unit,
     fromWidget: Boolean = false,
-    onOpenApp: () -> Unit = onDismiss,
+    onOpenApp: (OccurrenceId) -> Unit = {},
+    onResolved: (OccurrenceId) -> Unit = {},
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val state by viewModel.state.collectAsStateWithLifecycle()
     val changed by viewModel.changed.collectAsStateWithLifecycle()
-    val actions = EventDetailActions(onEdit = onEdit, onClose = onDismiss, onOpenApp = onOpenApp)
+    val actions = EventDetailActions(
+        onEdit = { id -> onEdit(id, state.occurrence?.id) },
+        onClose = onDismiss,
+        onOpenApp = { state.occurrence?.id?.let(onOpenApp) },
+        onRecover = onRecover,
+    )
     LaunchedEffect(changed) { if (changed) actions.onDeleted() }
+    val occurrenceId = state.occurrence?.id
+    LaunchedEffect(occurrenceId) { occurrenceId?.let(onResolved) }
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
@@ -106,7 +112,7 @@ private fun EventDetailSheet(
             EventDetailContent(
                 state = state,
                 actions = actions,
-                zone = java.time.ZoneId.systemDefault(),
+                zone = state.zone,
                 viewModel = viewModel,
                 fromWidget = fromWidget,
             )

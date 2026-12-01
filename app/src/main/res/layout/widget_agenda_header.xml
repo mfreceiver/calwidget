@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 挂件表头：标题 | 冲突提示点 | 「+」（26dp 点击区）；标题栏点击 → 主应用，加号 → 快捷创建 -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/widget_header"
+    android:layout_width="match_parent"
+    android:layout_height="@dimen/widget_header_height"
+    android:gravity="center_vertical"
+    android:orientation="horizontal">
+
+    <TextView
+        android:id="@+id/widget_title"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_weight="1"
+        android:ellipsize="end"
+        android:fontFamily="sans-serif-medium"
+        android:maxLines="1"
+        android:text="@string/widget_title"
+        android:textColor="@color/widget_text_primary"
+        android:textSize="14sp" />
+
+    <ImageView
+        android:id="@+id/widget_conflict"
+        android:layout_width="8dp"
+        android:layout_height="8dp"
+        android:layout_marginEnd="8dp"
+        android:contentDescription="@null"
+        android:src="@drawable/widget_conflict_dot"
+        android:visibility="gone" />
+
+    <FrameLayout
+        android:id="@+id/widget_add"
+        android:layout_width="26dp"
+        android:layout_height="@dimen/widget_header_height">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center"
+            android:includeFontPadding="false"
+            android:text="@string/widget_add"
+            android:textColor="@color/widget_accent"
+            android:textSize="24sp"
+            android:textStyle="bold" />
+    </FrameLayout>
+</LinearLayout>

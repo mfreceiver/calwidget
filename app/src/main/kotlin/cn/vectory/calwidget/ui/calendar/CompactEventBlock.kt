@@ -19,10 +19,10 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import cn.vectory.calwidget.core.domain.CalendarProjection
-import cn.vectory.calwidget.core.domain.DayEntry
-import cn.vectory.calwidget.core.domain.WeekBlock
-import cn.vectory.calwidget.core.ical.EventSchedule
+import cn.vectory.calwidget.core.domain.DayEntryV2
+import cn.vectory.calwidget.core.domain.WeekBlockV2
+import cn.vectory.calwidget.core.series.DateRange
+import cn.vectory.calwidget.core.series.InstantRange
 import cn.vectory.calwidget.ui.common.EventText
 import cn.vectory.calwidget.ui.theme.CalTypography
 import java.time.ZoneId
@@ -48,42 +48,30 @@ internal fun contrastingTextColor(background: Color): Color {
 /** 日历色（可能带透明度）合成到页面底色上，得到色块的实心底色。 */
 internal fun solidBlockColor(color: Color, surface: Color): Color = color.compositeOver(surface)
 
-/**
- * 色块文案：全天只显示标题；定时事件以真实起点开始的那一段带 `HH:mm`，延续段以「续 ·」开头。
- * [continued] 表示这一段不是实例的真实起点。
- */
-internal fun blockText(item: EventSchedule.Scheduled, continued: Boolean, zone: ZoneId): String {
-    val title = item.event.summary.ifBlank { "(无标题)" }
-    return when {
-        item.occurrence.allDay -> title
-        continued -> "续 · $title"
-        else -> "${EventText.time(item.occurrence.start, zone)} $title"
-    }
-}
-
-/**
- * 月视图色块文案：优先显示事件名称（不带时间），跨周延续的段以「续·」开头。
- * 色块高度固定为两行，长名称在这里省略，不会把色块撑高。
- */
-internal fun monthChipText(block: WeekBlock): String {
-    val title = block.item.event.summary.ifBlank { "(无标题)" }
+internal fun monthChipText(block: WeekBlockV2): String {
+    val title = block.entry.occurrence.effective.summary.ifBlank { "(无标题)" }
     return if (block.continuesBefore) "续·$title" else title
 }
 
-/** 周视图按日列出的条目：定时事件在首个覆盖日之后的每一天都标「续」。 */
-internal fun entryText(entry: DayEntry, zone: ZoneId): String {
-    val days = CalendarProjection.coveredDays(entry.item.occurrence, zone)
-    return blockText(entry.item, continued = !entry.item.occurrence.allDay && entry.day != days.start, zone = zone)
+internal fun entryText(entry: DayEntryV2, zone: ZoneId): String {
+    val title = entry.occurrence.effective.summary.ifBlank { "(无标题)" }
+    val timed = entry.occurrence.span as? InstantRange ?: return title
+    return if (entry.day == timed.start.atZone(zone).toLocalDate()) {
+        "${EventText.time(timed.start, zone)} $title"
+    } else {
+        "续 · $title"
+    }
 }
 
-/** 色块的无障碍描述：日期、时间、标题、日历名。 */
-internal fun chipDescription(entry: DayEntry, zone: ZoneId, calendarName: String): String {
-    val o = entry.item.occurrence
-    val title = entry.item.event.summary.ifBlank { "(无标题)" }
-    val continued = !o.allDay && entry.day != CalendarProjection.coveredDays(o, zone).start
-    val time = when {
-        o.allDay -> if (o.allDayDayCount > 1) "全天，${EventText.monthDay(o.allDayStart!!)}至${EventText.monthDay(o.allDayEndExcl!!.minusDays(1))}" else "全天"
-        else -> EventText.shortRange(o, entry.day, zone)
+internal fun chipDescription(entry: DayEntryV2, zone: ZoneId, calendarName: String): String {
+    val span = entry.occurrence.span
+    val title = entry.occurrence.effective.summary.ifBlank { "(无标题)" }
+    val continued = span is InstantRange && entry.day != span.start.atZone(zone).toLocalDate()
+    val time = if (span is DateRange) {
+        val last = span.endExcl.minusDays(1)
+        if (last == span.start) "全天" else "全天，${EventText.monthDay(span.start)}至${EventText.monthDay(last)}"
+    } else {
+        EventText.shortRange(span, entry.day, zone)
     }
     return listOfNotNull(
         "${EventText.monthDay(entry.day)} ${EventText.weekday(entry.day)}",

@@ -2,7 +2,11 @@ package cn.vectory.calwidget.ui.calendar
 
 import cn.vectory.calwidget.core.domain.DateWindow
 import cn.vectory.calwidget.core.domain.MonthGrid
-import cn.vectory.calwidget.core.ical.EventSchedule
+import cn.vectory.calwidget.core.series.InstantRange
+import cn.vectory.calwidget.core.series.ResolvedOccurrence
+import cn.vectory.calwidget.core.storage.AgendaRead
+import cn.vectory.calwidget.fixtures.agenda
+import cn.vectory.calwidget.fixtures.occurrence
 import cn.vectory.calwidget.core.model.WeekStart
 import cn.vectory.calwidget.ui.calendar.CalendarViewMode.LIST
 import cn.vectory.calwidget.ui.calendar.CalendarViewMode.MONTH
@@ -386,7 +390,7 @@ class CalendarPagingTest {
         assertFalse(monday.copy(selectedDate = LocalDate.of(2024, 1, 5)).isInitial(monday))
         assertFalse(monday.copy(anchorDate = LocalDate.of(2024, 2, 1)).isInitial(monday))
         assertFalse(monday.switchedTo(WEEK).isInitial(monday))
-        assertTrue(monday.copy(items = emptyList(), loading = true).isInitial(monday))
+        assertTrue(monday.copy(read = agenda(), loading = true).isInitial(monday))
         // 设置到达：首次到达且仍是冷启动原样 → 按真实周首日重建并开启新的一代 Pager；之后不再重建，只按周首日重排。
         val rebuilt = monday.withSettings(WeekStart.SUNDAY, true, newYearsEve, monday, untouched = true)
         assertEquals(sunday.anchorDate, rebuilt.anchorDate)
@@ -584,13 +588,13 @@ class CalendarPagingTest {
         assertEquals(listOf(LocalDate.of(2026, 12, 14)..LocalDate.of(2027, 1, 10)), extended.agendaProbes.map { it.added.start..it.added.end })
 
         // 新增区间里有日程：该方向可以继续自动扩展。
-        val busy = extended.agendaProbed(listOf(scheduledOn(LocalDate.of(2027, 1, 2))), java.time.ZoneId.of("Asia/Shanghai"))
+        val busy = extended.copy(read = agenda(listOf(scheduledOn(LocalDate.of(2027, 1, 2)))), zone = TEST_ZONE).agendaProbed()
         assertFalse(busy.agendaEndReached)
         assertTrue(busy.agendaProbes.isEmpty())
         assertNotNull(busy.agendaExtended(towardPast = false, towardFuture = true))
 
         // 新增区间里没有日程：标记已探明，不再自动扩展；「查看更晚」入口（force）仍可继续。
-        val empty = extended.agendaProbed(emptyList(), java.time.ZoneId.of("Asia/Shanghai"))
+        val empty = extended.copy(read = agenda(), zone = TEST_ZONE).agendaProbed()
         assertTrue(empty.agendaEndReached)
         assertFalse(empty.agendaStartReached)
         assertNull(empty.agendaExtended(towardPast = false, towardFuture = true))
@@ -602,7 +606,7 @@ class CalendarPagingTest {
         val both = start.agendaExtended(towardPast = true, towardFuture = true)!!
         assertEquals(LocalDate.of(2026, 10, 17), both.agendaStart)
         assertEquals(LocalDate.of(2027, 1, 9), both.agendaEnd)
-        val probed = both.agendaProbed(listOf(scheduledOn(LocalDate.of(2026, 10, 20))), java.time.ZoneId.of("Asia/Shanghai"))
+        val probed = both.copy(read = agenda(listOf(scheduledOn(LocalDate.of(2026, 10, 20)))), zone = TEST_ZONE).agendaProbed()
         assertFalse(probed.agendaStartReached)
         assertTrue(probed.agendaEndReached)
 
@@ -612,6 +616,30 @@ class CalendarPagingTest {
         assertEquals(85L, window.agendaEnd.toEpochDay() - window.agendaStart.toEpochDay() + 1)
         assertEquals(LocalDate.of(2027, 4, 4), window.agendaEnd)
         assertEquals(LocalDate.of(2027, 1, 10), window.agendaStart)
+    }
+
+    @Test
+    fun manualMoreRowsExtendEitherReachedEdgeBy28Days() {
+        val reached = list(today).copy(agendaStartReached = true, agendaEndReached = true)
+        val window = DateWindow(reached.agendaStart, reached.agendaEnd)
+        val (earlier, later) = agendaItems(emptyList(), reached.agendaTarget, true, true, window)
+            .filterIsInstance<AgendaItem.More>()
+        assertFalse(earlier.towardFuture)
+        assertTrue(later.towardFuture)
+
+        assertNull(reached.agendaExtended(towardPast = true, towardFuture = true))
+        for (row in listOf(earlier, later)) {
+            val extended = checkNotNull(reached.agendaExtended(!row.towardFuture, row.towardFuture, force = true))
+            if (row.towardFuture) {
+                assertEquals(window.start, extended.agendaStart)
+                assertEquals(window.end.plusDays(28), extended.agendaEnd)
+                assertFalse(extended.agendaEndReached)
+            } else {
+                assertEquals(window.start.minusDays(28), extended.agendaStart)
+                assertEquals(window.end, extended.agendaEnd)
+                assertFalse(extended.agendaStartReached)
+            }
+        }
     }
 
     @Test
@@ -655,12 +683,12 @@ class CalendarPagingTest {
         }
         assertFalse(pending.isCompleted)
         assertSame(initial, fixture.state.value)
-        val loaded = initial.copy(loading = false, items = listOf(scheduledOn(target)))
+        val loaded = initial.copy(loading = false, read = agenda(listOf(scheduledOn(target))))
         fixture.state.value = loaded
         refreshing.complete(Unit)
         val prepared = checkNotNull(pending.await())
         assertSame(loaded, fixture.state.value)
-        assertSame(loaded.items, prepared.items)
+        assertSame(loaded.read, prepared.read)
 
         fixture.state.value = loaded.copy(showLunar = false)
         val committed = checkNotNull(preparation.commit(prepared))
@@ -669,7 +697,7 @@ class CalendarPagingTest {
         assertEquals(target, committed.agendaTarget)
         assertEquals(loaded.windowStart, committed.windowStart)
         assertEquals(loaded.windowEnd, committed.windowEnd)
-        assertSame(loaded.items, committed.items)
+        assertSame(loaded.read, committed.read)
         assertFalse(committed.showLunar)
     }
 
@@ -678,9 +706,9 @@ class CalendarPagingTest {
         val fixture = JumpFixture(today)
         val initial = fixture.state.value
         val target = today.plusDays(100)
-        val first = CompletableDeferred<List<EventSchedule.Scheduled>>()
+        val first = CompletableDeferred<AgendaRead>()
         var queries = 0
-        val newest = listOf(scheduledOn(target))
+        val newest = agenda(listOf(scheduledOn(target)))
         val preparation = fixture.preparation { window, _ ->
             assertEquals(DateWindow(target.minusDays(14), target.plusDays(15)), window)
             if (++queries == 1) first.await() else newest
@@ -690,7 +718,7 @@ class CalendarPagingTest {
         }
         assertSame(initial, fixture.state.value)
         fixture.revision = AgendaDataRevision(reload = 1, data = 1)
-        first.complete(emptyList())
+        first.complete(agenda())
         val prepared = checkNotNull(pending.await())
         assertEquals(2, queries)
         assertSame(initial, fixture.state.value)
@@ -701,7 +729,7 @@ class CalendarPagingTest {
         assertEquals(prepared.window.end, committed.agendaEnd)
         assertEquals(prepared.window.start, committed.windowStart)
         assertEquals(prepared.window.end, committed.windowEnd)
-        assertSame(newest, committed.items)
+        assertSame(newest, committed.read)
         assertFalse(committed.agendaStartReached)
         assertFalse(committed.agendaEndReached)
     }
@@ -711,9 +739,9 @@ class CalendarPagingTest {
         val fixture = JumpFixture(today)
         val oldTarget = today.plusDays(100)
         val newTarget = today.minusDays(100)
-        val oldData = CompletableDeferred<List<EventSchedule.Scheduled>>()
+        val oldData = CompletableDeferred<AgendaRead>()
         val preparation = fixture.preparation { window, _ ->
-            if (oldTarget in window) oldData.await() else listOf(scheduledOn(newTarget))
+            if (oldTarget in window) oldData.await() else agenda(listOf(scheduledOn(newTarget)))
         }
         val old = async(start = CoroutineStart.UNDISPATCHED) {
             preparation.prepare(fixture.pager, fixture.request(oldTarget))
@@ -721,7 +749,7 @@ class CalendarPagingTest {
         val request = fixture.request(newTarget)
         val newer = checkNotNull(preparation.prepare(fixture.pager, request))
         fixture.state.value = checkNotNull(preparation.commit(newer))
-        oldData.complete(listOf(scheduledOn(oldTarget)))
+        oldData.complete(agenda(listOf(scheduledOn(oldTarget))))
         assertNull(old.await())
         assertEquals(newTarget, fixture.state.value.selectedDate)
         assertEquals(newer.window.start, fixture.state.value.windowStart)
@@ -733,7 +761,7 @@ class CalendarPagingTest {
         val fixture = JumpFixture(today)
         val initial = fixture.state.value
         val target = today.plusDays(100)
-        val lateData = CompletableDeferred<List<EventSchedule.Scheduled>>()
+        val lateData = CompletableDeferred<AgendaRead>()
         val preparation = fixture.preparation { _, _ ->
             withContext(NonCancellable) { lateData.await() }
         }
@@ -746,7 +774,7 @@ class CalendarPagingTest {
             }
         }
         pending.cancel()
-        lateData.complete(listOf(scheduledOn(target)))
+        lateData.complete(agenda(listOf(scheduledOn(target))))
         pending.cancelAndJoin()
         assertSame(initial, fixture.state.value)
         val failing = fixture.preparation { _, _ -> throw IllegalStateException("窗口查询失败") }
@@ -758,7 +786,7 @@ class CalendarPagingTest {
     fun agendaJumpCommitRejectsNewDataRevisionAndPagerChanges() = runBlocking {
         val fixture = JumpFixture(today)
         val target = today.plusDays(100)
-        val preparation = fixture.preparation { _, _ -> emptyList() }
+        val preparation = fixture.preparation { _, _ -> agenda() }
         val request = fixture.request(target)
         val prepared = checkNotNull(preparation.prepare(fixture.pager, request))
         fixture.revision = AgendaDataRevision(reload = 1, data = 0)
@@ -772,7 +800,7 @@ class CalendarPagingTest {
     private class JumpFixture(date: LocalDate) {
         val pager = PagerIdentity(LIST, WeekStart.MONDAY, 0)
         val state = MutableStateFlow(
-            CalendarUiState().anchoredOn(LIST, date).let {
+            CalendarUiState(zone = TEST_ZONE).anchoredOn(LIST, date).let {
                 it.copy(windowStart = it.agendaStart, windowEnd = it.agendaEnd, agendaStartReached = true, agendaEndReached = true)
             },
         )
@@ -780,21 +808,14 @@ class CalendarPagingTest {
         fun request(date: LocalDate) = AgendaJumpRequest(date, AgendaJumpSource.ACTIVE)
         fun preparation(
             awaitReload: suspend () -> Unit = { error("没有待完成的刷新") },
-            query: suspend (DateWindow, List<String>) -> List<EventSchedule.Scheduled>,
-        ) = AgendaJumpPreparation(state, { revision }, { revision }, awaitReload, query, java.time.ZoneId.of("Asia/Shanghai"))
+            query: suspend (DateWindow, java.time.ZoneId) -> AgendaRead,
+        ) = AgendaJumpPreparation(state, { revision }, { revision }, awaitReload, query, { TEST_ZONE })
     }
 
-    private fun scheduledOn(date: LocalDate): cn.vectory.calwidget.core.ical.EventSchedule.Scheduled {
-        val zone = java.time.ZoneId.of("Asia/Shanghai")
-        val start = date.atTime(9, 0).atZone(zone).toInstant()
-        val occurrence = cn.vectory.calwidget.core.ical.Occurrence(start, start.plusSeconds(3600), allDay = false, allDayStart = null, allDayEndExcl = null, zone = zone)
-        val event = cn.vectory.calwidget.core.model.Event(
-            id = "e", calendarId = "cal", uid = "uid-e", remoteHref = null, etag = null, icalendarData = "", summary = "e", description = null, location = null,
-            isAllDay = false, startEpochMs = start.toEpochMilli(), endEpochMs = start.toEpochMilli() + 3_600_000, allDayStartDate = null, allDayEndDateExcl = null,
-            timezoneId = null, isFloating = false, rrule = null, recurrenceId = null, reminderMinutes = null,
-            syncStatus = cn.vectory.calwidget.core.model.SyncStatus.CLEAN, conflictRemoteIcs = null, conflictRemoteEtag = null, conflictRemoteDeleted = false,
-            lastError = null, deletedAtMs = null, createdAtMs = 0, updatedAtMs = 0,
-        )
-        return cn.vectory.calwidget.core.ical.EventSchedule.Scheduled(event, occurrence)
+    private fun scheduledOn(date: LocalDate): ResolvedOccurrence {
+        val start = date.atTime(9, 0).atZone(TEST_ZONE).toInstant()
+        return occurrence("e", InstantRange(start, start.plusSeconds(3600)))
     }
 }
+
+private val TEST_ZONE = java.time.ZoneId.of("Asia/Shanghai")

@@ -40,11 +40,13 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import cn.vectory.calwidget.core.series.OccurrenceId
+import cn.vectory.calwidget.core.series.DateRange
 import cn.vectory.calwidget.core.domain.CalendarProjection
 import cn.vectory.calwidget.core.domain.DateWindow
-import cn.vectory.calwidget.core.domain.DayEntry
+import cn.vectory.calwidget.core.domain.DayEntryV2
 import cn.vectory.calwidget.core.domain.MonthGrid
-import cn.vectory.calwidget.core.ical.EventSchedule
+import cn.vectory.calwidget.core.storage.AgendaRead
 import cn.vectory.calwidget.ui.common.CalendarColors
 import cn.vectory.calwidget.ui.common.EventText
 import cn.vectory.calwidget.ui.theme.CalTypography
@@ -60,7 +62,7 @@ import kotlin.math.floor
 internal class WeekCallbacks(
     val onSelect: (LocalDate) -> Unit,
     val onCreateAt: (LocalDate) -> Unit,
-    val onOpenDetail: (eventId: String, occurrenceStart: Long?) -> Unit,
+    val onOpenDetail: (OccurrenceId) -> Unit,
     val onOverflow: (LocalDate) -> Unit,
     /** 小月历点日：在本视图内翻到那一周。 */
     val onJump: (LocalDate) -> Unit,
@@ -133,10 +135,10 @@ internal fun WeekPager(
             today = today,
             selectedDate = state.selectedDate,
             showLunar = state.showLunar,
-            items = state.items,
+            read = state.read,
             zone = zone,
-            colorOf = { id -> state.calendarById(id)?.effectiveColor ?: CalendarColors.DEFAULT_HEX_TEXT },
-            calendarNameOf = { id -> state.calendarById(id)?.displayName.orEmpty() },
+
+
             callbacks = callbacks,
             modifier = Modifier.fillMaxSize().testTag("周历页-$weekStart"),
         )
@@ -149,16 +151,16 @@ internal fun WeekView(
     today: LocalDate,
     selectedDate: LocalDate,
     showLunar: Boolean,
-    items: List<EventSchedule.Scheduled>,
+    read: AgendaRead,
     zone: ZoneId,
-    colorOf: (calendarId: String) -> String,
-    calendarNameOf: (calendarId: String) -> String,
+
+
     callbacks: WeekCallbacks,
     modifier: Modifier = Modifier,
 ) {
     val dates = remember(weekStart) { weekDates(weekStart) }
     val window = DateWindow(weekStart, weekStart.plusDays(6))
-    val byDay = remember(items, window, zone) { CalendarProjection.dayEntries(items, window, zone).groupBy { it.day } }
+    val byDay = remember(read, window, zone) { CalendarProjection.dayEntries(read, DateRange(window.start, window.end.plusDays(1)), zone).groupBy { it.day } }
     val line = CalWidgetColors.gridLine
     Column(modifier) {
         for (row in 0 until 4) {
@@ -176,8 +178,8 @@ internal fun WeekView(
                             isSelected = dates[index] == selectedDate,
                             showLunar = showLunar,
                             zone = zone,
-                            colorOf = colorOf,
-                            calendarNameOf = calendarNameOf,
+
+
                             callbacks = callbacks,
                             modifier = cell,
                         )
@@ -201,13 +203,13 @@ internal fun WeekView(
 @Composable
 private fun WeekDayCell(
     date: LocalDate,
-    entries: List<DayEntry>,
+    entries: List<DayEntryV2>,
     isToday: Boolean,
     isSelected: Boolean,
     showLunar: Boolean,
     zone: ZoneId,
-    colorOf: (calendarId: String) -> String,
-    calendarNameOf: (calendarId: String) -> String,
+
+
     callbacks: WeekCallbacks,
     modifier: Modifier = Modifier,
 ) {
@@ -261,11 +263,11 @@ private fun WeekDayCell(
                 entries.take(fit.visible).forEach { entry ->
                     CompactEventBlock(
                         text = entryText(entry, zone),
-                        color = CalendarColors.parse(colorOf(entry.item.event.calendarId)),
+                        color = CalendarColors.parse(entry.calendar.effectiveColor),
                         style = CalTypography.chipWeek,
-                        onClick = { callbacks.onOpenDetail(entry.item.event.id, entry.item.occurrence.start.toEpochMilli()) },
+                        onClick = { callbacks.onOpenDetail(entry.occurrence.id) },
                         modifier = Modifier.fillMaxWidth().height(CalendarChipHeight),
-                        description = chipDescription(entry, zone, calendarNameOf(entry.item.event.calendarId)),
+                        description = chipDescription(entry, zone, entry.calendar.displayName),
                     )
                 }
                 if (fit.hidden > 0) {

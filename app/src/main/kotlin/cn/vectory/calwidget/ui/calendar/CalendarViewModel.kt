@@ -5,11 +5,14 @@ import androidx.lifecycle.viewModelScope
 import cn.vectory.calwidget.core.domain.AgendaWindow
 import cn.vectory.calwidget.core.domain.CalendarProjection
 import cn.vectory.calwidget.core.domain.DateWindow
-import cn.vectory.calwidget.core.ical.EventSchedule
-import cn.vectory.calwidget.core.ical.IcsEditor
-import cn.vectory.calwidget.core.model.Calendar
+import cn.vectory.calwidget.core.series.Completeness
+import cn.vectory.calwidget.core.series.DateRange
+import cn.vectory.calwidget.core.series.ExpansionResult
+import cn.vectory.calwidget.core.series.QueryWindow
+import cn.vectory.calwidget.core.storage.AgendaRead
+import cn.vectory.calwidget.core.storage.SeriesRepository
+import cn.vectory.calwidget.data.OCCURRENCE_READ_BUDGET
 import cn.vectory.calwidget.core.model.WeekStart
-import cn.vectory.calwidget.core.storage.CalendarRepository
 import cn.vectory.calwidget.core.storage.EventRepository
 import cn.vectory.calwidget.core.storage.OutboxRepository
 import cn.vectory.calwidget.core.sync.SyncCoordinator
@@ -88,7 +91,7 @@ internal fun CalendarUiState.withSettings(
 }
 
 /**
- * 日历页数据状态。[windowStart]…[windowEnd] 为当前已加载的日期区间（含翻页余量），[items] 为该区间内的实例。
+ * 日历页数据状态。[windowStart]…[windowEnd] 为当前已加载的日期区间（含翻页余量），[read] 为该区间内的读取快照。
  * 列表视图另有自己的加载窗口 [agendaStart]…[agendaEnd]（随滚动扩展），与月 / 周视图按锚点计算的窗口无关。
  */
 data class CalendarUiState(
@@ -100,8 +103,8 @@ data class CalendarUiState(
     /** Pager 代次：每次实际切换视图或改周首日加一。参与 Pager 的组合键与回调校验。 */
     val pagerGeneration: Int = 0,
     val showLunar: Boolean = true,
-    val calendars: List<Calendar> = emptyList(),
-    val items: List<EventSchedule.Scheduled> = emptyList(),
+    val read: AgendaRead = AgendaRead(emptyMap(), ExpansionResult(emptyList(), Completeness.Complete)),
+    val zone: ZoneId = ZoneId.systemDefault(),
     val windowStart: LocalDate = LocalDate.now(),
     val windowEnd: LocalDate = LocalDate.now(),
     val loading: Boolean = false,
@@ -118,10 +121,6 @@ data class CalendarUiState(
     /** 待核对的扩展区间（见 [AgendaProbe]）。 */
     internal val agendaProbes: List<AgendaProbe> = emptyList(),
 ) {
-    val visibleCalendars: List<Calendar> get() = calendars.filter { it.isVisible }
-
-    fun calendarById(id: String): Calendar? = calendars.firstOrNull { it.id == id }
-
     fun weekStartDay(): DayOfWeek = weekStart.dayOfWeek()
 
     /** 回调是否来自当前组合中的那一代 Pager。 */
@@ -286,11 +285,15 @@ data class CalendarUiState(
     }
 
     /** 扩展加载完成：新增区间里没有日程则标记该方向已探明，之后不再自动扩展。 */
-    internal fun agendaProbed(items: List<EventSchedule.Scheduled>, zone: ZoneId): CalendarUiState {
+    internal fun agendaProbed(): CalendarUiState {
+        if (read.occurrences.completeness is Completeness.Partial) {
+            return copy(agendaProbes = emptyList(), agendaStartReached = false, agendaEndReached = false)
+        }
         val probes = agendaProbes
         if (probes.isEmpty()) return this
-        fun found(probe: AgendaProbe): Boolean =
-            items.any { s -> CalendarProjection.coveredDays(s.occurrence, probe.added, zone) != null }
+        fun found(probe: AgendaProbe): Boolean = CalendarProjection.dayEntries(
+            read, DateRange(probe.added.start, probe.added.end.plusDays(1)), zone,
+        ).isNotEmpty()
         return copy(
             agendaProbes = emptyList(),
             agendaStartReached = probes.any { !it.towardFuture && !found(it) } || agendaStartReached,
@@ -326,16 +329,14 @@ data class SyncStatusUi(
 @HiltViewModel
 class CalendarViewModel @Inject constructor(
     private val events: EventRepository,
-    private val calendars: CalendarRepository,
     private val outbox: OutboxRepository,
     private val settings: SettingsRepository,
     private val syncCoordinator: SyncCoordinator,
-    icsEditor: IcsEditor,
+    private val series: SeriesRepository,
     private val credentialStore: cn.vectory.calwidget.data.credential.CredentialStore,
 ) : ViewModel() {
 
-    private val zone: ZoneId = ZoneId.systemDefault()
-    private val schedule = EventSchedule(icsEditor, cn.vectory.calwidget.core.ical.DefaultRecurrenceExpander())
+    private val zone: ZoneId get() = ZoneId.systemDefault()
 
     // 冷启动与切换到月视图用同一套边界规则：今天超出可翻页月份（末页网格之后）时锚点落在末页，标题与网格一致。
     /** 今天按需取当前日期：ViewModel 跨午夜保留时，「今」与落页规则仍用真实的今天。 */
@@ -363,17 +364,16 @@ class CalendarViewModel @Inject constructor(
         loadedRevision = { loadedRevision },
         awaitReload = { reloadJob?.join() },
         query = ::queryWindow,
-        zone = zone,
+        zoneProvider = { zone },
     )
 
     init {
         viewModelScope.launch {
-            combine(settings.settings, dataVersion) { s, v -> s to v }.collect { (s, _) ->
-                val loadsData = _state.value.mode == CalendarViewMode.MONTH && _state.value.items.isEmpty()
+            combine(settings.settings, dataVersion, AppGraph.clockChanges) { settings, _, _ -> settings }.collect { s ->
+                val loadsData = _state.value.mode == CalendarViewMode.MONTH && _state.value.read.occurrences.items.isEmpty()
                 val untouched = !settingsApplied && !userTouched
                 settingsApplied = true
                 _state.update { it.withSettings(s.weekStart, s.showLunar, today, initialState, untouched) }
-                loadCalendars()
                 reload()
                 if (loadsData) refreshSyncCounts()
             }
@@ -383,7 +383,7 @@ class CalendarViewModel @Inject constructor(
                 _syncStatus.update {
                     it.copy(diagnostics = diagnostics, lastSyncAtMs = diagnostics.successMs, lastSyncHadProblems = diagnostics.hasProblems)
                 }
-                loadCalendars()
+                reload()
                 refreshSyncCounts()
             }
         }
@@ -477,14 +477,6 @@ class CalendarViewModel @Inject constructor(
         }
     }
 
-    private fun loadCalendars() {
-        viewModelScope.launch {
-            val list = withContext(Dispatchers.IO) { calendars.list() }
-            _state.update { it.copy(calendars = list) }
-            reload()
-        }
-    }
-
     private fun reload(): Job {
         val s = _state.value
         // 月：前一个月到后一个月（Pager 预组合相邻页，横向滑动时相邻月直接有数据）；周：前两周到后三周（快速连滑也有数据）；
@@ -497,11 +489,11 @@ class CalendarViewModel @Inject constructor(
         }
         reloadJob?.cancel()
         val revision = AgendaDataRevision(++reloadRevision, dataVersion.value)
-        val visibleIds = s.visibleCalendars.map { it.id }
+        val readZone = zone
         _state.value = s.copy(loading = true)
         return viewModelScope.launch {
-            val items = try {
-                queryWindow(DateWindow(start, end), visibleIds)
+            val read = try {
+                queryWindow(DateWindow(start, end), readZone)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -509,19 +501,18 @@ class CalendarViewModel @Inject constructor(
                 return@launch
             }
             if (reloadRevision != revision.reload) return@launch
+            if (zone != readZone) {
+                reload()
+                return@launch
+            }
             loadedRevision = revision
-            _state.update { it.copy(items = items, windowStart = start, windowEnd = end, loading = false).agendaProbed(items, zone) }
+            _state.update { it.copy(read = read, zone = readZone, windowStart = start, windowEnd = end, loading = false).agendaProbed() }
         }.also { reloadJob = it }
     }
 
-    private suspend fun queryWindow(window: DateWindow, visibleIds: List<String>): List<EventSchedule.Scheduled> =
+    private suspend fun queryWindow(window: DateWindow, zone: ZoneId): AgendaRead =
         withContext(Dispatchers.IO) {
-            if (visibleIds.isEmpty()) return@withContext emptyList()
-            val start = window.start.atStartOfDay(zone).toInstant()
-            val end = window.end.plusDays(1).atStartOfDay(zone).toInstant()
-            val rows = events.listInRange(start.toEpochMilli(), end.toEpochMilli(), visibleIds) +
-                events.listRecurringMasters().filter { it.calendarId in visibleIds }
-            schedule.occurrences(rows, start, end, zone)
+            series.query(QueryWindow.forDates(DateRange(window.start, window.end.plusDays(1)), zone), zone, OCCURRENCE_READ_BUDGET)
         }
 
     /** 翻页落定：新的窗口首日。[page] 是发出回调的 Pager 建立时的身份；切换视图 / 改周首日（含同帧内改回原值）后旧 Pager 的过期回调丢弃。

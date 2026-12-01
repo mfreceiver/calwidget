@@ -5,4 +5,12 @@
     <color name="splash_background">#2F6BFF</color>
     <color name="window_background">#F6F8FC</color>
     <color name="widget_background">#FFFFFF</color>
+    <!-- 桌面挂件：与挂件 ui/common/Colors.kt 中 Compose 侧无关，深色变体见 values-night（小米要求挂件深色只在 xml 适配） -->
+    <color name="widget_text_primary">#161B26</color>
+    <color name="widget_text_secondary">#5B6475</color>
+    <color name="widget_accent">#2F6BFF</color>
+    <color name="widget_badge_bg">#F0F4FA</color>
+    <color name="widget_badge_text">#4B5568</color>
+    <color name="widget_today_badge_bg">#EAF1FF</color>
+    <color name="widget_conflict">#D93025</color>
 </resources>

@@ -200,9 +200,7 @@ dependencies {
     implementation(libs.hilt.android)
     ksp(libs.hilt.compiler)
 
-    // 桌面挂件
-    implementation(libs.androidx.glance.appwidget)
-    implementation(libs.androidx.glance.material)
+    // 桌面挂件：原生 AppWidgetProvider + RemoteViews + RemoteViewsService（Glance 的 LazyColumn 在 HyperOS 上不渲染，见 DESIGN §8）
 
     // 数据 / 后台
     implementation(libs.androidx.datastore.preferences)

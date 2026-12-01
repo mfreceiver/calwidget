@@ -18,6 +18,7 @@ import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.navArgument
+import cn.vectory.calwidget.core.series.OccurrenceId
 import cn.vectory.calwidget.ui.calendar.CalendarActions
 import cn.vectory.calwidget.ui.calendar.CalendarScreen
 import cn.vectory.calwidget.ui.detail.EventDetailScreen
@@ -48,27 +49,30 @@ fun CalWidgetNavHost(navController: NavHostController, modifier: Modifier = Modi
                     onOpenFullEditor = { pending ->
                         navController.navigateWithHandoff(Routes.editor(Routes.NEW_EVENT_ID), pending)
                     },
-                    onOpenDetail = { id, conflict -> navController.navigate(Routes.detail(id, conflict)) },
-                    onOpenEditor = { id -> navController.navigate(Routes.editor(id)) },
+                    onOpenRecovery = { id -> navController.navigate(Routes.recovery(id)) },
+                    onOpenEditor = { id, occurrence -> navController.openEditor(id, occurrence) },
                 ),
             )
         }
 
+        composable(Routes.DETAIL, listOf(navArgument(Routes.ARG_TOKEN) { type = NavType.StringType })) {
+            RoutedDetail(navController)
+        }
+        composable(Routes.RESOURCE_RECOVERY, listOf(navArgument(Routes.ARG_RESOURCE_ID) { type = NavType.StringType })) {
+            RoutedDetail(navController)
+        }
         composable(
-            route = Routes.DETAIL,
+            route = Routes.LEGACY_DETAIL,
             arguments = listOf(
                 navArgument(Routes.ARG_EVENT_ID) { type = NavType.StringType },
                 navArgument(Routes.ARG_CONFLICT) { type = NavType.BoolType; defaultValue = false },
                 navArgument(Routes.ARG_OCCURRENCE_START) { type = NavType.StringType; defaultValue = "" },
+                navArgument(Routes.ARG_ALL_DAY_DATE) { type = NavType.StringType; defaultValue = "" },
+                navArgument(Routes.ARG_TARGET_START) { type = NavType.StringType; defaultValue = "" },
+                navArgument(Routes.ARG_TARGET_DATE) { type = NavType.StringType; defaultValue = "" },
             ),
-        ) { entry ->
-            EventDetailScreen(
-                eventId = entry.arguments?.getString(Routes.ARG_EVENT_ID).orEmpty(),
-                conflict = entry.arguments?.getBoolean(Routes.ARG_CONFLICT) ?: false,
-                onOpenEditor = { navController.navigate(Routes.editor(it)) },
-                onClosed = { navController.popBackStack() },
-                occurrenceStart = entry.optionalString(Routes.ARG_OCCURRENCE_START)?.toLongOrNull(),
-            )
+        ) {
+            RoutedDetail(navController)
         }
 
         composable(
@@ -92,6 +96,18 @@ fun CalWidgetNavHost(navController: NavHostController, modifier: Modifier = Modi
             val handoff = entry.savedStateHandle.get<Bundle>(DraftHandoff.KEY_HANDOFF)?.let(DraftHandoff::fromBundle)
             FullEditorScreen(
                 handoff = handoff,
+                onSaved = { navController.popBackStack() },
+                onCancelled = { navController.popBackStack() },
+            )
+        }
+
+        composable(
+            route = Routes.OCCURRENCE_EDITOR,
+            arguments = listOf(navArgument(Routes.ARG_EVENT_ID) { type = NavType.StringType },
+                navArgument(Routes.ARG_TOKEN) { type = NavType.StringType }),
+        ) {
+            FullEditorScreen(
+                handoff = null,
                 onSaved = { navController.popBackStack() },
                 onCancelled = { navController.popBackStack() },
             )
@@ -133,11 +149,24 @@ fun CalWidgetNavHost(navController: NavHostController, modifier: Modifier = Modi
         composable(Routes.SETTINGS_SYNC, enterTransition = SlideIn, exitTransition = SlideOut, popEnterTransition = PopSlideIn, popExitTransition = PopSlideOut) {
             SyncSettingsScreen(
                 onBack = { navController.popBackStack() },
-                onOpenConflicts = { eventId -> navController.navigate(Routes.detail(eventId, conflict = true)) },
+                onOpenConflicts = { eventId -> navController.navigate(Routes.recovery(eventId)) },
                 onOpenAccount = { navController.navigate(Routes.SETTINGS_ACCOUNT) },
             )
         }
     }
+}
+
+private fun NavHostController.openEditor(id: String, occurrence: OccurrenceId?) {
+    navigate(if (occurrence == null) Routes.editor(id) else Routes.editor(id, occurrence))
+}
+
+@Composable
+private fun RoutedDetail(navController: NavHostController) {
+    EventDetailScreen(
+        onOpenEditor = { id, occurrence -> navController.openEditor(id, occurrence) },
+        onOpenRecovery = { navController.navigate(Routes.recovery(it)) },
+        onClosed = { navController.popBackStack() },
+    )
 }
 
 /** 前进：新页面从右侧滑入。 */

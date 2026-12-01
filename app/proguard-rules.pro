@@ -1,4 +1,4 @@
-# CalWidget R8 规则（M0 基线；M6/M7 随 Glance 与 assembleRelease 实测补充）
+# CalWidget R8 规则（M0 基线；M6/M7 随桌面挂件与 assembleRelease 实测补充）
 # ───────────────────────── 通用 ─────────────────────────
 -keepattributes *Annotation*, InnerClasses, Signature, EnclosingMethod
 -keepattributes RuntimeVisibleAnnotations, AnnotationDefault
@@ -31,7 +31,5 @@
 -keepclassmembers class * extends androidx.room.RoomDatabase { <init>(); }
 -keep class androidx.work.impl.WorkDatabase_Impl { *; }
 
-# ───────────────────────── Glance（对齐 miwidget 真机实测：ActionCallback 无参构造器被剥会导致点击失效） ─────────────────────────
--keep class * implements androidx.glance.action.ActionCallback { *; <init>(); <init>(...); }
--keep class * extends androidx.glance.appwidget.GlanceAppWidget { *; }
+# ───────────────────────── 桌面挂件（Receiver 由 manifest 引用；列表服务 AgendaListService 同样由 manifest 引用） ─────────────────────────
 -keep class * extends android.appwidget.AppWidgetProvider { *; }

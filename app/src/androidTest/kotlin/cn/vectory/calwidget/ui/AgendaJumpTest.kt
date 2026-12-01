@@ -33,8 +33,8 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import cn.vectory.calwidget.core.domain.CalendarProjection
 import cn.vectory.calwidget.core.domain.DateWindow
 import cn.vectory.calwidget.core.domain.agendaGroups
-import cn.vectory.calwidget.core.ical.EventSchedule
-import cn.vectory.calwidget.core.ical.Occurrence
+import cn.vectory.calwidget.core.series.DateRange
+import cn.vectory.calwidget.core.series.ResolvedOccurrence
 import cn.vectory.calwidget.core.model.Event
 import cn.vectory.calwidget.core.model.SyncStatus
 import cn.vectory.calwidget.ui.calendar.AgendaCallbacks
@@ -171,7 +171,7 @@ class AgendaJumpTest {
             host.state = host.state.copy(
                 windowStart = earlier,
                 agendaStart = earlier,
-                items = (0L..3L).map { scheduled(earlier.plusDays(it), 9) } + host.state.items,
+                read = testAgenda((0L..3L).map { scheduled(earlier.plusDays(it), 9) } + host.state.read.occurrences.items),
             )
         }
         assertEquals(marker, markerY(host.departureTag), 1f)
@@ -377,7 +377,7 @@ class AgendaJumpTest {
         var showList by mutableStateOf(true)
         var state by mutableStateOf(loaded(departure, includeHint = false, dense = distance == 1))
         val destination = when {
-            shortDestination -> loaded(today, includeHint = false).copy(items = (-3L..0L).map { scheduled(today.plusDays(it), 9) })
+            shortDestination -> loaded(today, includeHint = false).copy(read = testAgenda((-3L..0L).map { scheduled(today.plusDays(it), 9) }))
             crossWindow -> loaded(today, includeHint = hint)
             else -> state.jumpToDate(today)
         }
@@ -389,7 +389,7 @@ class AgendaJumpTest {
         val gate = CompletableDeferred<Unit>()
 
         val callbacks = AgendaCallbacks(
-            onOpenDetail = { _, _ -> },
+            onOpenDetail = { },
             onVisibleRange = { first, last ->
                 visible = first..last
                 state = state.agendaShowing(first)
@@ -400,7 +400,7 @@ class AgendaJumpTest {
                 if (crossWindow) gate.await()
                 PreparedAgendaJump(
                     request, PagerIdentity(CalendarViewMode.LIST, state.weekStart, 0),
-                    AgendaDataRevision(0, 0), emptyList(), destination.window(), destination.items,
+                    AgendaDataRevision(0, 0), destination.window(), destination.read, zone,
                 )
             },
             commitJump = {
@@ -412,7 +412,7 @@ class AgendaJumpTest {
         )
 
         fun projected(state: CalendarUiState, target: LocalDate) = agendaItems(
-            agendaGroups(CalendarProjection.dayEntries(state.items, state.window(), zone)),
+            agendaGroups(CalendarProjection.dayEntries(state.read, DateRange(state.windowStart, state.windowEnd.plusDays(1)), zone)),
             target, state.agendaStartReached, state.agendaEndReached, state.window(),
         )
     }
@@ -427,7 +427,8 @@ class AgendaJumpTest {
             val daily = (-10L..14L).filterNot { includeHint && it == 0L }.map { scheduled(date.plusDays(it), 9) }
             val busy = if (dense) (10..13).map { scheduled(date, it) } else emptyList()
             return state.copy(
-                items = daily + busy,
+                read = testAgenda(daily + busy),
+                zone = zone,
                 windowStart = state.agendaStart,
                 windowEnd = state.agendaEnd,
                 agendaStartReached = true,
@@ -435,7 +436,7 @@ class AgendaJumpTest {
             )
         }
 
-        fun scheduled(date: LocalDate, hour: Int): EventSchedule.Scheduled {
+        fun scheduled(date: LocalDate, hour: Int): ResolvedOccurrence {
             val id = "$date-$hour"
             val start = date.atTime(hour, 0).atZone(zone).toInstant()
             val end = start.plusSeconds(3600)
@@ -447,7 +448,7 @@ class AgendaJumpTest {
                 conflictRemoteIcs = null, conflictRemoteEtag = null, conflictRemoteDeleted = false, lastError = null,
                 deletedAtMs = null, createdAtMs = 0, updatedAtMs = 0,
             )
-            return EventSchedule.Scheduled(event, Occurrence(start, end, allDay = false, allDayStart = null, allDayEndExcl = null, zone = zone))
+            return timedOccurrence(event, start, end)
         }
     }
 }

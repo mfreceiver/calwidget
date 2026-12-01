@@ -8,6 +8,7 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.consumeWindowInsets
@@ -48,6 +49,11 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import cn.vectory.calwidget.ui.common.EventText
 import cn.vectory.calwidget.ui.detail.EventDetailSheet
+import cn.vectory.calwidget.ui.detail.DetailTarget
+import cn.vectory.calwidget.core.series.Completeness
+import cn.vectory.calwidget.core.series.OccurrenceId
+import cn.vectory.calwidget.core.series.DefaultOccurrenceIdCodec
+import cn.vectory.calwidget.data.PARTIAL_AGENDA_TEXT
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.lifecycle.viewmodel.compose.viewModel
 import cn.vectory.calwidget.ui.quickcreate.QuickCreateHost
@@ -57,7 +63,6 @@ import cn.vectory.calwidget.ui.quickcreate.QuickCreateSheet
 import cn.vectory.calwidget.ui.settings.SyncReportSummary
 import kotlinx.coroutines.delay
 import java.time.LocalDate
-import java.time.ZoneId
 import java.time.ZonedDateTime
 
 /** 顶栏 / 空白格动作回调。`onOpenDetail` 供路由方式打开详情（当前日历页内部使用叠加 sheet，保持翻页状态）。 */
@@ -66,8 +71,8 @@ class CalendarActions(
     val onOpenAccount: () -> Unit,
     val onOpenSyncSettings: () -> Unit,
     val onOpenFullEditor: (DraftHandoff.Pending) -> Unit,
-    val onOpenDetail: (eventId: String, conflict: Boolean) -> Unit,
-    val onOpenEditor: (eventId: String) -> Unit = {},
+    val onOpenRecovery: (eventId: String) -> Unit,
+    val onOpenEditor: (eventId: String, occurrence: OccurrenceId?) -> Unit = { _, _ -> },
 )
 
 /**
@@ -82,10 +87,10 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
     var showSyncFailure by rememberSaveable { mutableStateOf(false) }
     val state by vm.state.collectAsStateWithLifecycle()
     val sync by vm.syncStatus.collectAsStateWithLifecycle()
-    val zone = ZoneId.systemDefault()
+    val zone = state.zone
     // 「今」的跳转请求属于发起它的那一代 Pager：切换视图 / 改周首日（含同帧内改回原值）后新 Pager 不会读到旧请求。
     var jump by remember(state.mode, state.weekStart, state.pagerGeneration) { mutableStateOf<LocalDate?>(null) }
-    var detail by remember { mutableStateOf<Pair<String, Long?>?>(null) }
+    var detail by rememberSaveable { mutableStateOf<String?>(null) }
 
     LifecycleResumeEffect(Unit) {
         vm.refresh()
@@ -103,7 +108,7 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
     val today = remember(dayTick, state) { LocalDate.now(zone) }
     val (title, subtitle) = topBarTitle(state.mode, state.anchorDate)
 
-    val openDetail: (String, Long?) -> Unit = remember(actions) { { id, occ -> detail = id to occ } }
+    val openDetail: (OccurrenceId) -> Unit = remember { { id -> detail = DefaultOccurrenceIdCodec.encode(id) } }
     // 月 / 周网格点空白处：以该日期新建日程（不预填时间，由快捷创建按今天 / 其他日期的规则给出默认时间）。
     val createAt: (LocalDate) -> Unit = remember(actions) { { date -> quickCreate.open(QuickCreateRequest(date.toString(), null, null)) } }
     // 列表的可见日期范围由列表回报（首次回报前按阅读目标算）；月、周视图整页都在屏幕里，直接用当前页覆盖的日期。
@@ -114,7 +119,7 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
             val first = sync.firstConflictId
             when {
                 !sync.hasAccount -> actions.onOpenAccount()
-                first != null -> actions.onOpenDetail(first, true)
+                first != null -> actions.onOpenRecovery(first)
                 sync.isSyncing -> Unit
                 sync.lastSyncHadProblems -> showSyncFailure = true
                 else -> vm.requestSync()
@@ -235,6 +240,7 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
                                 vm.onAgendaVisibleDay(pager, first)
                             },
                             onReachEdge = { towardPast, towardFuture -> vm.extendAgenda(pager, towardPast, towardFuture) },
+                            onMore = { towardPast, towardFuture -> vm.extendAgenda(pager, towardPast, towardFuture, force = true) },
                             prepareJump = { request -> vm.prepareAgendaJump(pager, request) },
                             commitJump = vm::commitAgendaJump,
                             finishJump = vm::finishAgendaJump,
@@ -242,7 +248,12 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
                     )
                 }
             }
-            if (state.loading && state.items.isEmpty()) {
+            if (state.read.occurrences.completeness is Completeness.Partial) {
+                Text(PARTIAL_AGENDA_TEXT, modifier = Modifier.align(Alignment.TopCenter)
+                    .background(MaterialTheme.colorScheme.surface).padding(horizontal = 8.dp, vertical = 4.dp),
+                    style = MaterialTheme.typography.labelMedium)
+            }
+            if (state.loading && state.read.occurrences.items.isEmpty()) {
                 Text("加载中…", Modifier.align(Alignment.Center))
             }
         }
@@ -297,11 +308,14 @@ fun CalendarScreen(actions: CalendarActions, modifier: Modifier = Modifier) {
         )
     }
 
-    detail?.let { (id, occ) ->
+    detail?.let { target ->
         EventDetailSheet(
-            eventId = id,
-            occurrenceStart = occ,
-            onEdit = { eventId -> detail = null; actions.onOpenEditor(eventId) },
+            target = DetailTarget.Token(target),
+            onRecover = { id -> detail = null; actions.onOpenRecovery(id) },
+            onEdit = { eventId, occurrence ->
+                detail = null
+                actions.onOpenEditor(eventId, occurrence)
+            },
             onDismiss = { detail = null; vm.refresh() },
         )
     }

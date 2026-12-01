@@ -11,10 +11,16 @@ import cn.vectory.calwidget.core.sync.SyncRequest
 import cn.vectory.calwidget.core.sync.SyncRunState
 import cn.vectory.calwidget.core.sync.SyncSource
 import cn.vectory.calwidget.data.sync.ForegroundSyncPolicy
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import cn.vectory.calwidget.core.caldav.CalDavClient
 import cn.vectory.calwidget.core.storage.CalendarRepository
 import cn.vectory.calwidget.core.storage.EventRepository
+import cn.vectory.calwidget.core.storage.FiredReminderRepository
+import cn.vectory.calwidget.core.storage.SeriesRepository
+import cn.vectory.calwidget.core.storage.SnoozeRepository
 import cn.vectory.calwidget.core.storage.OutboxRepository
 import cn.vectory.calwidget.core.sync.SyncCoordinator
 import cn.vectory.calwidget.core.sync.SyncReport
@@ -28,7 +34,7 @@ import kotlinx.coroutines.launch
 import java.io.IOException
 
 /**
- * 非 Hilt 入口（WorkManager Worker、BroadcastReceiver、Glance `ActionCallback`、AppWidgetProvider）使用的
+ * 非 Hilt 入口（WorkManager Worker、BroadcastReceiver、AppWidgetProvider / RemoteViewsService）使用的
  * 只读依赖图。由 [cn.vectory.calwidget.CalWidgetApplication] 在 onCreate 中用 Hilt 提供的单例填充，
  * 以避免引入 `androidx.hilt:hilt-work` 等白名单外依赖。
  */
@@ -38,9 +44,19 @@ object AppGraph {
     lateinit var settingsRepository: SettingsRepository; private set
     lateinit var syncCoordinator: SyncCoordinator; private set
     lateinit var events: EventRepository; private set
+    lateinit var series: SeriesRepository; private set
+    lateinit var snoozes: SnoozeRepository; private set
+    lateinit var fired: FiredReminderRepository; private set
     lateinit var calendars: CalendarRepository; private set
     lateinit var outbox: OutboxRepository; private set
     lateinit var calDavClient: CalDavClient; private set
+
+    private val _clockChanges = MutableStateFlow(0L)
+    val clockChanges = _clockChanges.asStateFlow()
+
+    fun onClockChanged() {
+        _clockChanges.update { it + 1 }
+    }
 
     @Volatile
     var widgetRerender: (() -> Unit)? = null
@@ -51,6 +67,9 @@ object AppGraph {
         settingsRepository: SettingsRepository,
         syncCoordinator: SyncCoordinator,
         events: EventRepository,
+        series: SeriesRepository,
+        snoozes: SnoozeRepository,
+        fired: FiredReminderRepository,
         calendars: CalendarRepository,
         outbox: OutboxRepository,
         calDavClient: CalDavClient,
@@ -59,6 +78,9 @@ object AppGraph {
         this.settingsRepository = settingsRepository
         this.syncCoordinator = syncCoordinator
         this.events = events
+        this.series = series
+        this.snoozes = snoozes
+        this.fired = fired
         this.calendars = calendars
         this.outbox = outbox
         this.calDavClient = calDavClient
@@ -138,6 +160,9 @@ object AppGraph {
             change()
             foregroundPolicy.accountChanged()
         }
+        // 账户保存 / 清除后挂件必须立刻重投影：清除后没有凭据就不会有同步报告来触发重绘，
+        // 挂件会一直停在旧列表（模拟器复现：清除账户后仍显示 11 条日程）
+        widgetRerender?.invoke()
     }
 
     fun requestSyncIfConfigured(source: SyncSource = SyncSource.LOCAL_CHANGE, reset: Boolean = false) {

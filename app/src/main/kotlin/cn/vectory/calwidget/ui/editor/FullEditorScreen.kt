@@ -172,7 +172,7 @@ fun FullEditorScreen(
                 title = { Text(if (state.isNew) "新建日程" else "编辑日程") },
                 navigationIcon = { IconButton(onClick = onCancelled) { Icon(Icons.Outlined.Close, contentDescription = "关闭") } },
                 actions = {
-                    if (!state.isNew && !state.eventMissing) {
+                    if (state.canDelete) {
                         IconButton(onClick = { vm.showDelete(true) }, enabled = !state.saving && !state.deleting) {
                             Icon(Icons.Outlined.DeleteOutline, contentDescription = "删除日程", tint = MaterialTheme.colorScheme.error)
                         }

@@ -59,10 +59,14 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import cn.vectory.calwidget.core.domain.AgendaGroup
+import cn.vectory.calwidget.core.domain.AgendaGroupV2
+import cn.vectory.calwidget.core.series.Completeness
+import cn.vectory.calwidget.core.series.DefaultOccurrenceIdCodec
+import cn.vectory.calwidget.core.series.OccurrenceId
+import cn.vectory.calwidget.core.series.DateRange
 import cn.vectory.calwidget.core.domain.CalendarProjection
 import cn.vectory.calwidget.core.domain.DateWindow
-import cn.vectory.calwidget.core.domain.DayEntry
+import cn.vectory.calwidget.core.domain.DayEntryV2
 import cn.vectory.calwidget.core.domain.agendaGroups
 import cn.vectory.calwidget.core.model.SyncStatus
 import cn.vectory.calwidget.ui.common.CalendarColors
@@ -79,7 +83,7 @@ import kotlin.math.min
 import kotlin.math.abs
 
 internal class AgendaCallbacks(
-    val onOpenDetail: (eventId: String, occurrenceStart: Long?) -> Unit,
+    val onOpenDetail: (OccurrenceId) -> Unit,
     /** 可见日期范围回报（首个与末个可见的日程条目所属日期）：阅读位置决定 FAB 与视图切换的目标日期，也决定「今」是否显示。 */
     val onVisibleRange: (first: LocalDate, last: LocalDate) -> Unit,
     /** 滚动到列表边缘：向对应方向扩展加载窗口。 */
@@ -87,6 +91,7 @@ internal class AgendaCallbacks(
     val prepareJump: suspend (AgendaJumpRequest) -> PreparedAgendaJump?,
     val commitJump: (PreparedAgendaJump) -> Long?,
     val finishJump: (AgendaJumpRequest) -> Unit,
+    val onMore: (towardPast: Boolean, towardFuture: Boolean) -> Unit = onReachEdge,
 )
 
 /** 列表条目。日期用于定位与可见首日计算。 */
@@ -94,7 +99,7 @@ internal sealed interface AgendaItem {
     val date: LocalDate
 
     data class Heading(override val date: LocalDate, val count: Int) : AgendaItem
-    data class Row(val entry: DayEntry) : AgendaItem {
+    data class Row(val entry: DayEntryV2) : AgendaItem {
         override val date: LocalDate get() = entry.day
     }
 
@@ -110,7 +115,7 @@ private const val EDGE_ITEMS = 5
 
 /** 组装列表条目：日期组头与行、定位日没有日程时的一行提示、两端「查看更早 / 更晚」入口；既没有日程也没有定位目标时只有一条空态。 */
 internal fun agendaItems(
-    groups: List<AgendaGroup>,
+    groups: List<AgendaGroupV2>,
     target: LocalDate?,
     startReached: Boolean,
     endReached: Boolean,
@@ -137,9 +142,9 @@ internal fun agendaItems(
     return out
 }
 
-private fun AgendaItem.key(): String = when (this) {
+internal fun AgendaItem.key(): String = when (this) {
     is AgendaItem.Heading -> "day-$date"
-    is AgendaItem.Row -> "row-${entry.day}-${entry.key.eventId}-${entry.key.originalStart}"
+    is AgendaItem.Row -> "row-${entry.day}-${DefaultOccurrenceIdCodec.encode(entry.occurrence.id)}"
     is AgendaItem.Hint -> "hint-$date"
     is AgendaItem.More -> "more-${if (towardFuture) "end" else "start"}"
     is AgendaItem.Empty -> "empty"
@@ -228,12 +233,14 @@ internal fun AgendaList(
     val window = remember(state.windowStart, state.windowEnd) {
         if (state.windowEnd.isBefore(state.windowStart)) null else DateWindow(state.windowStart, state.windowEnd)
     }
-    val entries = remember(state.items, window, zone) {
-        window?.let { CalendarProjection.dayEntries(state.items, it, zone) } ?: emptyList()
+    val entries = remember(state.read, window, zone) {
+        window?.let { CalendarProjection.dayEntries(state.read, DateRange(it.start, it.end.plusDays(1)), zone) } ?: emptyList()
     }
     val groups = remember(entries) { agendaGroups(entries) }
-    val items = remember(groups, state.agendaTarget, state.agendaStartReached, state.agendaEndReached, window) {
-        window?.let { agendaItems(groups, state.agendaTarget, state.agendaStartReached, state.agendaEndReached, it) } ?: emptyList()
+    val partial = state.read.occurrences.completeness is Completeness.Partial
+    val items = remember(groups, partial, state.agendaTarget, state.agendaStartReached, state.agendaEndReached, window) {
+        window?.let { agendaItems(groups, state.agendaTarget, partial || state.agendaStartReached, partial || state.agendaEndReached, it) }
+            ?.filterNot { partial && it is AgendaItem.Empty } ?: emptyList()
     }
     val listState = rememberLazyListState()
     val layout by rememberUpdatedState(remember(state, window, items) { AgendaLayout(state, window, items) })
@@ -362,7 +369,8 @@ internal fun AgendaList(
     }
     // 滚动到边缘时自动扩展；该方向已探明没有日程时停止，由「查看更早 / 更晚」入口接管。
     // 定位进行中保留当前窗口，落位后再按位置扩展。
-    LaunchedEffect(nearStart, nearEnd, state.loading, items.size, state.agendaStartReached, state.agendaEndReached, pending) {
+    LaunchedEffect(nearStart, nearEnd, state.loading, items.size, state.agendaStartReached, state.agendaEndReached, pending, partial) {
+        if (partial) return@LaunchedEffect
         if (state.loading || window == null || pending != null) return@LaunchedEffect
         val towardPast = nearStart && !state.agendaStartReached
         val towardFuture = nearEnd && !state.agendaEndReached
@@ -411,14 +419,14 @@ internal fun AgendaList(
                         entry = item.entry,
                         day = item.date,
                         zone = zone,
-                        color = CalendarColors.parse(state.calendarById(item.entry.item.event.calendarId)?.effectiveColor),
-                        calendarName = state.calendarById(item.entry.item.event.calendarId)?.displayName.orEmpty(),
+                        color = CalendarColors.parse(item.entry.calendar.effectiveColor),
+                        calendarName = item.entry.calendar.displayName,
                     ) {
-                        callbacks.onOpenDetail(item.entry.item.event.id, item.entry.item.occurrence.start.toEpochMilli())
+                        callbacks.onOpenDetail(item.entry.occurrence.id)
                     }
-                    is AgendaItem.Hint -> HintRow(item.date)
+                    is AgendaItem.Hint -> HintRow(item.date, partial)
                     is AgendaItem.More -> MoreRow(item.towardFuture) {
-                        if (pending == null) callbacks.onReachEdge(!item.towardFuture, item.towardFuture)
+                        if (pending == null) callbacks.onMore(!item.towardFuture, item.towardFuture)
                     }
                     is AgendaItem.Empty -> EmptyRow()
                 }
@@ -459,8 +467,8 @@ private fun AgendaHeading(date: LocalDate, today: LocalDate, showLunar: Boolean,
 
 /** 列表行：日历色条 + 标题 + 时间段与日历名 + 同步状态角标。 */
 @Composable
-private fun AgendaRow(entry: DayEntry, day: LocalDate, zone: ZoneId, color: Color, calendarName: String, onClick: () -> Unit) {
-    val event = entry.item.event
+private fun AgendaRow(entry: DayEntryV2, day: LocalDate, zone: ZoneId, color: Color, calendarName: String, onClick: () -> Unit) {
+    val event = entry.occurrence.ownerEvent
     CalSectionCard(
         shape = RoundedCornerShape(14.dp),
         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
@@ -474,13 +482,13 @@ private fun AgendaRow(entry: DayEntry, day: LocalDate, zone: ZoneId, color: Colo
             Box(Modifier.width(4.dp).fillMaxHeight().background(color, RoundedCornerShape(2.dp)))
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    event.summary.ifBlank { "(无标题)" },
+                    entry.occurrence.effective.summary.ifBlank { "(无标题)" },
                     style = MaterialTheme.typography.bodyLarge,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
-                val time = EventText.shortRange(entry.item.occurrence, day, zone)
+                val time = EventText.shortRange(entry.occurrence.span, day, zone)
                 Text(
                     if (calendarName.isBlank()) time else "$time · $calendarName",
                     style = MaterialTheme.typography.labelMedium,
@@ -515,9 +523,9 @@ internal fun EventSyncBadge(status: SyncStatus) {
 }
 
 @Composable
-private fun HintRow(date: LocalDate) {
+private fun HintRow(date: LocalDate, partial: Boolean) {
     Text(
-        "${EventText.monthDay(date)} ${EventText.weekday(date)} 当日暂无日程",
+        "${EventText.monthDay(date)} ${EventText.weekday(date)} ${if (partial) "部分日程尚未载入" else "当日暂无日程"}",
         style = MaterialTheme.typography.bodyMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = Modifier.fillMaxWidth().testTag("列表提示-$date").padding(horizontal = 16.dp, vertical = 12.dp),

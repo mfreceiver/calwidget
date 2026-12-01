@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 挂件卡片底色：净白 / 深灰蓝（values-night）+ 系统挂件圆角半径，根布局 clipToOutline 裁切内容 -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="@color/widget_background" />
+    <corners android:radius="@android:dimen/system_app_widget_background_radius" />
+</shape>

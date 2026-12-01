@@ -1,14 +1,15 @@
 package cn.vectory.calwidget.ui.calendar
 
 import androidx.compose.ui.graphics.Color
-import cn.vectory.calwidget.core.domain.AgendaGroup
+import cn.vectory.calwidget.core.domain.AgendaGroupV2
 import cn.vectory.calwidget.core.domain.CalendarProjection
 import cn.vectory.calwidget.core.domain.DateWindow
-import cn.vectory.calwidget.core.domain.DayEntry
-import cn.vectory.calwidget.core.ical.EventSchedule
-import cn.vectory.calwidget.core.ical.Occurrence
-import cn.vectory.calwidget.core.model.Event
-import cn.vectory.calwidget.core.model.SyncStatus
+import cn.vectory.calwidget.core.domain.DayEntryV2
+import cn.vectory.calwidget.core.series.DateRange
+import cn.vectory.calwidget.core.series.InstantRange
+import cn.vectory.calwidget.core.series.ResolvedOccurrence
+import cn.vectory.calwidget.fixtures.agenda
+import cn.vectory.calwidget.fixtures.occurrence
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -21,62 +22,59 @@ private val ZONE: ZoneId = ZoneId.of("Asia/Shanghai")
 
 private fun at(y: Int, m: Int, d: Int, h: Int, min: Int): Instant = ZonedDateTime.of(y, m, d, h, min, 0, 0, ZONE).toInstant()
 
-private fun scheduled(id: String, occ: Occurrence, summary: String = id): EventSchedule.Scheduled = EventSchedule.Scheduled(
-    Event(
-        id = id, calendarId = "cal", uid = "uid-$id", remoteHref = null, etag = null, icalendarData = "", summary = summary,
-        description = null, location = null, isAllDay = occ.allDay, startEpochMs = occ.start.toEpochMilli(), endEpochMs = occ.end.toEpochMilli(),
-        allDayStartDate = occ.allDayStart, allDayEndDateExcl = occ.allDayEndExcl, timezoneId = null, isFloating = false, rrule = null,
-        recurrenceId = null, reminderMinutes = null, syncStatus = SyncStatus.CLEAN, conflictRemoteIcs = null, conflictRemoteEtag = null,
-        conflictRemoteDeleted = false, lastError = null, deletedAtMs = null, createdAtMs = 0, updatedAtMs = 0,
-    ),
-    occ,
-)
+private fun timed(start: Instant, end: Instant) = InstantRange(start, end)
+private fun allDay(start: LocalDate, days: Long) = DateRange(start, start.plusDays(days))
 
-private fun timed(start: Instant, end: Instant): Occurrence = Occurrence(start, end, allDay = false, allDayStart = null, allDayEndExcl = null, zone = ZONE)
-
-private fun allDay(start: LocalDate, days: Long): Occurrence = Occurrence(
-    start = start.atStartOfDay(ZONE).toInstant(), end = start.plusDays(days).atStartOfDay(ZONE).toInstant(),
-    allDay = true, allDayStart = start, allDayEndExcl = start.plusDays(days), zone = ZONE,
-)
+private fun dayEntries(rows: List<ResolvedOccurrence>, window: DateWindow, zone: ZoneId): List<DayEntryV2> =
+    CalendarProjection.dayEntries(agenda(rows), DateRange(window.start, window.end.plusDays(1)), zone)
 
 class ChipTextTest {
     @Test
     fun `定时事件带起点时间 全天只有标题 延续段标续`() {
-        assertEquals("09:30 会诊", blockText(scheduled("a", timed(at(2026, 11, 29, 9, 30), at(2026, 11, 29, 10, 0)), "会诊"), continued = false, zone = ZONE))
-        assertEquals("休假", blockText(scheduled("b", allDay(LocalDate.of(2026, 11, 30), 1), "休假"), continued = false, zone = ZONE))
-        assertEquals("续 · 出差", blockText(scheduled("c", timed(at(2026, 11, 29, 9, 30), at(2026, 11, 30, 18, 0)), "出差"), continued = true, zone = ZONE))
-        assertEquals("(无标题)", blockText(scheduled("d", allDay(LocalDate.of(2026, 11, 30), 1), "  "), continued = false, zone = ZONE))
-        assertEquals("09:30 (无标题)", blockText(scheduled("e", timed(at(2026, 11, 29, 9, 30), at(2026, 11, 29, 10, 0)), "  "), continued = false, zone = ZONE))
+        val start = LocalDate.of(2026, 11, 29)
+        val rows = listOf(
+            occurrence("a", timed(at(2026, 11, 29, 9, 30), at(2026, 11, 29, 10, 0)), "会诊"),
+            occurrence("b", allDay(start.plusDays(1), 1), "休假"),
+            occurrence("c", timed(at(2026, 11, 29, 9, 30), at(2026, 11, 30, 18, 0)), "出差"),
+            occurrence("d", allDay(start.plusDays(1), 1), "  "),
+            occurrence("e", timed(at(2026, 11, 29, 9, 30), at(2026, 11, 29, 10, 0)), "  "),
+        )
+        val entries = dayEntries(rows, DateWindow(start, start.plusDays(1)), ZONE).associateBy { it.occurrence.ownerEvent.id }
+        assertEquals("09:30 会诊", entryText(entries.getValue("a"), ZONE))
+        assertEquals("休假", entryText(entries.getValue("b"), ZONE))
+        assertEquals("续 · 出差", entryText(entries.getValue("c"), ZONE))
+        assertEquals("(无标题)", entryText(entries.getValue("d"), ZONE))
+        assertEquals("09:30 (无标题)", entryText(entries.getValue("e"), ZONE))
     }
 
     @Test
     fun `月视图色块只显示名称 跨周延续段以续开头`() {
-        val meeting = scheduled("a", timed(at(2026, 11, 29, 9, 30), at(2026, 11, 29, 10, 0)), "周会")
+        val meeting = occurrence("a", timed(at(2026, 11, 29, 9, 30), at(2026, 11, 29, 10, 0)), "周会")
         val week = LocalDate.of(2026, 11, 23)
-        val entries = CalendarProjection.dayEntries(listOf(meeting), DateWindow(week, LocalDate.of(2026, 11, 29)), ZONE)
+        val entries = dayEntries(listOf(meeting), DateWindow(week, LocalDate.of(2026, 11, 29)), ZONE)
         assertEquals("周会", monthChipText(CalendarProjection.weekBlocks(entries, week, ZONE).single()))
 
         // 出差 11-29 至 12-01：在下一周（11-30 起）的那一段不是实例的真实起点。
-        val trip = scheduled("t", allDay(LocalDate.of(2026, 11, 29), 3), "出差")
+        val trip = occurrence("t", allDay(LocalDate.of(2026, 11, 29), 3), "出差")
         val nextWeek = LocalDate.of(2026, 11, 30)
-        val nextEntries = CalendarProjection.dayEntries(listOf(trip), DateWindow(nextWeek, LocalDate.of(2026, 12, 6)), ZONE)
+        val nextEntries = dayEntries(listOf(trip), DateWindow(nextWeek, LocalDate.of(2026, 12, 6)), ZONE)
         assertEquals("续·出差", monthChipText(CalendarProjection.weekBlocks(nextEntries, nextWeek, ZONE).single()))
     }
 
     @Test
     fun `周视图条目在跨日事件的后续日期标续`() {
-        val trip = scheduled("trip", timed(at(2026, 11, 28, 20, 0), at(2026, 11, 30, 12, 0)), "旅行")
-        val entries = CalendarProjection.dayEntries(listOf(trip), DateWindow(LocalDate.of(2026, 11, 27), LocalDate.of(2026, 12, 1)), ZONE)
+        val trip = occurrence("trip", timed(at(2026, 11, 28, 20, 0), at(2026, 11, 30, 12, 0)), "旅行")
+        val entries = dayEntries(listOf(trip), DateWindow(LocalDate.of(2026, 11, 27), LocalDate.of(2026, 12, 1)), ZONE)
         assertEquals(listOf("20:00 旅行", "续 · 旅行", "续 · 旅行"), entries.map { entryText(it, ZONE) })
     }
 
     @Test
     fun `无障碍描述包含日期 时间 标题与日历名`() {
-        val trip = scheduled("trip", timed(at(2026, 11, 28, 20, 0), at(2026, 11, 30, 12, 0)), "旅行")
-        val entries = CalendarProjection.dayEntries(listOf(trip), DateWindow(LocalDate.of(2026, 11, 28), LocalDate.of(2026, 11, 29)), ZONE)
+        val trip = occurrence("trip", timed(at(2026, 11, 28, 20, 0), at(2026, 11, 30, 12, 0)), "旅行")
+        val entries = dayEntries(listOf(trip), DateWindow(LocalDate.of(2026, 11, 28), LocalDate.of(2026, 11, 29)), ZONE)
         assertEquals("11月28日 周六，20:00 – 11月30日 12:00，旅行，工作", chipDescription(entries[0], ZONE, "工作"))
         assertEquals("11月29日 周日，11月28日 20:00 – 11月30日 12:00，旅行（续），工作", chipDescription(entries[1], ZONE, "工作"))
-        val holiday = CalendarProjection.dayEntries(listOf(scheduled("h", allDay(LocalDate.of(2026, 10, 1), 7), "国庆")), DateWindow(LocalDate.of(2026, 10, 1), LocalDate.of(2026, 10, 8)), ZONE)
+        val holiday = dayEntries(listOf(occurrence("h", allDay(LocalDate.of(2026, 10, 1), 7), "国庆")), DateWindow(LocalDate.of(2026, 10, 1), LocalDate.of(2026, 10, 8)), ZONE)
         assertEquals("10月1日 周四，全天，10月1日至10月7日，国庆", chipDescription(holiday[0], ZONE, ""))
     }
 }
@@ -152,12 +150,12 @@ class AgendaItemsTest {
         assertEquals(0f, agendaJumpOffset(0, 48f, 0.5f, entering = false), 0f)
     }
 
-    private fun entry(id: String, date: LocalDate): DayEntry {
-        val s = scheduled(id, timed(at(date.year, date.monthValue, date.dayOfMonth, 9, 0), at(date.year, date.monthValue, date.dayOfMonth, 10, 0)))
-        return CalendarProjection.dayEntries(listOf(s), DateWindow(date, date), ZONE).single()
+    private fun entry(id: String, date: LocalDate): DayEntryV2 {
+        val s = occurrence(id, timed(at(date.year, date.monthValue, date.dayOfMonth, 9, 0), at(date.year, date.monthValue, date.dayOfMonth, 10, 0)))
+        return dayEntries(listOf(s), DateWindow(date, date), ZONE).single()
     }
 
-    private fun group(date: LocalDate, vararg ids: String) = AgendaGroup(date, ids.map { entry(it, date) })
+    private fun group(date: LocalDate, vararg ids: String) = AgendaGroupV2(date, ids.map { entry(it, date) })
 
     private val window = DateWindow(LocalDate.of(2026, 11, 14), LocalDate.of(2026, 12, 13))
 
@@ -175,7 +173,7 @@ class AgendaItemsTest {
             items.map {
                 when (it) {
                     is AgendaItem.Heading -> "Heading ${it.date.monthValue}-${it.date.dayOfMonth}"
-                    is AgendaItem.Row -> "Row ${it.entry.key.eventId}"
+                    is AgendaItem.Row -> "Row ${it.entry.occurrence.ownerEvent.id}"
                     is AgendaItem.Hint -> "Hint ${it.date.monthValue}-${it.date.dayOfMonth}"
                     is AgendaItem.More -> "More"
                     is AgendaItem.Empty -> "Empty"
@@ -219,15 +217,8 @@ class AgendaItemsTest {
     fun `行键包含日期 事件与实例起点`() {
         val a = entry("a", LocalDate.of(2026, 11, 27))
         val anotherDay = entry("a", LocalDate.of(2026, 11, 28))
-        assertTrue(agendaItemKey(AgendaItem.Row(a)) != agendaItemKey(AgendaItem.Row(anotherDay)))
-        assertEquals(agendaItemKey(AgendaItem.Row(a)), agendaItemKey(AgendaItem.Row(a.copy())))
+        assertTrue(AgendaItem.Row(a).key() != AgendaItem.Row(anotherDay).key())
+        assertEquals(AgendaItem.Row(a).key(), AgendaItem.Row(a.copy()).key())
     }
 
-    private fun agendaItemKey(item: AgendaItem): String = when (item) {
-        is AgendaItem.Heading -> "day-${item.date}"
-        is AgendaItem.Row -> "row-${item.entry.day}-${item.entry.key.eventId}-${item.entry.key.originalStart}"
-        is AgendaItem.Hint -> "hint-${item.date}"
-        is AgendaItem.More -> "more-${if (item.towardFuture) "end" else "start"}"
-        is AgendaItem.Empty -> "empty"
-    }
 }

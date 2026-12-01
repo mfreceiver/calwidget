@@ -56,6 +56,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import cn.vectory.calwidget.core.model.SyncStatus
+import cn.vectory.calwidget.core.series.DateRange
 import cn.vectory.calwidget.ui.common.CalendarColors
 import cn.vectory.calwidget.core.sync.safeStoredPushError
 import cn.vectory.calwidget.ui.common.EventText
@@ -68,6 +69,7 @@ class EventDetailActions(
     val onEdit: (eventId: String) -> Unit,
     val onClose: () -> Unit,
     val onOpenApp: () -> Unit,
+    val onRecover: (String) -> Unit,
     val onDeleted: () -> Unit = onClose,
 )
 
@@ -90,9 +92,11 @@ fun EventDetailContent(
     }
     if (event == null) {
         Column(Modifier.fillMaxWidth().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-            Text("事件不存在或已被删除", style = MaterialTheme.typography.bodyMedium)
+            Text(state.failure ?: "事件不存在或已被删除", style = MaterialTheme.typography.titleMedium)
+            state.mutationMessage?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
             Spacer(Modifier.height(12.dp))
-            Button(onClick = actions.onClose) { Text("关闭") }
+            if (state.retryable) Button(onClick = viewModel::load) { Text("重试") }
+            TextButton(onClick = actions.onClose) { Text("关闭") }
         }
         return
     }
@@ -101,7 +105,7 @@ fun EventDetailContent(
     val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
-    var showDeleteDialog by remember { mutableStateOf(false) }
+    var showDeleteDialog by remember(state.detail) { mutableStateOf(false) }
 
     Column(Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 20.dp)) {
         // 顶行：日历色点 + 名称 + 只读/待同步徽章（左侧）+ 编辑/删除/进入主应用图标（右侧）
@@ -127,24 +131,26 @@ fun EventDetailContent(
                 if (state.readonly) {
                     DetailBadge("只读", MaterialTheme.colorScheme.secondaryContainer, MaterialTheme.colorScheme.onSecondaryContainer)
                 }
-                if (event.syncStatus == SyncStatus.NEW_LOCAL ||
+                if (event.syncStatus == SyncStatus.CLEAN || event.syncStatus == SyncStatus.NEW_LOCAL ||
                     event.syncStatus == SyncStatus.MODIFIED_LOCAL ||
                     event.syncStatus == SyncStatus.DELETED_LOCAL
                 ) {
                     SyncStatusChip(event.syncStatus, EventText.syncStatusText(event))
                 }
             }
-            if (!state.isConflict && !state.isError) {
+            if (!state.resourceRecovery) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (fromWidget) {
+                    if (fromWidget && state.occurrence != null) {
                         IconButton(onClick = actions.onOpenApp, modifier = Modifier.size(40.dp)) {
                             Icon(Icons.AutoMirrored.Outlined.OpenInNew, contentDescription = "进入主应用")
                         }
                     }
-                    if (state.editable) {
-                        IconButton(onClick = { actions.onEdit(event.id) }, modifier = Modifier.size(40.dp)) {
-                            Icon(Icons.Outlined.Edit, contentDescription = "编辑")
+                    state.editId?.let { id ->
+                        IconButton(onClick = { actions.onEdit(id) }, modifier = Modifier.size(40.dp)) {
+                            Icon(Icons.Outlined.Edit, contentDescription = if (state.recurring) "编辑整个系列" else "编辑")
                         }
+                    }
+                    if (state.canDelete) {
                         IconButton(onClick = { showDeleteDialog = true }, modifier = Modifier.size(40.dp)) {
                             Icon(
                                 Icons.Outlined.DeleteOutline,
@@ -157,19 +163,23 @@ fun EventDetailContent(
             }
         }
         Spacer(Modifier.height(10.dp))
-        Text(event.summary.ifBlank { "(无标题)" }, style = MaterialTheme.typography.headlineSmall)
+        Text(state.title, style = MaterialTheme.typography.headlineSmall)
+        if (state.orphan) Text("此例外没有主系列，仅可删除本次", style = MaterialTheme.typography.bodyMedium)
+        if (state.seriesSummary) Text("系列概要", style = MaterialTheme.typography.bodyMedium)
+        state.mutationMessage?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         Spacer(Modifier.height(12.dp))
         CalSectionCard(
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
         ) {
-            state.occurrence?.let { DetailLine(Icons.Outlined.Event, EventText.rangeText(it, zone)) }
-            val repeatText = EventText.rruleSummary(state.parsed?.rrule, state.occurrence?.allDay == true, zone)
+            state.span?.let { DetailLine(Icons.Outlined.Event, EventText.rangeText(it, zone)) }
+            val repeatText = EventText.rruleSummary(state.masterRrule, state.span is DateRange, zone)
             if (repeatText.isNotEmpty()) DetailLine(Icons.Outlined.Repeat, repeatText)
-            val alarms = state.parsed?.let { EventText.alarmSummaries(it, zone) }.orEmpty()
+            val alarms = state.occurrence?.effective?.alarms?.map { EventText.alarmSummary(it.trigger, zone) }
+                ?: state.parsed?.let { EventText.alarmSummaries(it, zone) }.orEmpty()
             if (alarms.isEmpty()) DetailLine(Icons.Outlined.Notifications, "不提醒")
             else alarms.forEach { DetailLine(Icons.Outlined.Notifications, it) }
-            val location = state.parsed?.location
+            val location = state.occurrence?.effective?.location ?: state.parsed?.location
             if (!location.isNullOrBlank()) {
                 DetailLine(
                     icon = Icons.Outlined.LocationOn,
@@ -184,13 +194,17 @@ fun EventDetailContent(
                         },
                 )
             }
-            val notes = state.parsed?.description
+            val notes = state.occurrence?.effective?.description ?: state.parsed?.description
             if (!notes.isNullOrBlank()) DetailLine(Icons.AutoMirrored.Outlined.Notes, notes, iconDescription = "备注")
         }
 
         when {
-            state.isConflict -> ConflictSection(state, actions, viewModel, zone)
-            state.isError -> ErrorSection(state, actions, viewModel)
+            state.isConflict && state.resourceRecovery -> ConflictSection(state, actions, viewModel, zone)
+            state.isError && state.resourceRecovery -> ErrorSection(state, actions, viewModel)
+            state.isConflict || state.isError -> {
+                SyncStatusChip(event.syncStatus, EventText.syncStatusText(event))
+                TextButton(onClick = { actions.onRecover(event.id) }) { Text("处理同步问题") }
+            }
             state.isDeletedPending -> {
                 Spacer(Modifier.height(12.dp))
                 Text(
@@ -202,30 +216,36 @@ fun EventDetailContent(
         }
     }
 
-    if (showDeleteDialog) {
-        val isInstance = state.occurrence?.masterStart != null || state.parsed?.rrule != null || state.parsed?.rdates?.isNotEmpty() == true
-        if (isInstance) {
-            AlertDialog(
-                onDismissRequest = { showDeleteDialog = false },
-                title = { Text("删除重复事件") },
-                text = { Text("这是重复事件。要仅删除这一次，还是删除整个系列？") },
-                confirmButton = { TextButton(onClick = { showDeleteDialog = false; viewModel.deleteSeries() }) { Text("删除整个系列") } },
-                dismissButton = {
-                    Row {
-                        TextButton(onClick = { showDeleteDialog = false }) { Text("取消") }
-                        TextButton(onClick = { showDeleteDialog = false; viewModel.deleteThisOccurrence() }) { Text("仅删除本次") }
+    if (showDeleteDialog && state.canDelete) {
+        val hasSeries = state.recurring && !state.orphan
+        AlertDialog(
+            onDismissRequest = { showDeleteDialog = false },
+            title = { Text(if (state.recurring) "删除重复事件" else "删除事件") },
+            text = {
+                Text(when {
+                    hasSeries -> "要仅删除这一次，还是删除整个系列？"
+                    state.orphan -> "确定删除这一次无主例外？"
+                    else -> "确定删除「${state.title}」？"
+                })
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showDeleteDialog = false
+                    if (hasSeries) viewModel.deleteSeries() else viewModel.deleteThisOccurrence()
+                }) { Text(if (hasSeries) "删除整个系列" else if (state.orphan) "仅删除本次" else "删除") }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = { showDeleteDialog = false }) { Text("取消") }
+                    if (hasSeries) {
+                        TextButton(onClick = {
+                            showDeleteDialog = false
+                            viewModel.deleteThisOccurrence()
+                        }) { Text("仅删除本次") }
                     }
-                },
-            )
-        } else {
-            AlertDialog(
-                onDismissRequest = { showDeleteDialog = false },
-                title = { Text("删除事件") },
-                text = { Text("确定删除「${event.summary.ifBlank { "(无标题)" }}」？") },
-                confirmButton = { TextButton(onClick = { showDeleteDialog = false; viewModel.deleteSeries() }) { Text("删除") } },
-                dismissButton = { TextButton(onClick = { showDeleteDialog = false }) { Text("取消") } },
-            )
-        }
+                }
+            },
+        )
     }
 }
 
@@ -243,23 +263,23 @@ private fun ConflictSection(state: EventDetailUiState, actions: EventDetailActio
             if (event.conflictRemoteDeleted) "远端已删除此事件，而本地有修改。请选择保留方式。" else "本地与远端都修改了此事件。请选择要保留的版本。",
             style = MaterialTheme.typography.bodyMedium,
         )
-        VersionCard("本地版本", event.summary.ifBlank { "(无标题)" }, state.occurrence?.let { EventText.rangeText(it, zone) }.orEmpty())
+        VersionCard("本地版本", event.summary.ifBlank { "(无标题)" }, state.span?.let { EventText.rangeText(it, zone) }.orEmpty())
         if (event.conflictRemoteDeleted) {
             VersionCard("远端版本", "（已删除）", "")
         } else {
             VersionCard(
                 "远端版本",
                 state.remoteParsed?.summary?.ifBlank { "(无标题)" } ?: "（无法解析）",
-                state.remoteOccurrence?.let { EventText.rangeText(it, zone) }.orEmpty(),
+                state.remoteSpan?.let { EventText.rangeText(it, zone) }.orEmpty(),
             )
         }
-        Button(onClick = { viewModel.resolveConflict(ConflictChoice.KEEP_LOCAL) }, colors = primaryColors, modifier = Modifier.fillMaxWidth()) {
+        Button(enabled = state.writable, onClick = { viewModel.resolveConflict(ConflictChoice.KEEP_LOCAL) }, colors = primaryColors, modifier = Modifier.fillMaxWidth()) {
             Text("保留本地，覆盖远端")
         }
-        FilledTonalButton(onClick = { viewModel.resolveConflict(ConflictChoice.TAKE_REMOTE) }, colors = tonalColors, modifier = Modifier.fillMaxWidth()) {
+        FilledTonalButton(enabled = state.writable, onClick = { viewModel.resolveConflict(ConflictChoice.TAKE_REMOTE) }, colors = tonalColors, modifier = Modifier.fillMaxWidth()) {
             Text("采用远端，覆盖本地")
         }
-        OutlinedButton(onClick = { viewModel.resolveConflict(ConflictChoice.SAVE_COPY) }, colors = outlinedColors, border = outlinedBorder, modifier = Modifier.fillMaxWidth()) {
+        OutlinedButton(enabled = state.writable, onClick = { viewModel.resolveConflict(ConflictChoice.SAVE_COPY) }, colors = outlinedColors, border = outlinedBorder, modifier = Modifier.fillMaxWidth()) {
             Text("另存为副本")
         }
         TextButton(onClick = actions.onClose, colors = textColors, modifier = Modifier.fillMaxWidth()) { Text("稍后处理") }
@@ -278,10 +298,10 @@ private fun ErrorSection(state: EventDetailUiState, actions: EventDetailActions,
         Text(safeStoredPushError(event.lastError), style = MaterialTheme.typography.bodyMedium)
         if (state.isDeletedPending) {
             if (state.canRestoreRemote) {
-                Button(onClick = { viewModel.resolveConflict(ConflictChoice.KEEP_LOCAL) }, colors = primaryColors, modifier = Modifier.fillMaxWidth()) {
+                Button(enabled = state.writable, onClick = { viewModel.resolveConflict(ConflictChoice.KEEP_LOCAL) }, colors = primaryColors, modifier = Modifier.fillMaxWidth()) {
                     Text("强制删除远端")
                 }
-                OutlinedButton(onClick = viewModel::restoreDeletedFromRemote, colors = outlinedColors, border = outlinedBorder, modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(enabled = state.writable, onClick = viewModel::restoreDeletedFromRemote, colors = outlinedColors, border = outlinedBorder, modifier = Modifier.fillMaxWidth()) {
                     Text("放弃删除，恢复事件")
                 }
             }
@@ -290,7 +310,7 @@ private fun ErrorSection(state: EventDetailUiState, actions: EventDetailActions,
                 Button(onClick = { actions.onEdit(event.id) }, colors = primaryColors, modifier = Modifier.fillMaxWidth()) { Text("编辑后重试") }
             }
             if (state.canRestoreRemote) {
-                OutlinedButton(onClick = viewModel::restoreRemote, colors = outlinedColors, border = outlinedBorder, modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(enabled = state.writable, onClick = viewModel::restoreRemote, colors = outlinedColors, border = outlinedBorder, modifier = Modifier.fillMaxWidth()) {
                     Text("放弃本地修改，还原远端版本")
                 }
             }

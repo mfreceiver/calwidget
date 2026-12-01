@@ -3,188 +3,267 @@ package cn.vectory.calwidget.ui.detail
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import cn.vectory.calwidget.core.ical.DefaultRecurrenceExpander
-import cn.vectory.calwidget.core.ical.EventSchedule
 import cn.vectory.calwidget.core.ical.IcsEditor
-import cn.vectory.calwidget.core.ical.Occurrence
+import cn.vectory.calwidget.core.ical.EventIndex
 import cn.vectory.calwidget.core.ical.ParsedVEvent
 import cn.vectory.calwidget.core.model.Calendar
 import cn.vectory.calwidget.core.model.Event
 import cn.vectory.calwidget.core.model.SyncStatus
+import cn.vectory.calwidget.core.series.DateRange
+import cn.vectory.calwidget.core.series.DefaultOccurrenceIdCodec
+import cn.vectory.calwidget.core.series.InstantRange
+import cn.vectory.calwidget.core.series.OccurrenceId
+import cn.vectory.calwidget.core.series.ResolveResult
+import cn.vectory.calwidget.core.series.ResolvedOccurrence
+import cn.vectory.calwidget.core.series.TimeSpan
 import cn.vectory.calwidget.core.storage.CalendarRepository
+import cn.vectory.calwidget.core.storage.DetailRead
 import cn.vectory.calwidget.core.storage.EventRepository
-import cn.vectory.calwidget.core.sync.SyncCoordinator
-import cn.vectory.calwidget.data.credential.CredentialStore
+import cn.vectory.calwidget.core.storage.LegacyResolveResult
+import cn.vectory.calwidget.core.storage.MutationResult
+import cn.vectory.calwidget.core.storage.SeriesRepository
 import cn.vectory.calwidget.di.AppGraph
+import cn.vectory.calwidget.ui.navigation.Routes
+import cn.vectory.calwidget.ui.editor.editorRowId
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
-import java.time.Duration
+import kotlinx.coroutines.withContext
 import java.time.Instant
 import java.time.ZoneId
 import javax.inject.Inject
 
 private val EDITABLE_STATUSES = setOf(SyncStatus.CLEAN, SyncStatus.NEW_LOCAL, SyncStatus.MODIFIED_LOCAL)
 
-/** 详情页状态。 */
 data class EventDetailUiState(
     val loading: Boolean = true,
     val event: Event? = null,
     val calendar: Calendar? = null,
-    /** 展示的具体实例（重复事件为被点击的那一次）。 */
-    val occurrence: Occurrence? = null,
+    val occurrence: ResolvedOccurrence? = null,
+    val detail: DetailRead? = null,
+    val masterEditorRowId: String? = occurrence?.editorRowId(),
     val parsed: ParsedVEvent? = null,
-    /** 冲突时的远端版本。 */
+    val span: TimeSpan? = occurrence?.span,
     val remoteParsed: ParsedVEvent? = null,
-    val remoteOccurrence: Occurrence? = null,
-    val missing: Boolean = false,
+    val remoteSpan: TimeSpan? = null,
+    val masterRrule: String? = null,
+    val resourceRecovery: Boolean = false,
+    val seriesSummary: Boolean = false,
+    val failure: String? = null,
+    val retryable: Boolean = false,
+    val mutationMessage: String? = null,
+    val mutating: Boolean = false,
+    val zone: ZoneId = ZoneId.systemDefault(),
 ) {
-    /** 可以进入完整编辑器（日历可写、行未处于删除/冲突/错误态）。 */
-    val editable: Boolean
-        get() = event?.let { e -> calendar?.isEditable == true && e.deletedAtMs == null && e.syncStatus in EDITABLE_STATUSES } == true
-
-    /** 出错但可「编辑后重试」。 */
-    val editableWithError: Boolean
-        get() = event?.let { e -> calendar?.isEditable == true && e.syncStatus == SyncStatus.ERROR && e.deletedAtMs == null } == true
-
+    val title: String get() = (occurrence?.effective?.summary ?: parsed?.summary ?: event?.summary).orEmpty().ifBlank { "(无标题)" }
+    val writable: Boolean get() = calendar?.isVisible == true && calendar.isEditable && !mutating
+    val canDelete: Boolean get() = writable && occurrence != null && event?.syncStatus in EDITABLE_STATUSES && event?.deletedAtMs == null
+    val editId: String? get() = masterEditorRowId?.takeIf { canDelete }
+    val editableWithError: Boolean get() = resourceRecovery && writable && isError && event?.deletedAtMs == null && event?.recurrenceId == null
     val isConflict: Boolean get() = event?.syncStatus == SyncStatus.CONFLICT
     val isError: Boolean get() = event?.syncStatus == SyncStatus.ERROR
-    val isDeletedPending: Boolean get() = event?.syncStatus == SyncStatus.DELETED_LOCAL || (event?.syncStatus == SyncStatus.ERROR && event?.deletedAtMs != null)
-    val canRestoreRemote: Boolean get() = event?.let { e -> e.remoteHref != null && (e.conflictRemoteIcs != null || e.etag != null) } == true
-    val isRecurringInstance: Boolean get() = occurrence?.masterStart != null || parsed?.rrule != null || parsed?.rdates?.isNotEmpty() == true
-    val readonly: Boolean get() = calendar?.isReadonly != false
+    val isDeletedPending: Boolean get() = event?.syncStatus == SyncStatus.DELETED_LOCAL || (isError && event?.deletedAtMs != null)
+    val canRestoreRemote: Boolean get() = resourceRecovery && writable &&
+        event?.let { it.remoteHref != null && (it.conflictRemoteIcs != null || it.etag != null) } == true
+    val readonly: Boolean get() = calendar?.isEditable != true || seriesSummary
+    val recurring: Boolean get() = occurrence?.id is OccurrenceId.Recurring
+    val orphan: Boolean get() = recurring && occurrence?.master == null
 }
 
-/** 冲突消解模式 */
 enum class ConflictChoice { KEEP_LOCAL, TAKE_REMOTE, SAVE_COPY }
+internal enum class DeleteScope { OCCURRENCE, SERIES }
 
-/**
- * 事件查看模式 / 冲突消解的 ViewModel。可由路由（[RoutedEventDetailViewModel]）或日历页内叠加 sheet 创建。
- */
-open class EventDetailViewModel(
-    protected val events: EventRepository,
-    protected val calendars: CalendarRepository,
-    protected val icsEditor: IcsEditor,
-    protected val syncCoordinator: SyncCoordinator,
-    protected val credentialStore: CredentialStore,
-    val eventId: String,
-    val occurrenceStart: Long?,
+open class EventDetailViewModel internal constructor(
+    private val events: EventRepository,
+    private val calendars: CalendarRepository,
+    private val icsEditor: IcsEditor,
+    private val series: SeriesRepository,
+    private var target: DetailTarget,
 ) : ViewModel() {
-    protected val zone: ZoneId = ZoneId.systemDefault()
-    private val schedule = EventSchedule(icsEditor, DefaultRecurrenceExpander())
-
     private val _state = MutableStateFlow(EventDetailUiState())
-    val state: StateFlow<EventDetailUiState> = _state.asStateFlow()
-
-    /** 本次会话内发生的变更（删除 / 消解 / 还原），由页面决定是否关闭 sheet。 */
+    val state = _state.asStateFlow()
     private val _changed = MutableStateFlow(false)
-    val changed: StateFlow<Boolean> = _changed.asStateFlow()
+    val changed = _changed.asStateFlow()
+    private var operation: Job? = null
 
     init {
         load()
+        viewModelScope.launch { AppGraph.clockChanges.drop(1).collect { load() } }
     }
 
     fun load() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val event = events.get(eventId)
-            if (event == null) {
-                _state.update { it.copy(loading = false, missing = true) }
-                return@launch
+        if (operation?.isActive == true) return
+        _state.value = _state.value.copy(loading = true)
+        operation = viewModelScope.launch { _state.value = read() }
+    }
+
+    private suspend fun read(message: String? = null): EventDetailUiState = withContext(Dispatchers.IO) {
+        val zone = ZoneId.systemDefault()
+        val state = try {
+            when (val input = target) {
+                is DetailTarget.Resource -> readResource(input.rowId, zone)
+                else -> when (val result = readOccurrenceDetail(series, input, zone)) {
+                    LegacyResolveResult.Expired -> EventDetailUiState(failure = "链接已过期")
+                    is LegacyResolveResult.Indeterminate -> uncertain()
+                    is LegacyResolveResult.SeriesSummary -> readSummary(result, zone)
+                    is LegacyResolveResult.Found -> when (val resolved = result.detail.result) {
+                        ResolveResult.Absent -> EventDetailUiState(failure = "该日程实例已不存在")
+                        is ResolveResult.Indeterminate -> uncertain()
+                        is ResolveResult.Found -> EventDetailUiState(
+                            event = resolved.occurrence.ownerEvent,
+                            calendar = result.detail.calendar,
+                            occurrence = resolved.occurrence,
+                            detail = result.detail,
+                            masterRrule = result.detail.masterRrule,
+                        )
+                    }
+                }
             }
-            val calendar = calendars.get(event.calendarId)
-            val parsed = icsEditor.parse(event.icalendarData).mainEvent(event.uid)
-            val occurrence = resolveOccurrence(event, parsed, occurrenceStart)
-            val remoteParsed = event.conflictRemoteIcs?.let { icsEditor.parse(it).mainEvent(event.uid) }
-            val remoteOccurrence = remoteParsed?.let { parsedRemote ->
-                val remoteEvent = event.copy(icalendarData = event.conflictRemoteIcs!!, rrule = parsedRemote.rrule ?: event.rrule)
-                resolveOccurrence(remoteEvent, parsedRemote, occurrence?.start?.toEpochMilli())
-            }
-            _state.update {
-                it.copy(loading = false, event = event, calendar = calendar, occurrence = occurrence, parsed = parsed, remoteParsed = remoteParsed, remoteOccurrence = remoteOccurrence)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            uncertain()
+        }
+        if (target is DetailTarget.Legacy) {
+            state.occurrence?.let { target = DetailTarget.Token(DefaultOccurrenceIdCodec.encode(it.id)) }
+        }
+        state.copy(loading = false, zone = zone, mutationMessage = message)
+    }
+
+    private fun uncertain() = EventDetailUiState(failure = "暂不能确认该日程实例", retryable = true)
+
+    private fun readSummary(result: LegacyResolveResult.SeriesSummary, zone: ZoneId) =
+        EventDetailUiState(event = result.event, calendar = result.calendar, seriesSummary = true,
+            masterRrule = result.masterRrule, parsed = parse(result.event.icalendarData, result.event.uid, zone),
+        span = resourceSpan(result.event.icalendarData, result.event.uid, zone))
+
+    private fun readResource(id: String, zone: ZoneId): EventDetailUiState {
+        val event = events.get(id) ?: return EventDetailUiState(failure = "事件不存在或已被删除")
+        val calendar = calendars.get(event.calendarId)
+        if (event.syncStatus !in setOf(SyncStatus.CONFLICT, SyncStatus.ERROR)) {
+            return EventDetailUiState(failure = "该事件已恢复同步")
+        }
+        return EventDetailUiState(
+            event = event, calendar = calendar, resourceRecovery = true,
+            parsed = parse(event.icalendarData, event.uid, zone),
+            span = resourceSpan(event.icalendarData, event.uid, zone),
+            remoteParsed = event.conflictRemoteIcs?.let { parse(it, event.uid, zone) },
+            remoteSpan = event.conflictRemoteIcs?.let { resourceSpan(it, event.uid, zone) },
+        )
+    }
+
+    private fun parse(ics: String, uid: String, zone: ZoneId): ParsedVEvent? =
+        runCatching { icsEditor.parse(ics, zone).mainEvent(uid) }.getOrNull()
+
+    private fun resourceSpan(ics: String, uid: String, zone: ZoneId): TimeSpan? =
+        runCatching { icsEditor.index(ics, uid, zone).span() }.getOrNull()
+
+    private fun EventIndex.span(): TimeSpan = if (isAllDay) {
+        DateRange(requireNotNull(allDayStartDate), requireNotNull(allDayEndDateExcl))
+    } else {
+        InstantRange(Instant.ofEpochMilli(startEpochMs), Instant.ofEpochMilli(endEpochMs))
+    }
+
+    fun deleteThisOccurrence() = delete(DeleteScope.OCCURRENCE)
+
+    fun deleteSeries() = delete(DeleteScope.SERIES)
+
+    private fun delete(scope: DeleteScope) {
+        val confirmed = _state.value.takeIf { it.canDelete } ?: return
+        val occurrence = confirmed.occurrence ?: return
+        val expected = confirmed.detail?.expectedRows ?: return
+        if (scope == DeleteScope.SERIES && (!confirmed.recurring || confirmed.orphan)) return
+        mutate {
+            val now = Instant.now()
+            val zone = ZoneId.systemDefault()
+            if (zone != confirmed.zone) return@mutate MutationResult.RefreshRequired
+            when (val id = occurrence.id) {
+                is OccurrenceId.Single -> series.deleteSingle(id, expected, zone, now)
+                is OccurrenceId.Recurring -> when (scope) {
+                    DeleteScope.OCCURRENCE -> series.deleteThis(id, expected, zone, now)
+                    DeleteScope.SERIES -> series.deleteSeries(id.seriesKey, expected, zone, now)
+                }
             }
         }
     }
 
-    private fun resolveOccurrence(event: Event, parsed: ParsedVEvent?, startMs: Long?): Occurrence? {
-        if (parsed == null) return null
-        val instant = startMs?.let { Instant.ofEpochMilli(it) }
-        if (instant == null) {
-            val windowStart = parsed.dtStart.resolve(zone, zone) { null }.let { r -> (r as? cn.vectory.calwidget.core.ical.ResolvedDateTime.AtInstant)?.instant ?: Instant.EPOCH }
-            return schedule.occurrences(listOf(event), Instant.EPOCH, Instant.ofEpochMilli(Long.MAX_VALUE / 2), zone).firstOrNull()?.occurrence
-        }
-        val list = schedule.occurrences(listOf(event), instant.minus(Duration.ofDays(400)), instant.plus(Duration.ofDays(2)), zone)
-        return list.firstOrNull { s -> s.occurrence.start <= instant && instant < s.occurrence.end }?.occurrence
-            ?: list.minByOrNull { s -> Duration.between(s.occurrence.start, instant).abs().toMillis() }?.occurrence
-    }
-
-    /** 仅删除本次（重复事件 → EXDATE）。 */
-    fun deleteThisOccurrence() = mutate("仅删除本次") { event, st ->
-        val occ = st.occurrence ?: return@mutate false
-        if (event.isRecurringMaster) events.deleteOccurrence(event.id, occ.start) else events.delete(event.id)
-        true
-    }
-
-    fun deleteSeries() = mutate("删除整个系列") { event, _ ->
-        events.delete(event.id)
-        true
-    }
-
-    fun resolveConflict(choice: ConflictChoice) = mutate("冲突消解") { event, _ ->
+    fun resolveConflict(choice: ConflictChoice) = recover { event ->
         when (choice) {
             ConflictChoice.KEEP_LOCAL -> events.resolveConflictKeepLocal(event.id)
             ConflictChoice.TAKE_REMOTE -> events.resolveConflictTakeRemote(event.id)
             ConflictChoice.SAVE_COPY -> events.resolveConflictSaveAsCopy(event.id)
         }
-        true
     }
 
-    /** 出错事件：放弃本地修改、恢复远端版本。 */
-    fun restoreRemote() = mutate("恢复远端版本") { event, _ ->
-        events.restoreRemoteVersion(event.id)
-        true
+    fun restoreRemote() = recover { events.restoreRemoteVersion(it.id) }
+
+    fun restoreDeletedFromRemote() = restoreRemote()
+
+    private fun recover(write: (Event) -> Unit) {
+        val state = _state.value
+        val event = state.event?.takeIf { state.resourceRecovery && state.writable } ?: return
+        mutate {
+            write(event)
+            MutationResult.Applied
+        }
     }
 
-    /** 出错的本地删除：放弃删除、恢复本地事件。 */
-    fun restoreDeletedFromRemote() = mutate("恢复已删除事件") { event, _ ->
-        events.restoreRemoteVersion(event.id)
-        true
-    }
-
-    private fun mutate(what: String, block: (Event, EventDetailUiState) -> Boolean) {
-        viewModelScope.launch(Dispatchers.IO) {
-            val st = _state.value
-            val event = st.event ?: return@launch
-            val ok = try {
-                block(event, st)
-            } catch (e: Exception) {
-                _state.update { it.copy(missing = false) }
-                false
+    private fun mutate(write: () -> MutationResult) {
+        if (operation?.isActive == true) return
+        _state.value = _state.value.copy(mutating = true, mutationMessage = null)
+        operation = viewModelScope.launch {
+            val result = try {
+                withContext(Dispatchers.IO) {
+                    write().also {
+                        if (it == MutationResult.Applied) {
+                            AppGraph.widgetRerender?.invoke()
+                            AppGraph.requestSyncIfConfigured()
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _state.value = read("操作失败，请重试")
+                return@launch
             }
-            if (ok) {
-                _changed.value = true
-                AppGraph.widgetRerender?.invoke()
-                credentialStore.get()?.let { syncCoordinator.requestSync(it.toCalDav()) }
+            when (result) {
+                MutationResult.Applied, MutationResult.AlreadyAbsent -> _changed.value = true
+                MutationResult.RefreshRequired -> _state.value = read("日程已更新，请确认后重试")
+                MutationResult.ReadOnly -> _state.value = read("当前日程无法修改")
+                is MutationResult.Undetermined -> _state.value = read("暂不能确认该日程实例，请重试")
             }
-            load()
         }
     }
 }
 
-/** 路由版本：从 SavedStateHandle 读取 `eventId` 与可选的 `occurrenceStart`。 */
 @HiltViewModel
 class RoutedEventDetailViewModel @Inject constructor(
     events: EventRepository,
     calendars: CalendarRepository,
     icsEditor: IcsEditor,
-    syncCoordinator: SyncCoordinator,
-    credentialStore: CredentialStore,
-    savedStateHandle: SavedStateHandle,
+    series: SeriesRepository,
+    private val savedState: SavedStateHandle,
 ) : EventDetailViewModel(
-    events, calendars, icsEditor, syncCoordinator, credentialStore,
-    checkNotNull(savedStateHandle["eventId"]) { "缺少 eventId" },
-    savedStateHandle.get<String>("occurrenceStart")?.toLongOrNull(),
-)
+    events, calendars, icsEditor, series,
+    savedState.get<String>(Routes.ARG_TOKEN)?.let(DetailTarget::Token)
+        ?: savedState.get<String>(Routes.ARG_RESOURCE_ID)?.let(DetailTarget::Resource)
+        ?: legacyDetailTarget(
+            savedState[Routes.ARG_EVENT_ID], savedState.get<Boolean>(Routes.ARG_CONFLICT) == true,
+            savedState[Routes.ARG_OCCURRENCE_START], savedState[Routes.ARG_ALL_DAY_DATE],
+            savedState[Routes.ARG_TARGET_START], savedState[Routes.ARG_TARGET_DATE],
+        ),
+) {
+    init {
+        viewModelScope.launch {
+            state.collect { current ->
+                current.occurrence?.id?.let { savedState[Routes.ARG_TOKEN] = DefaultOccurrenceIdCodec.encode(it) }
+            }
+        }
+    }
+}

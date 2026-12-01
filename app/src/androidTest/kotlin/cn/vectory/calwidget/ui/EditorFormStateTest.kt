@@ -150,7 +150,7 @@ class EditorFormStateTest {
         lateinit var vm: FullEditorViewModel
         instrumentation.runOnMainSync {
             vm = FullEditorViewModel(
-                AppGraph.events, AppGraph.calendars, AppGraph.settingsRepository, DefaultIcsEditor(), handle,
+                AppGraph.events, AppGraph.calendars, AppGraph.series, AppGraph.settingsRepository, DefaultIcsEditor(), handle,
             )
             vm.initialize(initial)
         }

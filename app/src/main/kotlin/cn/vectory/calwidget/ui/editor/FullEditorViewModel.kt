@@ -17,6 +17,16 @@ import cn.vectory.calwidget.core.model.ReminderOptions
 import cn.vectory.calwidget.core.model.ReminderSpec
 import cn.vectory.calwidget.core.model.RruleEdit
 import cn.vectory.calwidget.core.storage.CalendarRepository
+import cn.vectory.calwidget.core.series.DefaultOccurrenceIdCodec
+import cn.vectory.calwidget.core.series.OccurrenceId
+import cn.vectory.calwidget.core.series.ResolveResult
+import cn.vectory.calwidget.core.series.ResourceZoneResolver
+import cn.vectory.calwidget.core.storage.DetailRead
+import cn.vectory.calwidget.core.storage.LegacyOccurrenceRef
+import cn.vectory.calwidget.core.storage.LegacyResolveResult
+import cn.vectory.calwidget.core.storage.MutationResult
+import cn.vectory.calwidget.core.storage.SeriesRepository
+import cn.vectory.calwidget.data.OCCURRENCE_READ_BUDGET
 import cn.vectory.calwidget.core.storage.EventRepository
 import cn.vectory.calwidget.data.settings.SettingsRepository
 import cn.vectory.calwidget.di.AppGraph
@@ -48,6 +58,7 @@ data class FullEditorUiState(
     val eventId: String? = null,
     val isRecurringMaster: Boolean = false,
     val isDetachedInstance: Boolean = false,
+    val canDelete: Boolean = false,
     val title: String = "",
     val allDay: Boolean = false,
     val startDate: LocalDate = LocalDate.now(),
@@ -95,11 +106,12 @@ data class FullEditorUiState(
 class FullEditorViewModel @Inject constructor(
     private val events: EventRepository,
     private val calendars: CalendarRepository,
+    private val series: SeriesRepository,
     private val settings: SettingsRepository,
     private val icsEditor: IcsEditor,
     private val savedStateHandle: SavedStateHandle,
 ) : ViewModel() {
-    private val systemZone: ZoneId = ZoneId.systemDefault()
+    private val systemZone: ZoneId get() = ZoneId.systemDefault()
     private val eventIdArg: String? = savedStateHandle.get<String>(Routes.ARG_EVENT_ID)?.takeIf { it != Routes.NEW_EVENT_ID }
     private val dateArg: String? = savedStateHandle.get<String>(Routes.ARG_DATE)
     private val timeArg: String? = savedStateHandle.get<String>(Routes.ARG_TIME)
@@ -109,23 +121,41 @@ class FullEditorViewModel @Inject constructor(
     val state: StateFlow<FullEditorUiState> = _state.asStateFlow()
 
     private var initialized = false
+    private var deleteSnapshot: DetailRead? = null
+    private var deleteZone: ZoneId? = null
 
     internal fun initialize(handoff: DraftHandoff.Pending?) {
         if (initialized) return
         initialized = true
         viewModelScope.launch {
             val prefs = settings.settings.first()
-            val (allCalendars, existing) = withContext(Dispatchers.IO) {
-                calendars.list() to eventIdArg?.let { events.get(it) }
+            val zone = systemZone
+            val token = savedStateHandle.get<String>(Routes.ARG_TOKEN)
+            val (allCalendars, existing, detail) = withContext(Dispatchers.IO) {
+                val event = eventIdArg?.let(events::get)
+                val read = event?.let {
+                    if (token != null) {
+                        DefaultOccurrenceIdCodec.decode(token)?.let { occurrenceId ->
+                            series.lookup(occurrenceId, zone, OCCURRENCE_READ_BUDGET)
+                        }
+                    } else {
+                        (series.resolveLegacy(LegacyOccurrenceRef(it.id), zone, OCCURRENCE_READ_BUDGET) as? LegacyResolveResult.Found)?.detail
+                    }
+                }
+                Triple(calendars.list(), event, read)
             }
-            if (eventIdArg != null && existing == null) {
+            val occurrence = (detail?.result as? ResolveResult.Found)?.occurrence
+            val validMaster = occurrence?.editorRowId()?.let { it == existing?.id } == true
+            if (eventIdArg != null && (existing == null || existing.recurrenceId != null || (token != null && !validMaster))) {
                 _state.value = _state.value.copy(loading = false, eventId = eventIdArg, eventMissing = true)
                 return@launch
             }
+            deleteSnapshot = detail?.takeIf { validMaster && it.calendar?.isEditable == true }
+            deleteZone = zone
             val editable = allCalendars.filter { it.isEditable }
             val form = savedStateHandle.get<Bundle>(KEY_FORM)
             val restored = if (existing != null) {
-                val initial = loadExisting(existing)
+                val initial = loadExisting(occurrence?.seriesMasterEvent?.takeIf { validMaster } ?: existing, zone)
                 form?.let(initial::restoreForm) ?: initial
             } else {
                 form?.let(_state.value::restoreForm)
@@ -136,14 +166,19 @@ class FullEditorViewModel @Inject constructor(
             val choices = editable + listOfNotNull(own)
             val selected = listOfNotNull(restored.calendarId, prefs.defaultCalendarId)
                 .firstOrNull { id -> choices.any { it.id == id } } ?: editable.firstOrNull()?.id
-            storeForm(restored.copy(loading = false, calendars = choices, calendarId = selected))
+            storeForm(restored.copy(
+                loading = false, calendars = choices, calendarId = selected,
+                canDelete = deleteSnapshot != null,
+                isRecurringMaster = occurrence?.id?.let { it is OccurrenceId.Recurring } ?: restored.isRecurringMaster,
+            ))
         }
     }
 
-    private fun loadExisting(event: Event): FullEditorUiState {
+    private fun loadExisting(event: Event, systemZone: ZoneId): FullEditorUiState {
         val idx = icsEditor.index(event.icalendarData, event.uid, systemZone)
-        val parsed = runCatching { icsEditor.parse(event.icalendarData).mainEvent(event.uid) }.getOrNull()
-        val zone = idx.timezoneId?.let { runCatching { ZoneId.of(it) }.getOrNull() } ?: systemZone
+        val parsedCalendar = runCatching { icsEditor.parse(event.icalendarData, systemZone) }.getOrNull()
+        val parsed = parsedCalendar?.mainEvent(event.uid)
+        val zone = idx.timezoneId?.let { ResourceZoneResolver(parsedCalendar?.vtimezones.orEmpty()).resolve(it) } ?: systemZone
         val start = Instant.ofEpochMilli(idx.startEpochMs).atZone(zone)
         val end = Instant.ofEpochMilli(idx.endEpochMs).atZone(zone)
         val alarm = parsed?.displayAlarms?.firstOrNull()
@@ -338,20 +373,43 @@ class FullEditorViewModel @Inject constructor(
     val saved: StateFlow<String?> = savedFlow.asStateFlow()
 
     fun deleteSeries() {
-        if (_state.value.eventMissing) return
-        val id = _state.value.eventId ?: return
+        val current = _state.value
+        if (!current.canDelete || current.saving || current.deleting) return
+        val snapshot = deleteSnapshot ?: return
+        val occurrence = (snapshot.result as? ResolveResult.Found)?.occurrence ?: return
         _state.update { it.copy(deleting = true, error = null) }
         viewModelScope.launch {
-            runCatching { events.delete(id) }
-                .onSuccess {
-                    AppGraph.widgetRerender?.invoke()
-                    AppGraph.requestSyncIfConfigured()
-                    _state.update { it.copy(deleting = false, showDeleteDialog = false, deleted = true) }
+            val result = try {
+                withContext(Dispatchers.IO) {
+                    val zone = systemZone
+                    if (zone != deleteZone) return@withContext MutationResult.RefreshRequired
+                    val now = Instant.now()
+                    when (val id = occurrence.id) {
+                        is OccurrenceId.Single -> series.deleteSingle(id, snapshot.expectedRows, zone, now)
+                        is OccurrenceId.Recurring -> series.deleteSeries(id.seriesKey, snapshot.expectedRows, zone, now)
+                    }.also {
+                        if (it == MutationResult.Applied) {
+                            AppGraph.widgetRerender?.invoke()
+                            AppGraph.requestSyncIfConfigured()
+                        }
+                    }
                 }
-                .onFailure { e ->
-                    if (e is CancellationException) throw e
-                    _state.update { it.copy(deleting = false, showDeleteDialog = false, error = "删除失败") }
-                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _state.update { it.copy(deleting = false, showDeleteDialog = false, error = "删除失败，请重试") }
+                return@launch
+            }
+            val error = when (result) {
+                MutationResult.Applied, MutationResult.AlreadyAbsent -> null
+                MutationResult.RefreshRequired -> "日程已更新，请退出后重新打开"
+                MutationResult.ReadOnly -> "当前日程无法修改"
+                is MutationResult.Undetermined -> "暂不能确认该日程实例，请重试"
+            }
+            _state.update {
+                it.copy(deleting = false, showDeleteDialog = false, deleted = error == null, error = error,
+                    canDelete = result is MutationResult.Undetermined)
+            }
         }
     }
 }
@@ -361,7 +419,7 @@ internal fun ParsedValarm.toAllDayReminder(startDate: LocalDate): ReminderSpec.A
     val t = trigger
     return when {
         t is AlarmTrigger.Absolute -> {
-            val z = t.instant.atZone(t.zone ?: ZoneId.systemDefault())
+            val z = t.instant.atZone(t.zone)
             val offset = java.time.temporal.ChronoUnit.DAYS.between(startDate, z.toLocalDate()).toInt()
             ReminderSpec.AllDayAt(offset, z.toLocalTime())
         }

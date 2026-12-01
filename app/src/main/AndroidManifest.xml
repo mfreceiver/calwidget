@@ -53,6 +53,7 @@
             android:name=".widget.WidgetEventDetailActivity"
             android:exported="false"
             android:excludeFromRecents="true"
+            android:launchMode="singleTop"
             android:taskAffinity=""
             android:theme="@style/Theme.CalWidget.FloatingCard" />
 
@@ -79,6 +80,12 @@
                 android:name="android.appwidget.provider"
                 android:resource="@xml/calwidget_4x2_info" />
         </receiver>
+
+        <!-- 挂件列表数据服务：桌面绑定后向 ListView 逐行供数；BIND_REMOTEVIEWS 只允许系统绑定，必须 exported -->
+        <service
+            android:name=".widget.AgendaListService"
+            android:exported="true"
+            android:permission="android.permission.BIND_REMOTEVIEWS" />
 
         <!-- 挂件定时重绘（下一条日程结束 / 下一个 0 点） -->
         <receiver

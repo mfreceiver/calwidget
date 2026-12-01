@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 列表项尚未加载时的占位（与行等高；用 FrameLayout 而不是 View，后者不是 @RemoteView）。
+     部分桌面（含小米）在 getLoadingView 返回 null 时空指针，所以必须返回一个合法占位。 -->
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="@dimen/widget_row_height" />

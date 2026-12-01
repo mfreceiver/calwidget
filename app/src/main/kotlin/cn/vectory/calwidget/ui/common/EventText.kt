@@ -1,13 +1,16 @@
 package cn.vectory.calwidget.ui.common
 
 import cn.vectory.calwidget.core.ical.AlarmTrigger
-import cn.vectory.calwidget.core.ical.Occurrence
 import cn.vectory.calwidget.core.ical.ParsedVEvent
 import cn.vectory.calwidget.core.ical.ParsedValarm
 import cn.vectory.calwidget.core.ical.RruleSummaryFormatter
 import cn.vectory.calwidget.core.model.Event
 import cn.vectory.calwidget.core.model.SyncStatus
 import cn.vectory.calwidget.core.sync.safeStoredPushError
+import cn.vectory.calwidget.core.series.AlarmSpec
+import cn.vectory.calwidget.core.series.DateRange
+import cn.vectory.calwidget.core.series.InstantRange
+import cn.vectory.calwidget.core.series.TimeSpan
 import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
@@ -55,45 +58,36 @@ object EventText {
     }
 
     /** 详情页的时间范围：全天显示日期 + 天数；定时显示开始 – 结束（同日省略结束日期）。 */
-    fun rangeText(occurrence: Occurrence, zone: ZoneId): String {
-        if (occurrence.allDay) {
-            val start = occurrence.allDayStart!!
-            val endInclusive = occurrence.allDayEndExcl!!.minusDays(1)
-            val days = occurrence.allDayDayCount
+    fun rangeText(span: TimeSpan, zone: ZoneId): String {
+        if (span is DateRange) {
+            val start = span.start
+            val endInclusive = span.endExcl.minusDays(1)
+            val days = java.time.temporal.ChronoUnit.DAYS.between(start, span.endExcl)
             return if (days <= 1) "${fullDate(start)} · 全天" else "${fullDate(start)} – ${monthDayInYear(endInclusive, start)} · ${days} 天"
         }
-        val start = occurrence.start.atZone(zone)
-        val end = occurrence.end.atZone(zone)
+        val timed = span as InstantRange
+        val start = timed.start.atZone(zone)
+        val end = timed.endExcl.atZone(zone)
         val sameDay = start.toLocalDate() == end.toLocalDate()
         val startText = "${fullDate(start.toLocalDate())} ${TIME.format(start)}"
         val endText = if (sameDay) TIME.format(end) else "${monthDayInYear(end.toLocalDate(), start.toLocalDate())} ${TIME.format(end)}"
         return "$startText – $endText"
     }
 
-    /** 列表/挂件用的一天内的简短时间：`14:30`、`全天`、`明 09:30`、`1月5日 全天`。 */
-    fun shortStart(occurrence: Occurrence, day: LocalDate, zone: ZoneId): String {
-        if (occurrence.allDay) {
-            val start = occurrence.allDayStart!!
-            return if (start == day) "全天" else "${monthDayInYear(start, day)} 全天"
-        }
-        val start = occurrence.start.atZone(zone)
-        val timeText = TIME.format(start)
-        return if (start.toLocalDate() == day) timeText else "${monthDayInYear(start.toLocalDate(), day)} $timeText"
-    }
-
-    /** 列表用简短起止时间段：同日定时返回 `08:00 – 09:00`，跨日带日期前缀，全天返回 `全天` 或多日范围。 */
-    fun shortRange(occurrence: Occurrence, day: LocalDate, zone: ZoneId): String {
-        if (occurrence.allDay) {
-            val start = occurrence.allDayStart!!
-            val endIncl = occurrence.allDayEndExcl!!.minusDays(1)
+    /** 列表的起止时间。同日起止省略日期，全天多日按民用日期显示。 */
+    fun shortRange(span: TimeSpan, day: LocalDate, zone: ZoneId): String {
+        if (span is DateRange) {
+            val start = span.start
+            val endIncl = span.endExcl.minusDays(1)
             return when {
                 start == endIncl -> "全天"
                 start == day -> "全天 · 至${monthDayInYear(endIncl, day)}"
                 else -> "全天 · ${monthDayInYear(start, day)}–${monthDayInYear(endIncl, day)}"
             }
         }
-        val start = occurrence.start.atZone(zone)
-        val end = occurrence.end.atZone(zone)
+        val timed = span as InstantRange
+        val start = timed.start.atZone(zone)
+        val end = timed.endExcl.atZone(zone)
         val sDate = start.toLocalDate()
         val eDate = end.toLocalDate()
         return when {
@@ -102,6 +96,11 @@ object EventText {
             eDate == day -> "${monthDayInYear(sDate, day)} ${TIME.format(start)} – ${TIME.format(end)}"
             else -> "${monthDayInYear(sDate, day)} ${TIME.format(start)} – ${monthDayInYear(eDate, day)} ${TIME.format(end)}"
         }
+    }
+
+    fun alarmSummary(trigger: AlarmSpec, zone: ZoneId): String = when (trigger) {
+        is AlarmSpec.Absolute -> "于 ${dateTime(trigger.fireAt, zone)}"
+        is AlarmSpec.Relative -> relativeTriggerText(trigger.offset, true)
     }
 
     fun rruleSummary(rrule: String?, allDay: Boolean, zone: ZoneId): String {

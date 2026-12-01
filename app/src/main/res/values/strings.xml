@@ -7,5 +7,9 @@
     <string name="widget_label_4x2">CalWidget · 宽卡</string>
     <string name="widget_desc">未来 7 天日程</string>
     <string name="widget_loading">正在加载日程…</string>
+    <!-- 挂件表头：与 core 的 WidgetAgendaProjector.TITLE 保持一致（运行时由投影结果覆盖，预览布局只能用资源） -->
+    <string name="widget_title">近期日程</string>
+    <string name="widget_add" translatable="false">+</string>
     <string name="notification_channel_reminders">日程提醒</string>
+    <string name="partial_agenda">部分日程尚未载入</string>
 </resources>

@@ -1,5 +1,7 @@
 package cn.vectory.calwidget.ui.settings
 
+import android.content.Context
+import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import cn.vectory.calwidget.core.caldav.CalendarDiscovery
@@ -8,14 +10,20 @@ import cn.vectory.calwidget.core.model.Calendar
 import cn.vectory.calwidget.core.storage.CalendarRepository
 import cn.vectory.calwidget.data.credential.CredentialStore
 import cn.vectory.calwidget.di.AppGraph
+import cn.vectory.calwidget.reminder.ReminderScheduler
+import cn.vectory.calwidget.widget.WidgetUpdater
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import javax.inject.Inject
 
 /** 日历管理页的一个日历条目（仅 UI 需要的字段）。 */
@@ -55,8 +63,10 @@ class CalendarManagementViewModel @Inject constructor(
     private val credentialStore: CredentialStore,
     private val calendarRepository: CalendarRepository,
     private val discovery: CalendarDiscovery,
+    @ApplicationContext private val context: Context,
 ) : ViewModel() {
 
+    private val flagWrites = Mutex()
     private val _ui = MutableStateFlow(CalendarManagementUiState())
     val ui: StateFlow<CalendarManagementUiState> = _ui
 
@@ -86,17 +96,41 @@ class CalendarManagementViewModel @Inject constructor(
         val before = _ui.value.calendars
         val target = before.firstOrNull { it.id == id }?.let(transform) ?: return
         _ui.update { it.copy(calendars = before.map { calendar -> if (calendar.id == id) target else calendar }) }
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                calendarRepository.updateLocalFlags(id, target.isVisible, target.isLocalReadonly, target.localColor)
-                // 可见性 / 颜色变化需立即重绘挂件并重算提醒（REQUIREMENTS §5/§6）
-                AppGraph.widgetRerender?.invoke()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                val fresh = calendarRepository.list().map(Calendar::toItem)
-                _ui.update { it.copy(calendars = fresh, message = "保存失败") }
+        viewModelScope.launch {
+            flagWrites.withLock {
+                withContext(Dispatchers.IO) {
+                    try {
+                        calendarRepository.updateLocalFlags(id, target.isVisible, target.isLocalReadonly, target.localColor)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        val fresh = calendarRepository.list().map(Calendar::toItem)
+                        _ui.update { it.copy(calendars = fresh, message = "保存失败") }
+                        return@withContext
+                    }
+                    withContext(NonCancellable) {
+                        if (!target.isVisible) invalidateHiddenCalendar(id)
+                        AppGraph.widgetRerender?.invoke()
+                    }
+                }
             }
+        }
+    }
+
+    private suspend fun invalidateHiddenCalendar(id: String) {
+        try {
+            ReminderScheduler.hideCalendar(context, id)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w("CalWidget", "撤销隐藏日历的提醒失败", e)
+        }
+        try {
+            WidgetUpdater.invalidateCalendar(context, id)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w("CalWidget", "更新隐藏日历的挂件缓存失败", e)
         }
     }
 

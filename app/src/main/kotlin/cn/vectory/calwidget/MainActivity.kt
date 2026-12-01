@@ -104,7 +104,12 @@ class MainActivity : AppCompatActivity() {
                     if (request.route == Routes.CALENDAR) {
                         navController.popBackStack(route = Routes.CALENDAR, inclusive = false)
                     } else {
-                        navController.navigateWithHandoff(request.route, request.handoff)
+                        try {
+                            navController.navigateWithHandoff(request.route, request.handoff)
+                        } catch (e: IllegalArgumentException) {
+                            if (!Routes.isDetailRoute(request.route)) throw e
+                            navController.navigate(Routes.EXPIRED_DETAIL)
+                        }
                     }
                     pendingRequest = null
                 }

@@ -21,8 +21,8 @@ object CalDavClientFactory {
 }
 
 object CalendarDiscoveryFactory {
-    fun create(clientFactory: (CalDavCredentials) -> CalDavClient, systemZone: ZoneId): CalendarDiscovery =
-        DefaultCalendarDiscovery(clientFactory, systemZone)
+    fun create(clientFactory: (CalDavCredentials) -> CalDavClient): CalendarDiscovery =
+        DefaultCalendarDiscovery(clientFactory, zoneProvider = ZoneId::systemDefault)
 }
 
 object SyncEngineFactory {

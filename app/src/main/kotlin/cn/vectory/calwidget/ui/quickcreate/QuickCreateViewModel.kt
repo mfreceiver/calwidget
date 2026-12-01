@@ -185,7 +185,7 @@ internal class QuickCreateViewModel(
     private val savedStateHandle: SavedStateHandle,
     request: QuickCreateRequest,
 ) : ViewModel() {
-    private val zone: ZoneId = ZoneId.systemDefault()
+    private val zone: ZoneId get() = ZoneId.systemDefault()
     private val sessionId = request.sessionId
     private val dateArg = request.date
     private val timeArg = request.time

@@ -3,8 +3,7 @@ package cn.vectory.calwidget.ui
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import cn.vectory.calwidget.core.domain.MonthGrid
-import cn.vectory.calwidget.core.ical.EventSchedule
-import cn.vectory.calwidget.core.ical.Occurrence
+import cn.vectory.calwidget.core.series.ResolvedOccurrence
 import cn.vectory.calwidget.core.model.Event
 import cn.vectory.calwidget.core.model.SyncStatus
 import cn.vectory.calwidget.ui.calendar.MonthCallbacks
@@ -472,9 +471,8 @@ class CalendarInteractionsTest {
         val month = YearMonth.from(today)
         val weeks = MonthGrid.cells(month, DayOfWeek.MONDAY)
         val zone = ZoneId.systemDefault()
-        fun scheduled(id: String, date: LocalDate, hour: Int, title: String): EventSchedule.Scheduled {
+        fun scheduled(id: String, date: LocalDate, hour: Int, title: String): ResolvedOccurrence {
             val start = date.atTime(hour, 0).atZone(zone).toInstant()
-            val occurrence = Occurrence(start, start.plusSeconds(3600), allDay = false, allDayStart = null, allDayEndExcl = null, zone = zone)
             val event = Event(
                 id = id, calendarId = "cal", uid = "uid-$id", remoteHref = null, etag = null, icalendarData = "", summary = title,
                 description = null, location = null, isAllDay = false, startEpochMs = start.toEpochMilli(),
@@ -483,7 +481,7 @@ class CalendarInteractionsTest {
                 conflictRemoteIcs = null, conflictRemoteEtag = null, conflictRemoteDeleted = false, lastError = null, deletedAtMs = null,
                 createdAtMs = 0, updatedAtMs = 0,
             )
-            return EventSchedule.Scheduled(event, occurrence)
+            return timedOccurrence(event, start, start.plusSeconds(3600))
         }
         val single = LocalDate.of(2026, 11, 3) // 周二：第 45 周
         val pair = LocalDate.of(2026, 11, 12) // 周四：第 46 周
@@ -496,9 +494,8 @@ class CalendarInteractionsTest {
         compose.setContent {
             CalWidgetTheme(darkTheme = false) {
                 MonthView(
-                    month = month, weeks = weeks, showLunar = false, today = today, selectedDate = today, items = items, zone = zone,
-                    colorOf = { "#E8552F" }, calendarNameOf = { "工作" },
-                    callbacks = MonthCallbacks(onSelect = {}, onCreateAt = {}, onOpenDetail = { _, _ -> }, onOverflow = {}),
+                    month = month, weeks = weeks, showLunar = false, today = today, selectedDate = today, read = testAgenda(items), zone = zone,
+                    callbacks = MonthCallbacks(onSelect = {}, onCreateAt = {}, onOpenDetail = { }, onOverflow = {}),
                     modifier = Modifier.fillMaxWidth().height(480.dp),
                 )
             }

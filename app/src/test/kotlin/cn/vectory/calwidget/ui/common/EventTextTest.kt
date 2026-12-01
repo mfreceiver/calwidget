@@ -1,6 +1,7 @@
 package cn.vectory.calwidget.ui.common
 
-import cn.vectory.calwidget.core.ical.Occurrence
+import cn.vectory.calwidget.core.series.DateRange
+import cn.vectory.calwidget.core.series.InstantRange
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import java.time.Duration
@@ -31,44 +32,22 @@ class EventTextTest {
     @Test
     fun `列表短时间段支持同日 跨日与全天`() {
         val day = LocalDate.of(2026, 11, 28)
-        val sameDay = Occurrence(
+        val sameDay = InstantRange(
             start = day.atTime(8, 0).atZone(zone).toInstant(),
-            end = day.atTime(9, 30).atZone(zone).toInstant(),
-            allDay = false,
-            allDayStart = null,
-            allDayEndExcl = null,
-            zone = zone,
+            endExcl = day.atTime(9, 30).atZone(zone).toInstant(),
         )
         assertEquals("08:00 – 09:30", EventText.shortRange(sameDay, day, zone))
 
-        val crossDay = Occurrence(
+        val crossDay = InstantRange(
             start = day.atTime(22, 0).atZone(zone).toInstant(),
-            end = day.plusDays(1).atTime(1, 0).atZone(zone).toInstant(),
-            allDay = false,
-            allDayStart = null,
-            allDayEndExcl = null,
-            zone = zone,
+            endExcl = day.plusDays(1).atTime(1, 0).atZone(zone).toInstant(),
         )
         assertEquals("22:00 – 11月29日 01:00", EventText.shortRange(crossDay, day, zone))
 
-        val allDaySingle = Occurrence(
-            start = day.atStartOfDay(zone).toInstant(),
-            end = day.plusDays(1).atStartOfDay(zone).toInstant(),
-            allDay = true,
-            allDayStart = day,
-            allDayEndExcl = day.plusDays(1),
-            zone = zone,
-        )
+        val allDaySingle = DateRange(day, day.plusDays(1))
         assertEquals("全天", EventText.shortRange(allDaySingle, day, zone))
 
-        val allDayMulti = Occurrence(
-            start = day.atStartOfDay(zone).toInstant(),
-            end = day.plusDays(3).atStartOfDay(zone).toInstant(),
-            allDay = true,
-            allDayStart = day,
-            allDayEndExcl = day.plusDays(3),
-            zone = zone,
-        )
+        val allDayMulti = DateRange(day, day.plusDays(3))
         assertEquals("全天 · 至11月30日", EventText.shortRange(allDayMulti, day, zone))
     }
 

@@ -1,183 +1,196 @@
 package cn.vectory.calwidget.reminder
 
 import android.Manifest
+import android.annotation.SuppressLint
+import android.app.AlarmManager
+import android.app.NotificationManager
 import android.app.PendingIntent
-import android.util.Log
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import androidx.core.net.toUri
+import android.net.Uri
+import android.util.Log
+import android.widget.Toast
 import androidx.core.app.NotificationChannelCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import cn.vectory.calwidget.R
-import cn.vectory.calwidget.core.ical.EventSchedule
-import cn.vectory.calwidget.core.ical.DefaultRecurrenceExpander
-import cn.vectory.calwidget.core.ical.Occurrence
+import cn.vectory.calwidget.core.domain.AlarmIdCodec
 import cn.vectory.calwidget.core.model.ReminderOptions
+import cn.vectory.calwidget.core.series.DateRange
+import cn.vectory.calwidget.core.series.DefaultOccurrenceIdCodec
+import cn.vectory.calwidget.core.series.InstantRange
+import cn.vectory.calwidget.core.storage.LegacyOccurrenceRef
+import cn.vectory.calwidget.core.storage.Snooze
 import cn.vectory.calwidget.di.AppGraph
 import cn.vectory.calwidget.ui.common.CalendarColors
+import cn.vectory.calwidget.ui.common.EventText
 import cn.vectory.calwidget.widget.WidgetEventDetailActivity
-import dagger.hilt.android.AndroidEntryPoint
-import dagger.hilt.android.EntryPointAccessors
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
+import cn.vectory.calwidget.widget.legacyOccurrenceRef
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
-import java.time.Duration
 import java.time.Instant
 import java.time.ZoneId
 
-/**
- * 链式提醒触发：发高优先级通知（操作「10 分钟后再提醒」；点击 → 查看模式卡片），记录已触发，续注册下一次。
- * 「稍后提醒」为本地闹钟（不写入 VALARM）：通知按钮 → [ACTION_SNOOZE] 设一次性闹钟 → 到点 [ACTION_SNOOZE_FIRE] 再通知。
- */
-@AndroidEntryPoint
 class ReminderReceiver : BroadcastReceiver() {
     companion object {
         const val ACTION_FIRE = "cn.vectory.calwidget.action.REMINDER_FIRE"
         const val ACTION_SNOOZE = "cn.vectory.calwidget.action.REMINDER_SNOOZE"
         const val ACTION_SNOOZE_FIRE = "cn.vectory.calwidget.action.REMINDER_SNOOZE_FIRE"
-        const val EXTRA_KEY = "key"
-        const val EXTRA_EVENT_ID = "eventId"
-        const val EXTRA_OCCURRENCE_START = "occurrenceStart"
-        const val EXTRA_MINUTES = "minutes"
         const val CHANNEL_ID = "reminders"
-        private const val TAG = "ReminderReceiver"
-        private const val REQ_SNOOZE_FIRE = 7311
-        private const val REQ_SNOOZE_BUTTON = 7312
-        private const val REQ_CONTENT = 7313
+        internal const val EXTRA_APPOINTMENT = "appointment"
+        internal const val EXTRA_SNOOZE_DUE_MS = "snoozeDueMs"
+        internal const val EXTRA_REFRESH = "refresh"
     }
-
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     override fun onReceive(context: Context, intent: Intent) {
-        val ctx = context.applicationContext
-        val eventId = intent.getStringExtra(EXTRA_EVENT_ID) ?: return
-        val occ = intent.getLongExtra(EXTRA_OCCURRENCE_START, -1L).takeIf { it >= 0 }?.let(Instant::ofEpochMilli)
-        Log.i(TAG, "收到提醒广播 action=${intent.action} event=$eventId occ=$occ")
-        when (intent.action) {
-            ACTION_FIRE, ACTION_SNOOZE_FIRE -> {
-                val key = intent.getStringExtra(EXTRA_KEY)
-                val minutes = intent.getIntExtra(EXTRA_MINUTES, Int.MIN_VALUE).takeIf { it != Int.MIN_VALUE }
-                val pending = goAsync()
-                scope.launch {
-                    try {
-                        if (intent.action == ACTION_FIRE && key != null) {
-                            val fired = EntryPointAccessors.fromApplication(ctx, ReminderEntryPoint::class.java).firedReminders()
-                            runCatching { fired.markFired(key) }
-                        }
-                        runCatching { notify(ctx, eventId, occ, key, minutes) }
-                            .onFailure { Log.w(TAG, "提醒通知失败: ${it.message}", it) }
-                        runCatching { ReminderScheduler.rescheduleNow(ctx) }
-                            .onFailure { Log.w(TAG, "重新调度提醒失败: ${it.message}", it) }
-                    } finally {
-                        pending.finish()
-                    }
-                }
-            }
-            ACTION_SNOOZE -> {
-                scheduleSnooze(ctx, eventId, occ)
-                // 同一事件实例只保留一条通知（稍后提醒与准时提醒共用 id）
-                NotificationManagerCompat.from(ctx).cancel(notificationId("$eventId|${occ?.toEpochMilli()}"))
+        val action = intent.reminderAction() ?: return
+        val pending = goAsync()
+        ReminderScheduler.scope.launch {
+            try {
+                ReminderScheduler.receive(context.applicationContext, intent.toReminderRequest(action))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("CalWidget", "处理提醒广播失败", e)
+            } finally {
+                pending.finish()
             }
         }
     }
+}
 
-    /** 仅本地闹钟，不改变已触发记录。 */
-    fun scheduleSnooze(ctx: Context, eventId: String, occ: Instant?) {
-        val at = System.currentTimeMillis() + Duration.ofMinutes(ReminderOptions.SNOOZE_MINUTES.toLong()).toMillis()
-        val pi = PendingIntent.getBroadcast(
-            ctx, REQ_SNOOZE_FIRE,
-            Intent(ctx, ReminderReceiver::class.java).setAction(ACTION_SNOOZE_FIRE)
-                .setData("calwidget://snooze-fire/$eventId/${occ?.toEpochMilli()}".toUri())
-                .putExtra(EXTRA_EVENT_ID, eventId)
-                .apply { occ?.let { putExtra(EXTRA_OCCURRENCE_START, it.toEpochMilli()) } },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        ReminderScheduler.scheduleExactOrBestEffort(ctx, at, pi)
+internal fun Intent.reminderAction(): ReminderAction? = when (action) {
+    ReminderReceiver.ACTION_FIRE -> ReminderAction.FIRE
+    ReminderReceiver.ACTION_SNOOZE -> ReminderAction.SNOOZE
+    ReminderReceiver.ACTION_SNOOZE_FIRE -> ReminderAction.SNOOZE_FIRE
+    else -> null
+}
+
+internal fun Intent.toReminderRequest(action: ReminderAction): ReminderRequest? {
+    if (getBooleanExtra(ReminderReceiver.EXTRA_REFRESH, false)) return null
+    if (hasExtra(ReminderReceiver.EXTRA_APPOINTMENT)) {
+        val appointment = getStringExtra(ReminderReceiver.EXTRA_APPOINTMENT)?.let(AlarmAppointment::decode) ?: return null
+        val due = if (action == ReminderAction.SNOOZE_FIRE && hasExtra(ReminderReceiver.EXTRA_SNOOZE_DUE_MS)) {
+            @Suppress("DEPRECATION")
+            (extras?.get(ReminderReceiver.EXTRA_SNOOZE_DUE_MS) as? Long) ?: return null
+        } else null
+        if (action == ReminderAction.SNOOZE_FIRE && due == null) return null
+        return ReminderRequest.Current(action, appointment, due)
     }
+    val ref = legacyOccurrenceRef() ?: return null
+    return ReminderRequest.Legacy(action, ref, getStringExtra("key"),
+        getIntExtra("minutes", Int.MIN_VALUE).takeUnless { it == Int.MIN_VALUE }, dataString)
+}
 
-    private suspend fun notify(ctx: Context, eventId: String, occ: Instant?, key: String?, minutes: Int?) {
-        val event = runCatching { AppGraph.events.get(eventId) }.onFailure { Log.w(TAG, "读取事件失败: ${it.message}", it) }.getOrNull() ?: run { Log.i(TAG, "事件不存在，跳过通知"); return }
-        if (event.deletedAtMs != null) return
-        val calendar = runCatching { AppGraph.calendars.get(event.calendarId) }.getOrNull()
-        if (calendar?.isVisible == false) return
-        val ep = EntryPointAccessors.fromApplication(ctx, ReminderEntryPoint::class.java)
-        val zone = ZoneId.systemDefault()
-        val occurrence = occ?.let { o -> resolveOccurrence(ep.icsEditor(), event, o, zone) }
-        val title = event.summary.ifBlank { "(无标题)" }
-        val start = occurrence?.start ?: occ ?: Instant.ofEpochMilli(event.startEpochMs)
-        val body = buildString {
-            append(whenText(start, zone))
-            occurrence?.takeIf { it.end > start }?.let { append(" – ").append(whenText(it.end, zone)) }
-            event.location?.takeIf { it.isNotBlank() }?.let { append(" · ").append(it) }
-        }
-        if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-            Log.i(TAG, "缺少通知权限，跳过通知"); return
-        }
-        val nm = NotificationManagerCompat.from(ctx)
-        nm.createNotificationChannel(
-            NotificationChannelCompat.Builder(CHANNEL_ID, NotificationManagerCompat.IMPORTANCE_HIGH)
-                .setName(ctx.getString(R.string.notification_channel_reminders))
-                .setDescription("日程开始前提醒")
+private const val REQ_SNOOZE_FIRE = 7311
+private const val REQ_SNOOZE_BUTTON = 7312
+private const val REQ_CONTENT = 7313
+private const val NOTICE_ID = 7300
+
+internal fun snoozeButton(context: Context, appointment: AlarmAppointment): PendingIntent = PendingIntent.getBroadcast(
+    context, REQ_SNOOZE_BUTTON,
+    alarmIntent(context, ReminderReceiver.ACTION_SNOOZE, appointment),
+    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+)
+
+private fun alarmIntent(context: Context, action: String, appointment: AlarmAppointment, dueMs: Long? = null): Intent =
+    Intent(context, ReminderReceiver::class.java).setAction(action)
+        .setData(Uri.Builder().scheme("calwidget").authority("alarm-v1").appendPath(appointment.alarmKey)
+            .appendPath(appointment.expectedAt.epochSecond.toString()).apply { dueMs?.let { appendPath(it.toString()) } }.build())
+        .putExtra(ReminderReceiver.EXTRA_APPOINTMENT, appointment.firedKey)
+        .apply { dueMs?.let { putExtra(ReminderReceiver.EXTRA_SNOOZE_DUE_MS, it) } }
+
+internal class AndroidReminderOutput(private val context: Context) : ReminderOutput {
+    private val notifications = NotificationManagerCompat.from(context)
+
+    @SuppressLint("MissingPermission")
+    override fun post(notice: ReminderNotice, zone: ZoneId): Boolean {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED ||
+            !notifications.areNotificationsEnabled()) return false
+        val occurrence = notice.occurrence
+        val span = occurrence.span
+        val body = listOfNotNull(EventText.rangeText(span, zone), occurrence.effective.location?.takeIf { it.isNotBlank() }).joinToString(" · ")
+        notifications.createNotificationChannel(
+            NotificationChannelCompat.Builder(ReminderReceiver.CHANNEL_ID, NotificationManagerCompat.IMPORTANCE_HIGH)
+                .setName(context.getString(R.string.notification_channel_reminders))
+                .setDescription("日程提醒")
                 .build(),
         )
-        val contentIntent = PendingIntent.getActivity(
-            ctx, REQ_CONTENT,
-            Intent(ctx, WidgetEventDetailActivity::class.java)
-                .putExtra(WidgetEventDetailActivity.EXTRA_EVENT_ID, eventId)
-                .apply { occ?.let { putExtra(WidgetEventDetailActivity.EXTRA_OCCURRENCE_START, it.toEpochMilli()) } }
-                .putExtra(WidgetEventDetailActivity.EXTRA_FROM_NOTIFICATION, true)
-                .setData("calwidget://detail/$eventId/${occ?.toEpochMilli()}".toUri())
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS),
+        val intent = PendingIntent.getActivity(
+            context, REQ_CONTENT, WidgetEventDetailActivity.contentIntent(context, occurrence.id),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val snoozeIntent = PendingIntent.getBroadcast(
-            ctx, REQ_SNOOZE_BUTTON,
-            Intent(ctx, ReminderReceiver::class.java).setAction(ACTION_SNOOZE)
-                .setData("calwidget://snooze/$eventId/${occ?.toEpochMilli()}".toUri())
-                .putExtra(EXTRA_EVENT_ID, eventId)
-                .apply { occ?.let { putExtra(EXTRA_OCCURRENCE_START, it.toEpochMilli()) } },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        val id = notificationId("$eventId|${occ?.toEpochMilli()}")
-        val color = calendar?.let { CalendarColors.parseArgb(it.effectiveColor) } ?: CalendarColors.DEFAULT_ARGB
-        val notification = NotificationCompat.Builder(ctx, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(context, ReminderReceiver.CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification_reminder)
-            .setColor(color.toInt())
-            .setContentTitle(title)
+            .setColor(CalendarColors.parseArgb(notice.calendar.effectiveColor).toInt())
+            .setContentTitle(occurrence.effective.summary.ifBlank { "(无标题)" })
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setCategory(NotificationCompat.CATEGORY_EVENT)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
-            .setWhen(start.toEpochMilli())
-            .setContentIntent(contentIntent)
-            .addAction(0, "${ReminderOptions.SNOOZE_MINUTES} 分钟后再提醒", snoozeIntent)
-            .build()
-        runCatching { nm.notify(id, notification) }
-    }
-
-    private fun resolveOccurrence(icsEditor: cn.vectory.calwidget.core.ical.IcsEditor, event: cn.vectory.calwidget.core.model.Event, start: Instant, zone: ZoneId): Occurrence? {
-        val schedule = EventSchedule(icsEditor, DefaultRecurrenceExpander())
-        val list = schedule.occurrences(listOf(event), start.minus(Duration.ofDays(2)), start.plus(Duration.ofDays(2)), zone)
-        return list.firstOrNull { s -> if (s.occurrence.allDay) s.occurrence.allDayStart?.atStartOfDay(zone)?.toInstant() == start else s.occurrence.start == start }?.occurrence
-    }
-
-    private fun notificationId(s: String): Int = (7300 + (s.hashCode() and 0x3FFFFF)) and 0x7FFFFFF
-
-    private fun whenText(instant: Instant, zone: ZoneId): String {
-        val z = instant.atZone(zone)
-        val today = java.time.LocalDate.now(zone)
-        val d = z.toLocalDate()
-        val day = when (d) {
-            today -> "今天"
-            today.plusDays(1) -> "明天"
-            else -> "${d.monthValue}月${d.dayOfMonth}日"
+            .setContentIntent(intent)
+        when (span) {
+            is DateRange -> builder.setShowWhen(false)
+            is InstantRange -> builder.setWhen(span.start.toEpochMilli())
         }
-        return "$day %02d:%02d".format(z.hour, z.minute)
+        notice.snooze?.let { builder.addAction(0, "${ReminderOptions.SNOOZE_MINUTES} 分钟后再提醒", snoozeButton(context, it)) }
+        notifications.notify(notice.tag, NOTICE_ID, builder.build())
+        return true
     }
+
+    override fun schedule(row: Snooze, at: Instant) {
+        val intent = snoozeFireIntent(row) ?: return
+        val pending = PendingIntent.getBroadcast(context, REQ_SNOOZE_FIRE, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        ReminderScheduler.scheduleExactOrBestEffort(context, at.toEpochMilli(), pending)
+    }
+
+    override fun cancel(row: Snooze) {
+        val intent = snoozeFireIntent(row) ?: return
+        val pending = PendingIntent.getBroadcast(context, REQ_SNOOZE_FIRE, intent,
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE) ?: return
+        context.getSystemService(AlarmManager::class.java)?.cancel(pending)
+        pending.cancel()
+    }
+
+    private fun snoozeFireIntent(row: Snooze): Intent? = AlarmIdCodec.decode(row.alarmKey)?.let {
+        alarmIntent(context, ReminderReceiver.ACTION_SNOOZE_FIRE, AlarmAppointment(it, Instant.ofEpochSecond(row.expectedAtS)), row.dueAtMs)
+    }
+
+    override fun cancelNotice(tag: String) = notifications.cancel(tag, NOTICE_ID)
+
+    override fun cancelLegacyNotice(ref: LegacyOccurrenceRef) {
+        val timed = "${ref.eventId}|${ref.occurrenceStartMs}"
+        val tagged = ref.allDayEpochDay?.let { "${ref.eventId}|day:$it" } ?: timed
+        notifications.cancel(tagged, legacyNotificationId(tagged))
+        if (ref.allDayEpochDay == null || ref.occurrenceStartMs != null) notifications.cancel(legacyNotificationId(timed))
+    }
+
+    override fun legacyNeedsNewNotice() {
+        androidx.core.os.HandlerCompat.createAsync(android.os.Looper.getMainLooper()).post {
+            Toast.makeText(context, "此日程包含多条提醒，请使用新版通知", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun cancelCalendarNotices(calendarId: String) {
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        for (notice in manager.activeNotifications) {
+            val tag = notice.tag ?: continue
+            val key = AlarmIdCodec.decode(tag)?.occurrenceId?.seriesKey
+                ?: tag.takeIf { it.startsWith("legacy-snooze-fire.") }
+                    ?.removePrefix("legacy-snooze-fire.")?.let(DefaultOccurrenceIdCodec::decode)?.seriesKey
+            val ownerCalendar = key?.calendarId ?: tag.let {
+                val split = it.lastIndexOf('|')
+                if (split < 0 || legacyNotificationId(it) != notice.id) null
+                else AppGraph.events.get(it.substring(0, split))?.calendarId
+            }
+            if (ownerCalendar == calendarId) notifications.cancel(tag, notice.id)
+        }
+    }
+
+    private fun legacyNotificationId(tag: String): Int = (7300 + (tag.hashCode() and 0x3FFFFF)) and 0x7FFFFFF
 }

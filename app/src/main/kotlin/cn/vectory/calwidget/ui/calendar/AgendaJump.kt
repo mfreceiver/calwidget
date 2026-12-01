@@ -1,7 +1,7 @@
 package cn.vectory.calwidget.ui.calendar
 
 import cn.vectory.calwidget.core.domain.DateWindow
-import cn.vectory.calwidget.core.ical.EventSchedule
+import cn.vectory.calwidget.core.storage.AgendaRead
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.StateFlow
@@ -27,9 +27,9 @@ internal class PreparedAgendaJump(
     val request: AgendaJumpRequest,
     val pager: PagerIdentity,
     val revision: AgendaDataRevision,
-    val visibleIds: List<String>,
     val window: DateWindow,
-    val items: List<EventSchedule.Scheduled>,
+    val read: AgendaRead,
+    val zone: ZoneId,
 )
 
 /** 在主线程核对请求与数据代次，查询由调用方切到 IO。准备过程只读当前页面。 */
@@ -38,8 +38,8 @@ internal class AgendaJumpPreparation(
     private val revision: () -> AgendaDataRevision,
     private val loadedRevision: () -> AgendaDataRevision?,
     private val awaitReload: suspend () -> Unit,
-    private val query: suspend (DateWindow, List<String>) -> List<EventSchedule.Scheduled>,
-    private val zone: ZoneId,
+    private val query: suspend (DateWindow, ZoneId) -> AgendaRead,
+    private val zoneProvider: () -> ZoneId,
 ) {
     private var active: AgendaJumpRequest? = null
 
@@ -55,22 +55,22 @@ internal class AgendaJumpPreparation(
                 continue
             }
             val version = revision()
-            val visibleIds = current.visibleCalendars.map { it.id }
             val destination = current.jumpToDate(request.date)
             val window = DateWindow(destination.agendaStart, destination.agendaEnd)
-            val reuse = window.start == current.windowStart && window.end == current.windowEnd && loadedRevision() == version
-            val items = try {
-                if (reuse) current.items else query(window, visibleIds)
+            val zone = zoneProvider()
+            val reuse = current.zone == zone && window.start == current.windowStart && window.end == current.windowEnd && loadedRevision() == version
+            val read = try {
+                if (reuse) current.read else query(window, zone)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                // 查询期间原页仍可读。若查询已经过期，继续按最新窗口及日历配置准备。
-                if (!isCurrent(request, pager, version, visibleIds)) continue
+                // 查询期间原页仍可读。若查询已经过期，继续按最新窗口准备。
+                if (!isCurrent(request, pager, version)) continue
                 return null
             }
             coroutineContext.ensureActive()
-            if (isCurrent(request, pager, version, visibleIds)) {
-                return PreparedAgendaJump(request, pager, version, visibleIds, window, items)
+            if (zoneProvider() == zone && isCurrent(request, pager, version)) {
+                return PreparedAgendaJump(request, pager, version, window, read, zone)
             }
         }
         return null
@@ -78,17 +78,18 @@ internal class AgendaJumpPreparation(
 
     /** 调用方同步发布整个结果，保留准备期间更新的其他 UI 字段。 */
     fun commit(prepared: PreparedAgendaJump): CalendarUiState? {
-        if (!isCurrent(prepared.request, prepared.pager, prepared.revision, prepared.visibleIds)) return null
+        if (zoneProvider() != prepared.zone || !isCurrent(prepared.request, prepared.pager, prepared.revision)) return null
         val destination = state.value.jumpToDate(prepared.request.date)
         val window = prepared.window
         if (destination.agendaStart != window.start || destination.agendaEnd != window.end) return null
         finish(prepared.request)
         return destination.copy(
-            items = prepared.items,
+            read = prepared.read,
+            zone = prepared.zone,
             windowStart = window.start,
             windowEnd = window.end,
             loading = false,
-        ).agendaProbed(prepared.items, zone)
+        ).agendaProbed()
     }
 
     fun finish(request: AgendaJumpRequest) {
@@ -102,11 +103,10 @@ internal class AgendaJumpPreparation(
         request: AgendaJumpRequest,
         pager: PagerIdentity,
         version: AgendaDataRevision,
-        visibleIds: List<String>,
     ): Boolean {
         val current = state.value
         return active === request && isAtDeparture(current, pager, request) && !current.loading &&
-            revision() == version && current.visibleCalendars.map { it.id } == visibleIds
+            revision() == version
     }
 }
 

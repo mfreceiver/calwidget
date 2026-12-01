@@ -108,7 +108,7 @@ class AndroidSqlDatabase private constructor(
         override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = migrateInFrameworkTransaction(db)
 
         override fun onDowngrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-            // 高于应用支持的版本：拒绝降级改写，保持文件原样并由打开方提示（SchemaMigrator 亦会 fail-loud）
+            throw IllegalStateException("数据库版本 $oldVersion 高于应用支持的 $newVersion")
         }
 
         /** 框架已包在事务内：用「不再开事务」的适配视图执行 core 的迁移链（含 PRAGMA user_version）。 */

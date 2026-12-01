@@ -8,6 +8,10 @@ import cn.vectory.calwidget.core.ical.IcsEditor
 import cn.vectory.calwidget.core.storage.AccountRepository
 import cn.vectory.calwidget.core.storage.CalendarRepository
 import cn.vectory.calwidget.core.storage.EventRepository
+import cn.vectory.calwidget.core.storage.DefaultSeriesRepository
+import cn.vectory.calwidget.core.storage.DefaultSnoozeRepository
+import cn.vectory.calwidget.core.storage.SeriesRepository
+import cn.vectory.calwidget.core.storage.SnoozeRepository
 import cn.vectory.calwidget.core.storage.FiredReminderRepository
 import cn.vectory.calwidget.core.storage.OutboxRepository
 import cn.vectory.calwidget.core.storage.SqlDatabase
@@ -80,7 +84,7 @@ object AppModule {
     @Provides
     @Singleton
     fun provideCalendarDiscovery(okHttpClient: OkHttpClient): CalendarDiscovery =
-        CalendarDiscoveryFactory.create({ creds -> CalDavClientFactory.create(creds, okHttpClient) }, ZoneId.systemDefault())
+        CalendarDiscoveryFactory.create { creds -> CalDavClientFactory.create(creds, okHttpClient) }
 
     @Provides
     @Singleton
@@ -97,7 +101,16 @@ object AppModule {
     @Provides
     @Singleton
     fun provideEventRepository(db: SqlDatabase, icsEditor: IcsEditor, outbox: OutboxRepository): EventRepository =
-        EventRepository(db, icsEditor, ZoneId.systemDefault(), { System.currentTimeMillis() }, { UUID.randomUUID().toString() }, outbox)
+        EventRepository(db, icsEditor, clock = System::currentTimeMillis, ids = { UUID.randomUUID().toString() },
+            outbox = outbox, zoneProvider = ZoneId::systemDefault)
+
+    @Provides
+    @Singleton
+    fun provideSeriesRepository(db: SqlDatabase): SeriesRepository = DefaultSeriesRepository(db)
+
+    @Provides
+    @Singleton
+    fun provideSnoozeRepository(db: SqlDatabase): SnoozeRepository = DefaultSnoozeRepository(db)
 
     @Provides
     @Singleton

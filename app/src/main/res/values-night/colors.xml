@@ -2,4 +2,11 @@
 <resources>
     <color name="window_background">#0F131A</color>
     <color name="widget_background">#151A24</color>
+    <color name="widget_text_primary">#E5EAF3</color>
+    <color name="widget_text_secondary">#AAB4C8</color>
+    <color name="widget_accent">#A9C5FF</color>
+    <color name="widget_badge_bg">#252D3D</color>
+    <color name="widget_badge_text">#C2CCE0</color>
+    <color name="widget_today_badge_bg">#1E3259</color>
+    <color name="widget_conflict">#FF6B60</color>
 </resources>
