@@ -42,6 +42,8 @@ data class ParsedVEvent(
     val alarms: List<ParsedValarm>,
     val sequence: Int?,
     val status: String?,
+    /** 原文含 DTEND，即使该结束值无法解析。 */
+    val hasExplicitEnd: Boolean = dtEnd != null,
     /** 解码后的 SUMMARY 等文本已反转义；`X-` 扩展属性不在语义视图内。 */
 ) {
     val hasDuration: Boolean get() = duration != null

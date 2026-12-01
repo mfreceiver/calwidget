@@ -18,12 +18,15 @@ import java.time.ZoneOffset
  */
 class DefaultTimezoneResolver : TimezoneResolver {
 
-    override fun resolve(tzid: String, vtimezoneIcs: String?, systemZone: ZoneId): ZoneId {
+    override fun resolve(tzid: String, vtimezoneIcs: String?, systemZone: ZoneId): ZoneId =
+        resolveKnown(tzid) ?: resolveDeclaration(vtimezoneIcs) ?: systemZone
+
+    internal fun resolveKnown(tzid: String): ZoneId? {
         val text = tzid.trim().trimStart('/')
-        if (text.isEmpty()) return vtimezoneZone(vtimezoneIcs) ?: systemZone
+        if (text.isEmpty()) return null
 
         legacyZone(text)?.let { return it }
-        OFFSET_PATTERN.matchEntire(text)?.let { return it.toZone() ?: systemZone }
+        OFFSET_PATTERN.matchEntire(text)?.let { return it.toZone() }
         ofZone(text)?.let { return it }
 
         if ('/' in text) {
@@ -34,10 +37,12 @@ class DefaultTimezoneResolver : TimezoneResolver {
                 ofZone(candidate)?.let { return it }
             }
         }
-        return vtimezoneZone(vtimezoneIcs) ?: systemZone
+        return null
     }
 
     companion object {
+        internal val builtin = DefaultTimezoneResolver()
+        internal val utc: ZoneId = ZoneId.of("UTC")
         private val OFFSET_PATTERN =
             Regex("^(?:GMT|UTC)([+-])(\\d{1,2})(?::?(\\d{2}))?(?::(\\d{2}))?$", RegexOption.IGNORE_CASE)
 
@@ -191,7 +196,7 @@ class DefaultTimezoneResolver : TimezoneResolver {
             }
         }
 
-        private fun vtimezoneZone(vtimezoneIcs: String?): ZoneId? {
+        internal fun resolveDeclaration(vtimezoneIcs: String?): ZoneId? {
             if (vtimezoneIcs.isNullOrBlank()) return null
             val doc = try {
                 IcsDocument.parse(vtimezoneIcs)
@@ -199,17 +204,25 @@ class DefaultTimezoneResolver : TimezoneResolver {
                 return null
             }
             val zone = doc.findComponents("VTIMEZONE").firstOrNull() ?: doc.root.children.firstOrNull() ?: return null
-            val subComponents = zone.children
+            if (!zone.hasMatchingEnd()) return null
+            val subComponents = zone.children.filter {
+                IcsText.nameEquals(it.name, "STANDARD") || IcsText.nameEquals(it.name, "DAYLIGHT")
+            }
             val candidate = subComponents.firstOrNull { it.prop("DTSTART") == null }
                 ?: subComponents.firstOrNull { IcsText.nameEquals(it.name, "STANDARD") }
                 ?: subComponents.firstOrNull()
-            val offsetText = candidate?.prop("TZOFFSETTO")?.value ?: zone.prop("TZOFFSETTO")?.value ?: return null
+            if (candidate != null && !candidate.hasMatchingEnd()) return null
+            val offsets = (candidate?.props("TZOFFSETTO")?.takeIf { it.isNotEmpty() } ?: zone.props("TZOFFSETTO"))
+                .map { it.value.trim() }.distinct()
+            val offsetText = offsets.singleOrNull() ?: return null
             return try {
-                ZoneId.ofOffset("GMT", ZoneOffset.of(offsetText.trim()))
+                ZoneId.ofOffset("GMT", ZoneOffset.of(offsetText))
             } catch (e: DateTimeException) {
                 null
             }
         }
+
+        private fun IcsNode.hasMatchingEnd(): Boolean = hasEnd && IcsText.nameEquals(name, lines[end].value)
 
         /** 是否为 UTC（固定 0 偏移，含 `Etc/UTC`、`GMT`、`Z`、`UCT` 等）。 */
         fun isUtc(zone: ZoneId): Boolean = try {

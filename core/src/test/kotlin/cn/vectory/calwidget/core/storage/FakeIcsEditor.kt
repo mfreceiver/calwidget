@@ -14,6 +14,7 @@ import cn.vectory.calwidget.core.model.ReminderSpec
 import cn.vectory.calwidget.core.model.RruleEdit
 import java.time.Duration
 import java.time.Instant
+import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
@@ -157,10 +158,10 @@ class FakeIcsEditor : IcsEditor {
         return render(others + mainV, now)
     }
 
-    override fun addExdate(ics: String, uid: String?, occurrenceStart: Instant, systemZone: ZoneId): String {
+    override fun addExdate(ics: String, uid: String?, occurrenceStart: Instant, systemZone: ZoneId, allDayDate: LocalDate?): String {
         val main = main(ics, uid)
         val value = if (main.dtStart.isDateOnly) {
-            DateTimeFormatter.ofPattern("yyyyMMdd").format(occurrenceStart.atZone(systemZone).toLocalDate())
+            DateTimeFormatter.ofPattern("yyyyMMdd").format(allDayDate ?: occurrenceStart.atZone(systemZone).toLocalDate())
         } else {
             DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'").format(occurrenceStart.atZone(ZoneId.of("UTC")))
         }

@@ -4,6 +4,9 @@ import cn.vectory.calwidget.core.model.Event
 import cn.vectory.calwidget.core.model.OutboxEntry
 import cn.vectory.calwidget.core.model.OutboxOpKind
 import cn.vectory.calwidget.core.model.SyncStatus
+import cn.vectory.calwidget.core.sync.SeriesRemovalBlock
+import java.time.ZoneId
+import java.util.PriorityQueue
 
 /** 一次新的本地操作意图（尚未与 outbox 既有条目合并）。 */
 sealed interface NewOp {
@@ -29,10 +32,77 @@ class OutboxRepository(
     private val clock: () -> Long = System::currentTimeMillis,
 ) {
 
-    /** 到期待推送条目（按入队时间）。 */
+    private val removalGuards = SeriesRemovalGuards()
+
+    /** 到期待推送条目。写入优先；同级按原入队时间。 */
     fun listDue(nowMs: Long): List<OutboxEntry> = db.transaction { tx ->
-        tx.query("$SELECT_OUTBOX WHERE next_attempt_at_ms IS NULL OR next_attempt_at_ms <= ? ORDER BY created_at_ms, id", nowMs) { it.toOutboxEntry() }
+        tx.query("$SELECT_OUTBOX WHERE next_attempt_at_ms IS NULL OR next_attempt_at_ms <= ? ORDER BY op_kind = 'DELETE', created_at_ms, id", nowMs) { it.toOutboxEntry() }
     }
+
+    internal fun pushOrder(entries: List<OutboxEntry>): List<OutboxEntry> = db.transaction { tx ->
+        if (entries.isEmpty()) return@transaction entries
+        val weights = entries.associate { entry ->
+            entry.eventId to when {
+                entry.opKind != OutboxOpKind.DELETE -> 0
+                tx.selectEventById(entry.eventId)?.let(removalGuards::isMasterResource) == true -> 1
+                else -> 2
+            }
+        }
+        val priority = compareBy<OutboxEntry>({ weights.getValue(it.eventId) }, { it.createdAtMs }, { it.id })
+        val byEvent = entries.associateBy { it.eventId }
+        val dependents = mutableMapOf<String, MutableList<OutboxEntry>>()
+        val remaining = mutableMapOf<String, Int>()
+        val edges = tx.query("SELECT DISTINCT event_id, master_event_id FROM series_removal_guards") {
+            it.string(0) to it.string(1)
+        }
+        for ((eventId, masterId) in edges) {
+            val entry = byEvent[eventId] ?: continue
+            if (masterId == eventId || masterId !in byEvent) continue
+            dependents.getOrPut(masterId) { mutableListOf() } += entry
+            remaining[eventId] = (remaining[eventId] ?: 0) + 1
+        }
+        val ready = PriorityQueue(priority)
+        ready.addAll(entries.filter { it.eventId !in remaining })
+        val ordered = mutableListOf<OutboxEntry>()
+        while (ready.isNotEmpty()) {
+            val entry = ready.remove()
+            ordered += entry
+            for (dependent in dependents[entry.eventId].orEmpty()) {
+                val count = remaining.getValue(dependent.eventId) - 1
+                remaining[dependent.eventId] = count
+                if (count == 0) ready += dependent
+            }
+        }
+        // 循环依赖仍交给发送前的重验记录阻塞原因。
+        ordered + entries.filter { (remaining[it.eventId] ?: 0) > 0 }.sortedWith(priority)
+    }
+
+    internal fun pushReadiness(entry: OutboxEntry, event: Event, zone: ZoneId): PushReadiness = db.transaction { tx ->
+        if (tx.selectOutbox(entry.eventId) != entry || tx.selectEventById(entry.eventId) != event) {
+            return@transaction PushReadiness.Stale
+        }
+        removalGuards.readiness(tx, entry, event, zone)
+    }
+
+    internal fun recordBlocked(entry: OutboxEntry, reason: String) {
+        db.transaction { tx ->
+            if (tx.selectOutbox(entry.eventId) == entry) {
+                tx.exec("UPDATE sync_outbox SET last_error = ? WHERE event_id = ?", reason, entry.eventId)
+            }
+        }
+    }
+
+    /** 保存可能已提交的 PUT，供响应丢失、进程重启及并发删除时按原文/路径对账。 */
+    internal fun beginPut(entry: OutboxEntry, event: Event, href: String): PutSubmission? = db.transaction { tx ->
+        if (tx.selectOutbox(entry.eventId) != entry || tx.selectEventById(entry.eventId) != event) return@transaction null
+        tx.exec(
+            "INSERT OR IGNORE INTO sync_put_submissions (event_id, href, icalendar_data, event_version) VALUES (?, ?, ?, ?)",
+            event.id, href, event.icalendarData, event.updatedAtMs,
+        )
+        tx.selectPutSubmission(event.id)
+    }
+
+    internal fun putSubmission(eventId: String): PutSubmission? = db.transaction { it.selectPutSubmission(eventId) }
 
     fun listAll(): List<OutboxEntry> = db.transaction { tx ->
         tx.query("$SELECT_OUTBOX ORDER BY created_at_ms, id") { it.toOutboxEntry() }
@@ -224,4 +294,22 @@ internal fun SqlTx.writeOutbox(entry: OutboxEntry) {
         entry.eventId, entry.opKind.storageKey, entry.targetCalendarId, entry.targetHref, entry.oldCalendarId,
         entry.oldRemoteHref, entry.oldEtag, entry.attemptCount, entry.lastError, entry.nextAttemptAtMs, entry.createdAtMs,
     )
+}
+
+
+internal sealed interface PushReadiness {
+    data object Stale : PushReadiness
+    data class Blocked(val detail: SeriesRemovalBlock) : PushReadiness
+    data class Ready(val remoteMasters: List<RemoteMasterCheck>) : PushReadiness
+}
+
+internal data class PutSubmission(val href: String, val ics: String, val eventVersion: Long)
+
+internal fun SqlTx.selectPutSubmission(eventId: String): PutSubmission? =
+    query("SELECT href, icalendar_data, event_version FROM sync_put_submissions WHERE event_id = ?", eventId) {
+        PutSubmission(it.string(0), it.string(1), it.long(2))
+    }.singleOrNull()
+
+internal fun SqlTx.clearPutSubmission(eventId: String) {
+    exec("DELETE FROM sync_put_submissions WHERE event_id = ?", eventId)
 }

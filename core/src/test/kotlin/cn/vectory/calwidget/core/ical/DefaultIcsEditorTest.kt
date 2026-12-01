@@ -5,10 +5,13 @@ import cn.vectory.calwidget.core.model.EventTiming
 import cn.vectory.calwidget.core.model.RecurrencePreset
 import cn.vectory.calwidget.core.model.ReminderSpec
 import cn.vectory.calwidget.core.model.RruleEdit
+import cn.vectory.calwidget.core.series.RecurrenceSlot
+import cn.vectory.calwidget.core.storage.FakeIcsEditor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -17,6 +20,7 @@ import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalTime
+import java.time.ZoneId
 
 /** RecurrencePreset.Freq 嵌套在 data class 内，这里起个别名。 */
 private typealias Freq = RecurrencePreset.Freq
@@ -142,6 +146,44 @@ class DefaultIcsEditorTest : IcsTestBase() {
     }
 
     @Test
+    fun createFloatingTimedEventUsesExplicitWallTime() {
+        val draft = EventDraft("浮动", EventTiming.Timed(t0, t0.plusSeconds(3600), floating = true))
+        val inUtc = editor.create(draft, "u", now, utc)
+        val inBerlin = editor.create(draft, "u", now, berlin)
+        assertEquals("DTSTART:20260101T010000", line(inUtc, "DTSTART"))
+        assertEquals("DTEND:20260101T020000", line(inUtc, "DTEND"))
+        assertEquals("DTSTART:20260101T020000", line(inBerlin, "DTSTART"))
+        assertEquals("DTEND:20260101T030000", line(inBerlin, "DTEND"))
+    }
+
+    @Test
+    fun createAllDayReminderUsesExplicitZoneAcrossDstGap() {
+        val date = LocalDate.of(2026, 3, 8)
+        val draft = EventDraft(
+            "全天", EventTiming.AllDay(date, date.plusDays(1)),
+            reminders = listOf(ReminderSpec.AllDayAt(0, LocalTime.of(9, 0))),
+        )
+        val inUtc = editor.create(draft, "u", now, utc)
+        val inNewYork = editor.create(draft, "u", now, ZoneId.of("America/New_York"))
+        assertEquals("TRIGGER;RELATED=START:PT9H", line(inUtc, "TRIGGER"))
+        assertEquals("TRIGGER;RELATED=START:PT8H", line(inNewYork, "TRIGGER"))
+    }
+
+    @Test
+    fun oldFakeRejectsComponentWrites() {
+        val fake = FakeIcsEditor()
+        val source = richIcs()
+        val slot = RecurrenceSlot.ExactInstant(t0)
+        assertThrows(UnsupportedOperationException::class.java) {
+            fake.addExdate(source, masterIndex = 0, slot = slot, now = now, systemZone = utc)
+        }
+        assertThrows(UnsupportedOperationException::class.java) {
+            fake.removeComponents(source, indices = setOf(0), now = now, systemZone = utc)
+        }
+        assertTrue(fake.calls.isEmpty())
+    }
+
+    @Test
     fun createWritesRruleOnlyForPreset() {
         val timing = EventTiming.Timed(t0, t0.plusSeconds(3600))
         val preset = RecurrencePreset(Freq.WEEKLY, byDay = listOf(DayOfWeek.WEDNESDAY, DayOfWeek.MONDAY), count = 10)
@@ -256,7 +298,7 @@ class DefaultIcsEditorTest : IcsTestBase() {
         val windows = editor.index(ics("BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:a", "DTSTART;TZID=China Standard Time:20260101T090000", "END:VEVENT", "END:VCALENDAR"), "a", berlin)
         assertEquals(zoned.startEpochMs, windows.startEpochMs)
         assertEquals("Asia/Shanghai", windows.timezoneId)
-        assertEquals(windows.startEpochMs, windows.endEpochMs) // 无 DTEND/DURATION → 零时长
+        assertEquals(windows.startEpochMs + 1000, windows.endEpochMs) // 无 DTEND/DURATION → 1 秒
 
         val utcNamed = editor.index(ics("BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:a", "DTSTART;TZID=UTC:20260101T090000", "END:VEVENT", "END:VCALENDAR"), "a", berlin)
         assertNull(utcNamed.timezoneId)
@@ -523,6 +565,20 @@ class DefaultIcsEditorTest : IcsTestBase() {
     private val jan15 = Instant.parse("2026-01-15T01:00:00Z")
 
     @Test
+    fun addExdateUsesExplicitAllDayDate() {
+        // 跳时日的相邻日期会映射到同一毫秒；全天以显式民用日期写 EXDATE，而不是按 occurrenceStart 换算。
+        val out = editor.addExdate(
+            recurring("DTSTART;VALUE=DATE:20111229"),
+            "r",
+            Instant.parse("2011-12-30T10:00:00Z"),
+            ZoneId.of("Pacific/Apia"),
+            LocalDate.of(2011, 12, 30),
+        )
+        assertTrue(out.contains("EXDATE;VALUE=DATE:20111230"))
+        assertFalse(out.contains("EXDATE;VALUE=DATE:20111231"))
+    }
+
+    @Test
     fun addExdateMatchesStartValueType() {
         val tz = editor.addExdate(recurring("DTSTART;TZID=Asia/Shanghai:20260101T090000", "DTEND;TZID=Asia/Shanghai:20260101T100000"), "r", jan8, berlin)
         assertEquals(listOf("EXDATE;TZID=Asia/Shanghai:20260108T090000"), logical(tz).filter { it.startsWith("EXDATE") })
@@ -541,6 +597,35 @@ class DefaultIcsEditorTest : IcsTestBase() {
 
         val windows = editor.addExdate(recurring("DTSTART;TZID=China Standard Time:20260101T090000"), "r", jan8, berlin)
         assertEquals(listOf("EXDATE;TZID=China Standard Time:20260108T090000"), logical(windows).filter { it.startsWith("EXDATE") })
+    }
+
+    @Test
+    fun addExdateDoesNotAppendUtcToAnExistingTzidLine() {
+        // 回拨日歧义值写 UTC 时必须单独建 UTC 行；追加到 TZID 行会让解析器按 TZID 解释该 UTC 值，删错实例。
+        val input = recurring(
+            "DTSTART;TZID=America/New_York:20261031T013000",
+            "DTEND;TZID=America/New_York:20261031T023000",
+            "EXDATE;TZID=America/New_York:20261031T013000",
+        )
+        val out = editor.addExdate(input, "r", Instant.parse("2026-11-01T06:30:00Z"), berlin)
+        assertEquals(
+            listOf("EXDATE;TZID=America/New_York:20261031T013000", "EXDATE:20261101T063000Z"),
+            logical(out).filter { it.startsWith("EXDATE") },
+        )
+        // 重复调用不得追加重复值。
+        assertEquals(out, editor.addExdate(out, "r", Instant.parse("2026-11-01T06:30:00Z"), berlin))
+    }
+
+    @Test
+    fun addExdateUsesUtcForAnAmbiguousWallTime() {
+        // 纽约回拨日 01:30 有两个偏移，TZID 本地写法只会命中第一次；必须写 UTC 才能只删选中的第二次。
+        val out = editor.addExdate(
+            recurring("DTSTART;TZID=America/New_York:20261101T013000", "DTEND;TZID=America/New_York:20261101T023000"),
+            "r",
+            Instant.parse("2026-11-01T06:30:00Z"),
+            berlin,
+        )
+        assertEquals(listOf("EXDATE:20261101T063000Z"), logical(out).filter { it.startsWith("EXDATE") })
     }
 
     @Test

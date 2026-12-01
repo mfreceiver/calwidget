@@ -6,14 +6,11 @@ import java.time.LocalDateTime
 import java.time.LocalTime
 import java.time.ZoneId
 
-/** 展开器单测共用的夹具：便捷构造 [ParsedVEvent] 与窗口。 */
+/** iCalendar 测试数据与时区。 */
 internal object Fixtures {
     val UTC: ZoneId = ZoneId.of("UTC")
     val NY: ZoneId = ZoneId.of("America/New_York")
     val SH: ZoneId = ZoneId.of("Asia/Shanghai")
-
-    val NO_TZID: (String) -> ZoneId? = { null }
-    val WELL_KNOWN: (String) -> ZoneId? = { tz -> runCatching { ZoneId.of(tz) }.getOrNull() }
 
     fun date(d: LocalDate): IcsDateTime = IcsDateTime.ofDate(d)
 
@@ -93,28 +90,23 @@ internal object Fixtures {
     fun dayWindow(start: LocalDate, days: Long, zone: ZoneId = UTC): Pair<Instant, Instant> =
         start.atStartOfDay(zone).toInstant() to start.plusDays(days).atStartOfDay(zone).toInstant()
 
-    fun expand(
-        master: ParsedVEvent,
-        start: LocalDate,
-        days: Long,
-        zone: ZoneId = UTC,
-        exceptions: List<ParsedVEvent> = emptyList(),
-        expander: DefaultRecurrenceExpander = DefaultRecurrenceExpander(),
-        systemZone: ZoneId = zone,
-        zoneOfTzid: (String) -> ZoneId? = WELL_KNOWN,
-    ): List<Occurrence> {
-        val (s, e) = dayWindow(start, days, zone)
-        return expander.expand(master, exceptions, s, e, systemZone, zoneOfTzid)
-    }
-
-    /** 起始日期列表（全天实例）。 */
-    fun List<Occurrence>.dates(): List<LocalDate> = map { it.allDayStart!! }
-
-    /** 起始 `HH:mm` 列表（定时实例，按指定时区）。 */
-    fun List<Occurrence>.times(zone: ZoneId): List<String> = map { o ->
-        val t = o.start.atZone(zone)
-        "%04d-%02d-%02d %02d:%02d".format(t.year, t.monthValue, t.dayOfMonth, t.hour, t.minute)
-    }
-
-    fun LocalDate.toText(): String = "$year-$monthValue-$dayOfMonth"
+    fun component(event: ParsedVEvent): String = buildList {
+        fun appendProperty(name: String, dateTime: IcsDateTime?) {
+            if (dateTime != null) add("$name${dateTime.paramSuffix}:${dateTime.raw}")
+        }
+        add("BEGIN:VEVENT")
+        add("UID:${event.uid}")
+        add("SUMMARY:${event.summary}")
+        appendProperty("DTSTART", event.dtStart)
+        appendProperty("DTEND", event.dtEnd)
+        appendProperty("RECURRENCE-ID", event.recurrenceId)
+        event.rrule?.let { add("RRULE:$it") }
+        event.duration?.let { add("DURATION:$it") }
+        event.sequence?.let { add("SEQUENCE:$it") }
+        event.rdates.forEach {
+            if ('/' in it.raw) add("RDATE;VALUE=PERIOD:${it.raw}") else appendProperty("RDATE", it)
+        }
+        event.exdates.forEach { appendProperty("EXDATE", it) }
+        add("END:VEVENT")
+    }.joinToString("\r\n")
 }

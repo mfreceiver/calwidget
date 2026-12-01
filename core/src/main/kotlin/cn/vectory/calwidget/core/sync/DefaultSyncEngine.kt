@@ -11,6 +11,7 @@ import cn.vectory.calwidget.core.caldav.EtagNormalizer
 import cn.vectory.calwidget.core.caldav.HrefNormalizer
 import cn.vectory.calwidget.core.ical.DefaultIcsEditor
 import cn.vectory.calwidget.core.ical.IcsEditor
+import cn.vectory.calwidget.core.ical.IcsDocument
 import cn.vectory.calwidget.core.ical.IcsSemantic
 import cn.vectory.calwidget.core.model.Account
 import cn.vectory.calwidget.core.model.Calendar
@@ -22,9 +23,12 @@ import cn.vectory.calwidget.core.model.SyncStatus
 import cn.vectory.calwidget.core.storage.CalendarRepository
 import cn.vectory.calwidget.core.storage.EventRepository
 import cn.vectory.calwidget.core.storage.OutboxRepository
+import cn.vectory.calwidget.core.storage.PutSubmission
+import cn.vectory.calwidget.core.storage.PushReadiness
 import cn.vectory.calwidget.core.storage.EventRepository.RemoteUpsertResult
 import kotlinx.coroutines.CancellationException
 import java.time.Instant
+import java.time.ZoneId
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.UUID
@@ -52,13 +56,14 @@ class DefaultSyncEngine(
     private val icsEditor: IcsEditor = DefaultIcsEditor(),
     private val clock: () -> Long = System::currentTimeMillis,
     private val backoffMillis: (attempt: Int) -> Long = { DefaultSyncEngine.defaultBackoff(it) },
+    private val zoneProvider: () -> ZoneId = ZoneId::systemDefault,
 ) : SyncEngine {
 
     /** 账户服务器根 URL（相对 href 的解析基准）。 */
     private val origin: String get() = client.serverUrl
 
     override suspend fun sync(credentials: CalDavCredentials, forceFullPull: Boolean): SyncReport {
-        val progress = Progress()
+        val progress = Progress(zoneProvider())
         val startedAt = clock()
         val discovery = discoverCalendars(client, credentials.serverUrl)
         if (discovery is DiscoveryOutcome.Success) {
@@ -165,7 +170,7 @@ class DefaultSyncEngine(
 
     private suspend fun pushOutbox(p: Progress) {
         val due = try {
-            outbox.listDue(clock())
+            outbox.pushOrder(outbox.listDue(clock()))
         } catch (e: Exception) {
             p.issues += syncIssue(SyncPhase.PUSH, e)
             return
@@ -186,6 +191,17 @@ class DefaultSyncEngine(
 
     private suspend fun pushEntry(op: OutboxEntry, event: Event, p: Progress) {
         try {
+            when (val readiness = outbox.pushReadiness(op, event, p.zone)) {
+                PushReadiness.Stale -> return
+                is PushReadiness.Blocked -> return blockSplitRemoval(op, p, readiness.detail)
+                is PushReadiness.Ready -> if (readiness.remoteMasters.isNotEmpty()) {
+                    for ((master, intent) in readiness.remoteMasters) {
+                        val reason = checkRemoteMaster(master, p.zone) ?: continue
+                        return blockSplitRemoval(op, p, SeriesRemovalBlock(intent.seriesKey, intent, reason))
+                    }
+                    if (outbox.pushReadiness(op, event, p.zone) != readiness) return
+                }
+            }
             when (op.opKind) {
                 OutboxOpKind.CREATE -> pushCreate(op, event, p)
                 OutboxOpKind.UPDATE -> pushUpdate(op, event, p)
@@ -198,9 +214,25 @@ class DefaultSyncEngine(
         }
     }
 
+    private suspend fun checkRemoteMaster(master: Event, zone: ZoneId): SeriesRemovalBlockReason? {
+        val url = absolute(master.remoteHref) ?: return SeriesRemovalBlockReason.MASTER_PATH_UNAVAILABLE
+        val remote = client.get(url)
+        if (remote.code == HTTP_NOT_FOUND || remote.code == HTTP_GONE) return SeriesRemovalBlockReason.MASTER_GONE
+        if (!remote.isSuccess) throw SyncHttpException(remote.code)
+        val matches = EtagNormalizer.same(master.etag, remote.etag) ||
+            sameResource(remote.body, master.icalendarData, master.uid, zone)
+        return if (matches) null else SeriesRemovalBlockReason.MASTER_CHANGED_REMOTELY
+    }
+
+    private fun blockSplitRemoval(op: OutboxEntry, p: Progress, detail: SeriesRemovalBlock) {
+        outbox.recordBlocked(op, detail.storedError())
+        p.issues += SyncIssue(SyncPhase.PUSH, SyncIssueKind.SERIES_REMOVAL_BLOCKED, detail = detail)
+    }
+
     private suspend fun pushCreate(op: OutboxEntry, event: Event, p: Progress) {
         val path = targetPath(op, event) ?: return permanentError(event, "无法确定目标路径", p)
         val url = absolute(path) ?: return permanentError(event, "目标路径不在服务器源内", p)
+        val submitted = outbox.beginPut(op, event, path) ?: return
         val resp = client.put(url, event.icalendarData, ifNoneMatchAny = true)
         when {
             resp.isSuccess -> {
@@ -208,8 +240,8 @@ class DefaultSyncEngine(
                 p.pushed++
             }
             resp.code == HTTP_PRECONDITION_FAILED ->
-                if (adoptOrReject(event, path, url, p, "远端同路径资源 UID 不一致/不可读") { etag ->
-                        events.acknowledgePushed(event.id, etag, path, event.updatedAtMs)
+                if (adoptSubmitted(event, path, url, submitted, p) { etag, version ->
+                        events.acknowledgePushed(event.id, etag, path, version)
                     }) {
                     p.pushed++
                 }
@@ -241,12 +273,14 @@ class DefaultSyncEngine(
         val remote = client.get(url)
         when {
             remote.isSuccess -> {
-                if (IcsSemantic.equal(remote.body, event.icalendarData, event.uid)) {
+                if (sameResource(remote.body, event.icalendarData, event.uid, p.zone)) {
                     // 上次超时实际已写入：采纳远端 ETag 自愈
                     events.acknowledgePushed(event.id, resolveEtag(remote, url), path, event.updatedAtMs)
                     p.pushed++
                 } else {
-                    val result = events.upsertFromRemote(event.calendarId, event.uid, path, remote.etag, remote.body)
+                    val result = events.upsertFromRemote(
+                        event.calendarId, mainUid(remote.body, path, p.zone) ?: event.uid, path, remote.etag, remote.body, p.zone,
+                    )
                     outbox.delete(event.id)
                     if (result !is RemoteUpsertResult.MarkedConflict) {
                         p.issues += SyncIssue(SyncPhase.PUSH, SyncIssueKind.STORAGE)
@@ -272,22 +306,27 @@ class DefaultSyncEngine(
             val path = canonical(op.targetHref) ?: defaultPath(event, calendars.get(op.targetCalendarId))
                 ?: return permanentError(event, "无法确定目标路径", p)
             val url = absolute(path) ?: return permanentError(event, "目标路径不在服务器源内", p)
+            val submitted = outbox.beginPut(op, event, path) ?: return
             val resp = client.put(url, event.icalendarData, ifNoneMatchAny = true)
             when {
                 resp.isSuccess -> {
                     val etag = resolveEtag(resp, url)
                     if (outbox.get(event.id)?.opKind != OutboxOpKind.MOVE) {
-                        // PUT 期间用户已删除事件（merge 已转为 DELETE）：新资源立即清理，避免远端残留
-                        client.delete(url, ifMatchEtag = etag)
+                        // 本地删除接管了目标与原路径的清理。
+                        events.acknowledgePushed(event.id, etag, path, event.updatedAtMs)
                         return
                     }
-                    events.acknowledgeMoveStep1(event.id, etag, path)
+                    events.acknowledgeMoveStep1(event.id, etag, path, event.updatedAtMs)
                 }
                 resp.code == HTTP_PRECONDITION_FAILED -> {
-                    val adopted = adoptOrReject(event, path, url, p, "远端同路径资源 UID 不一致/不可读") { etag ->
-                        events.acknowledgeMoveStep1(event.id, etag, path)
+                    val adopted = adoptSubmitted(event, path, url, submitted, p) { etag, version ->
+                        if (outbox.get(event.id)?.opKind == OutboxOpKind.MOVE) {
+                            events.acknowledgeMoveStep1(event.id, etag, path, version)
+                        } else {
+                            events.acknowledgePushed(event.id, etag, path, version)
+                        }
                     }
-                    if (!adopted) return
+                    if (!adopted || outbox.get(event.id)?.opKind != OutboxOpKind.MOVE) return
                 }
                 resp.code in PERMANENT_CODES -> return permanentError(event, httpIssue(SyncPhase.PUSH, resp.code).message, p, httpIssue(SyncPhase.PUSH, resp.code))
                 else -> return retry(op, httpIssue(SyncPhase.PUSH, resp.code), p)
@@ -299,7 +338,7 @@ class DefaultSyncEngine(
         val oldPath = canonical(op.oldRemoteHref)
         if (oldPath != null && oldPath != newPath) {
             val oldUrl = absolute(oldPath) ?: return permanentError(current, "原路径不在服务器源内", p)
-            when (val step2 = deleteMovedSource(oldUrl, op.oldEtag, current)) {
+            when (val step2 = deleteMovedSource(oldUrl, op.oldEtag, current, p.zone)) {
                 is Step2.Done -> Unit
                 is Step2.Conflict -> {
                     events.markError(current.id, step2.message, step2.remoteIcs, step2.remoteEtag)
@@ -319,7 +358,8 @@ class DefaultSyncEngine(
                 }
             }
         }
-        events.acknowledgePushed(current.id, newEtag, newPath, current.updatedAtMs)
+        val uploadedVersion = outbox.putSubmission(current.id)?.eventVersion ?: current.updatedAtMs
+        events.acknowledgePushed(current.id, newEtag, newPath, uploadedVersion)
         p.pushed++
     }
 
@@ -329,21 +369,23 @@ class DefaultSyncEngine(
         class Retry(val status: Int) : Step2
     }
 
-    /** MOVE 步骤 2：删除旧资源；412 时仅在远端与已移动内容语义相同时无 If-Match 重试一次。 */
-    private suspend fun deleteMovedSource(oldUrl: String, oldEtag: String?, moved: Event): Step2 {
+    /** MOVE 步骤 2：412 时仅在资源内容相同时，用重新取得的 ETag 重试一次。 */
+    private suspend fun deleteMovedSource(oldUrl: String, oldEtag: String?, moved: Event, zone: ZoneId): Step2 {
         val del = client.delete(oldUrl, ifMatchEtag = EtagNormalizer.normalize(oldEtag))
         if (del.isSuccess || del.code == HTTP_NOT_FOUND || del.code == HTTP_GONE) return Step2.Done
         if (del.code == HTTP_PRECONDITION_FAILED) {
             val remote = client.get(oldUrl)
-            if (remote.isSuccess && IcsSemantic.equal(remote.body, moved.icalendarData, moved.uid)) {
-                val forced = client.delete(oldUrl)
+            if (remote.isSuccess && sameResource(remote.body, moved.icalendarData, moved.uid, zone)) {
+                val etag = remote.etag ?: return Step2.Retry(HTTP_PRECONDITION_FAILED)
+                val forced = client.delete(oldUrl, ifMatchEtag = etag)
                 if (forced.isSuccess || forced.code == HTTP_NOT_FOUND || forced.code == HTTP_GONE) return Step2.Done
                 if (forced.code in PERMANENT_CODES) {
                     return Step2.Conflict("原日历资源无法删除（HTTP ${forced.code}）", null, null, permanent = true, status = forced.code)
                 }
                 return Step2.Retry(forced.code)
             }
-            if (!remote.isSuccess && remote.code !in setOf(HTTP_NOT_FOUND, HTTP_GONE)) return Step2.Retry(remote.code)
+            if (remote.code == HTTP_NOT_FOUND || remote.code == HTTP_GONE) return Step2.Done
+            if (!remote.isSuccess) return Step2.Retry(remote.code)
             return Step2.Conflict(
                 message = "原日历资源已被修改，请在冲突面板处理",
                 remoteIcs = remote.body.takeIf { remote.isSuccess },
@@ -361,22 +403,29 @@ class DefaultSyncEngine(
         // MOVE 期间被删除：merge 已转为 DELETE，old_* 为原日历资源；需同时删除当前 href
         val targets = linkedMapOf<String, String?>()
         canonical(op.oldRemoteHref)?.let { targets[it] = op.oldEtag }
-        canonical(op.targetHref ?: event.remoteHref)?.let { if (it !in targets) targets[it] = event.etag }
+        canonical(event.remoteHref)?.let { if (it !in targets) targets[it] = event.etag }
+        val submitted = outbox.putSubmission(event.id)
+        submitted?.href?.let(::canonical)?.let { if (it !in targets) targets[it] = null }
         if (targets.isEmpty()) return permanentError(event, "无法确定要删除的远端路径", p)
         for ((path, etag) in targets) {
             val url = absolute(path) ?: continue
-            val resp = client.delete(url, ifMatchEtag = EtagNormalizer.normalize(etag))
+            val expected = if (etag == null && submitted?.href == path) {
+                val remote = client.get(url)
+                if (remote.code == HTTP_NOT_FOUND || remote.code == HTTP_GONE) continue
+                if (!remote.isSuccess) return retry(op, httpIssue(SyncPhase.PUSH, remote.code), p)
+                if (!sameResource(remote.body, submitted.ics, event.uid, p.zone) && !sameResource(remote.body, event.icalendarData, event.uid, p.zone)) {
+                    return deleteConflict(event, path, remote, p, targets.size > 1)
+                }
+                resolveEtag(remote, url) ?: return permanentError(event, "无法确定远端版本", p)
+            } else etag
+            val resp = client.delete(url, ifMatchEtag = EtagNormalizer.normalize(expected))
             if (resp.isSuccess || resp.code == HTTP_NOT_FOUND || resp.code == HTTP_GONE) continue
             when {
                 resp.code == HTTP_PRECONDITION_FAILED -> {
                     val remote = client.get(url)
                     when {
                         remote.isSuccess -> {
-                            // ERROR（保留 deletedAtMs）：keep-local = 强制删除，take-remote = 恢复
-                            events.markError(event.id, "远端已被修改，请选择强制删除或恢复", remote.body, remote.etag)
-                            outbox.delete(event.id)
-                            p.pushConflicts++
-                            return
+                            return deleteConflict(event, path, remote, p, targets.size > 1)
                         }
                         remote.code == HTTP_NOT_FOUND || remote.code == HTTP_GONE -> Unit
                         remote.code in PERMANENT_CODES -> return permanentError(event, httpIssue(SyncPhase.PUSH, remote.code).message, p, httpIssue(SyncPhase.PUSH, remote.code))
@@ -387,38 +436,40 @@ class DefaultSyncEngine(
                 else -> return retry(op, httpIssue(SyncPhase.PUSH, resp.code), p)
             }
         }
-        removeLocalRow(event)
+        events.acknowledgePushed(event.id, null, event.remoteHref, event.updatedAtMs)
         p.pushed++
     }
 
-    /** 删除成功后移除本地行：仓库优先按 href/uid 物理删除，兜底走 acknowledgePushed（DELETE op ⇒ 物理删除）。 */
-    private fun removeLocalRow(event: Event) {
-        events.markDeletedRemote(event.calendarId, event.remoteHref ?: "", event.uid)
-        if (events.get(event.id) != null) events.acknowledgePushed(event.id, null, event.remoteHref, event.updatedAtMs)
-        else outbox.delete(event.id)
+    private fun deleteConflict(event: Event, path: String, remote: DavResponse, p: Progress, hasOtherTarget: Boolean) {
+        events.markDeleteConflict(event, path, remote.body, remote.etag, hasOtherTarget)
+        p.pushConflicts++
     }
 
-    /** 412 自愈：远端同路径资源 UID 相同 ⇒ 采纳其 ETag；否则记为永久 ERROR（[message]）。返回是否已采纳。 */
-    private suspend fun adoptOrReject(
+    /** 仅采纳已提交的整个资源，避免同 UID 的旧内容被当作本次写入成功。 */
+    private suspend fun adoptSubmitted(
         event: Event,
         path: String,
         url: String,
+        submitted: PutSubmission,
         p: Progress,
-        message: String,
-        onAdopt: suspend (String?) -> Unit,
+        onAdopt: (String?, Long) -> Unit,
     ): Boolean {
         val remote = client.get(url)
         if (!remote.isSuccess && remote.code !in setOf(HTTP_NOT_FOUND, HTTP_GONE)) throw SyncHttpException(remote.code)
-        val remoteIcs = remote.body.takeIf { remote.isSuccess }
-        val sameUid = remoteIcs != null && runCatching { icsEditor.parse(remoteIcs).events.any { it.uid == event.uid } }.getOrElse { if (it is CancellationException) throw it else false }
-        if (!sameUid) {
-            events.markError(event.id, message, remoteIcs, remote.etag.takeIf { remote.isSuccess })
-            outbox.delete(event.id)
-            p.pushErrors++
-            p.issues += SyncIssue(SyncPhase.PUSH, SyncIssueKind.PROTOCOL)
+        val version = when {
+            remote.isSuccess && sameResource(remote.body, event.icalendarData, event.uid, p.zone) -> event.updatedAtMs
+            remote.isSuccess && submitted.href == path && sameResource(remote.body, submitted.ics, event.uid, p.zone) -> submitted.eventVersion
+            else -> null
+        }
+        if (version == null) {
+            permanentError(
+                event, "远端同路径资源 UID 不一致/不可读", p,
+                SyncIssue(SyncPhase.PUSH, SyncIssueKind.PROTOCOL),
+                remote,
+            )
             return false
         }
-        onAdopt(resolveEtag(remote, url))
+        onAdopt(resolveEtag(remote, url), version)
         return true
     }
 
@@ -428,9 +479,13 @@ class DefaultSyncEngine(
         message: String,
         p: Progress,
         issue: SyncIssue = SyncIssue(SyncPhase.PUSH, SyncIssueKind.INVALID_TARGET),
+        remote: DavResponse? = null,
     ) {
-        events.markError(event.id, message)
-        outbox.delete(event.id)
+        events.markError(event.id, message, remote?.takeIf { it.isSuccess }?.body, remote?.etag)
+        val queued = outbox.get(event.id)
+        if (queued?.opKind != OutboxOpKind.DELETE ||
+            (queued.oldRemoteHref == event.remoteHref && outbox.putSubmission(event.id) == null)
+        ) outbox.delete(event.id)
         p.pushErrors++
         p.issues += issue.copy(retryable = false)
     }
@@ -647,7 +702,10 @@ class DefaultSyncEngine(
                 canonical(expected)?.let(result::add)
             }
             if (entry.oldCalendarId == calendarId) canonical(entry.oldRemoteHref)?.let(result::add)
-            if (event.calendarId == calendarId) canonical(event.remoteHref)?.let(result::add)
+            if (event.calendarId == calendarId) {
+                canonical(event.remoteHref)?.let(result::add)
+                canonical(outbox.putSubmission(entry.eventId)?.href)?.let(result::add)
+            }
         }
         return result
     }
@@ -671,8 +729,8 @@ class DefaultSyncEngine(
             ics = resp.body
             etag = resp.etag ?: etag
         }
-        val uid = mainUid(ics, href) ?: return
-        when (events.upsertFromRemote(cal.id, uid, href, etag, ics)) {
+        val uid = mainUid(ics, href, p.zone) ?: return
+        when (events.upsertFromRemote(cal.id, uid, href, etag, ics, p.zone)) {
             is RemoteUpsertResult.Inserted -> p.pulledInserted++
             is RemoteUpsertResult.UpdatedClean -> p.pulledUpdated++
             is RemoteUpsertResult.MarkedConflict -> p.pulledConflicts++
@@ -681,9 +739,9 @@ class DefaultSyncEngine(
     }
 
     /** 主 VEVENT（无 RECURRENCE-ID）的 UID；解析失败记错误并返回 null，无 UID 时退回 href 末段。 */
-    private fun mainUid(ics: String, href: String): String? {
+    private fun mainUid(ics: String, href: String, zone: ZoneId): String? {
         val parsed = try {
-            icsEditor.parse(ics)
+            icsEditor.parse(ics, zone)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             throw SyncProtocolException()
@@ -704,8 +762,19 @@ class DefaultSyncEngine(
             val href = canonical(row.remoteHref) ?: continue
             if (href in seen) continue
             if (window != null) {
-                if (row.rrule != null) continue
-                if (row.endEpochMs < window.first || row.startEpochMs > window.last) continue
+                if (row.rrule != null || row.hasRdate) continue
+                val currentIndex = if (row.isFloating || row.isAllDay) {
+                    // 本地索引可能来自换区前。无法重建时保留该资源。
+                    try {
+                        icsEditor.index(row.icalendarData, row.uid, p.zone)
+                    } catch (e: Exception) {
+                        if (e is CancellationException) throw e
+                        continue
+                    }
+                } else null
+                val start = currentIndex?.startEpochMs ?: row.startEpochMs
+                val end = currentIndex?.endEpochMs ?: row.endEpochMs
+                if (end < window.first || start > window.last) continue
             }
             if (events.markDeletedRemote(cal.id, href, row.uid)) p.pulledConflicts++ else p.pulledDeleted++
         }
@@ -727,12 +796,24 @@ class DefaultSyncEngine(
         return EtagNormalizer.normalize(SyncDavReader.readEtag(resp.body))
     }
 
+    // 焦点是整个资源；单个 UID 的相等无法确认同资源的其他 VEVENT 已写入。
+    private fun sameResource(a: String, b: String, uid: String, zone: ZoneId): Boolean {
+        val first = IcsDocument.parse(a)
+        val second = IcsDocument.parse(b)
+        if (first.lines.map { it.raw } == second.lines.map { it.raw }) return true
+        val firstEvent = first.findComponents("VEVENT").singleOrNull() ?: return false
+        val secondEvent = second.findComponents("VEVENT").singleOrNull() ?: return false
+        val firstEnvelope = first.lines.filterIndexed { i, _ -> i !in firstEvent.begin..firstEvent.end }.map { it.raw }
+        val secondEnvelope = second.lines.filterIndexed { i, _ -> i !in secondEvent.begin..secondEvent.end }.map { it.raw }
+        return firstEnvelope == secondEnvelope && IcsSemantic.equal(a, b, uid, zone)
+    }
+
     private fun canonical(href: String?): String? = HrefNormalizer.canonicalize(href, origin)
 
     private fun absolute(href: String?): String? = canonical(href)?.let { HrefNormalizer.toUrl(origin, it) }
 
     /** 同步过程中的计数与错误累积。 */
-    private class Progress {
+    private class Progress(val zone: ZoneId) {
         var calendarsDiscovered = 0
         var calendarsAdded = 0
         var pushed = 0

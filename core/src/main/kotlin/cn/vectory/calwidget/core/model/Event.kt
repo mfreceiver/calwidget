@@ -36,6 +36,7 @@ data class Event(
     val deletedAtMs: Long?,
     val createdAtMs: Long,
     val updatedAtMs: Long,
+    val hasRdate: Boolean = false,
 ) {
     val isRecurringMaster: Boolean get() = rrule != null && recurrenceId == null
     val isDetachedException: Boolean get() = recurrenceId != null

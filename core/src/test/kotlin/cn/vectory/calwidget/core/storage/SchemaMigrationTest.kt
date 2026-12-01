@@ -11,25 +11,51 @@ import java.io.File
 class SchemaMigrationTest {
 
     private val expectedObjects = setOf(
-        "accounts", "calendars", "events", "sync_outbox", "fired_reminders",
-        "idx_events_range", "idx_events_recurring", "idx_events_href", "idx_events_uid", "idx_outbox_due", "uniq_events_cal_href",
+        "accounts", "calendars", "events", "sync_outbox", "fired_reminders", "series_removal_guards", "sync_put_submissions",
+        "idx_events_range", "idx_events_recurring", "idx_events_href", "idx_events_uid", "idx_outbox_due", "uniq_events_cal_href", "idx_events_rdate", "snoozes",
     )
 
     private fun objects(db: SqlDatabase): Set<String> =
         db.query("SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'") { it.string(0) }.toSet()
 
     @Test
-    fun freshDatabaseMigratesFrom0To1AndCreatesEveryDdlObject() {
+    fun snoozeReplaceKeepsOnlyCurrentTupleAndCapturesLegacyProof() {
+        openInMemorySchema().use { db ->
+            seedSnapshotCalendars(db)
+            val repo = DefaultSnoozeRepository(db)
+            val first = Snooze(CAL_A, "a1.key", 10, 610_000)
+            val next = first.copy(dueAtMs = 611_000)
+            assertEquals(null, repo.replace(first, legacyAction = true))
+            assertTrue(FiredReminderRepository(db).isFired(legacySnoozeKey(first)))
+            assertEquals(first, repo.replace(next))
+            assertFalse(repo.removeIfCurrent(first))
+            assertFalse(repo.removeIfCurrent(next.copy(expectedAtS = 11)))
+            assertEquals(next, repo.get(next.alarmKey))
+            assertEquals(listOf(next), repo.removeCalendar(CAL_A))
+            assertFalse(repo.removeIfCurrent(next))
+            repo.replace(first)
+            assertTrue(repo.removeIfCurrent(first))
+            repo.replace(next)
+            CalendarRepository(db).delete(CAL_A)
+            assertTrue(repo.list().isEmpty())
+        }
+    }
+
+    @Test
+    fun freshDatabaseMigratesFrom0To2AndCreatesEveryDdlObject() {
         JdbcSqlDatabase(":memory:").use { db ->
             assertEquals(0, db.userVersion())
             SchemaMigrator.migrate(db)
-            assertEquals(1, db.userVersion())
+            assertEquals(2, db.userVersion())
             assertEquals(Schema.VERSION, db.userVersion())
             assertEquals(expectedObjects, objects(db))
             // 逐表列定义存在（抽样校验关键列）
             val eventCols = db.query("PRAGMA table_info(events)") { it.string(1) }
             assertTrue(eventCols.containsAll(listOf("conflict_remote_ics", "conflict_remote_deleted", "deleted_at_ms", "recurrence_id")))
-            assertEquals(27, eventCols.size)
+            assertEquals(28, eventCols.size)
+            assertTrue("has_rdate" in eventCols)
+            assertEquals(listOf("alarm_key", "calendar_id", "expected_at_s", "due_at_ms"),
+                db.query("PRAGMA table_info(snoozes)") { it.string(1) })
             val outboxCols = db.query("PRAGMA table_info(sync_outbox)") { it.string(1) }
             assertEquals(listOf("id", "event_id", "op_kind", "target_calendar_id", "target_href", "old_calendar_id", "old_remote_href", "old_etag", "attempt_count", "last_error", "next_attempt_at_ms", "created_at_ms"), outboxCols)
             val fk = db.query("PRAGMA foreign_key_list(events)") { it.string(2) + "->" + it.string(4) + "/" + it.string(6) }
@@ -48,9 +74,9 @@ class SchemaMigrationTest {
                 db.transaction { tx -> tx.exec("INSERT INTO fired_reminders (reminder_key, fired_at_ms) VALUES ('k', 1)") }
             }
             JdbcSqlDatabase(file.absolutePath).use { db ->
-                assertEquals(1, db.userVersion())
+                assertEquals(2, db.userVersion())
                 SchemaMigrator.migrate(db)
-                assertEquals(1, db.userVersion())
+                assertEquals(2, db.userVersion())
                 assertEquals(expectedObjects, objects(db))
                 assertEquals(listOf("k"), db.query("SELECT reminder_key FROM fired_reminders") { it.string(0) })
             }
@@ -62,12 +88,12 @@ class SchemaMigrationTest {
     @Test
     fun userVersionAboveSupportedThrows() {
         JdbcSqlDatabase(":memory:").use { db ->
-            db.transaction { tx -> tx.exec("PRAGMA user_version = 2") }
+            db.transaction { tx -> tx.exec("PRAGMA user_version = 3") }
             try {
                 SchemaMigrator.migrate(db)
                 fail("expected IllegalStateException")
             } catch (e: IllegalStateException) {
-                assertEquals("数据库版本 2 高于应用支持的 1", e.message)
+                assertEquals("数据库版本 3 高于应用支持的 2", e.message)
             }
         }
     }
@@ -104,8 +130,89 @@ class SchemaMigrationTest {
     @Test
     fun openInMemorySchemaHelperAppliesMigrations() {
         openInMemorySchema().use { db ->
-            assertEquals(1, db.userVersion())
+            assertEquals(2, db.userVersion())
             assertEquals(expectedObjects, objects(db))
+        }
+    }
+
+    @Test
+    fun v1RowsBackfillFromEveryVeventAndKeepOutboxAndFired() {
+        JdbcSqlDatabase(":memory:").use { db ->
+            seedV1(db)
+            SchemaMigrator.migrate(db)
+            assertEquals(
+                mapOf("folded" to 1L, "plain" to 0L, "detached" to 0L, "malformed" to 1L, "mismatched" to 1L),
+                db.query("SELECT id, has_rdate FROM events") { it.string(0) to it.long(1) }.toMap(),
+            )
+            assertEquals(
+                "CREATE INDEX idx_events_rdate ON events(calendar_id, uid) WHERE has_rdate = 1",
+                db.query("SELECT sql FROM sqlite_master WHERE name = 'idx_events_rdate'") { it.string(0) }.single(),
+            )
+            assertEquals(listOf("folded"), db.query("SELECT event_id FROM sync_outbox") { it.string(0) })
+            assertEquals(listOf("old|2026-01-05T00:00:00Z|5" to 123L),
+                db.query("SELECT reminder_key, fired_at_ms FROM fired_reminders") { it.string(0) to it.long(1) })
+            assertTrue(db.query("SELECT alarm_key FROM snoozes") { it.string(0) }.isEmpty())
+            db.transaction { tx ->
+                tx.exec("INSERT INTO snoozes VALUES ('alarm', ?, 1, 2000)", CAL_A)
+                tx.exec("DELETE FROM calendars WHERE id = ?", CAL_A)
+            }
+            assertTrue(db.query("SELECT alarm_key FROM snoozes") { it.string(0) }.isEmpty())
+        }
+    }
+
+    @Test
+    fun failedBackfillRollsBackActualV2AndCanBeRetriedAfterReopen() {
+        val folder = TemporaryFolder()
+        folder.create()
+        try {
+            val file = folder.newFile("resume.db")
+            JdbcSqlDatabase(file.absolutePath).use { db ->
+                seedV1(db)
+                val v2 = Schema.MIGRATIONS.last()
+                val failing = Migration(1, 2) { tx ->
+                    v2.apply(tx)
+                    tx.exec("PRAGMA user_version = 2")
+                    error("模拟迁移中断")
+                }
+                val failure = runCatching { SchemaMigrator.migrate(db, listOf(failing)) }.exceptionOrNull()
+                assertEquals("模拟迁移中断", failure?.message)
+            }
+            JdbcSqlDatabase(file.absolutePath).use { db ->
+                assertEquals(1, db.userVersion())
+                assertFalse("has_rdate" in db.query("PRAGMA table_info(events)") { it.string(1) })
+                assertFalse("snoozes" in objects(db))
+                assertFalse("idx_events_rdate" in objects(db))
+                assertEquals(listOf("folded"), db.query("SELECT event_id FROM sync_outbox") { it.string(0) })
+                SchemaMigrator.migrate(db)
+                assertEquals(2, db.userVersion())
+                assertEquals(listOf(0L), db.query("SELECT has_rdate FROM events WHERE id = 'plain'") { it.long(0) })
+            }
+        } finally {
+            folder.delete()
+        }
+    }
+
+    private fun seedV1(db: SqlDatabase) {
+        SchemaMigrator.migrate(db, Schema.MIGRATIONS.take(1))
+        AccountRepository(db).upsert(account())
+        CalendarRepository(db).upsert(calendar(CAL_A, URL_A))
+        val plain = "BEGIN:VEVENT\r\nUID:main\r\nDTSTART:20260105T090000\r\nSUMMARY:RDATE: text\r\nEND:VEVENT\r\n"
+        val detached = "BEGIN:VEVENT\r\nUID:main\r\nRECURRENCE-ID:20260105T090000\r\nDTSTART:20260106T100000\r\nEND:VEVENT\r\n"
+        val folded = detached.replace("END:VEVENT", "rDa\r\n\tTe;X-EXAMPLE=\"foo:bar\";VALUE=DATE:20260109\r\nEND:VEVENT")
+        fun resource(body: String) = "BEGIN:VCALENDAR\r\n${body}END:VCALENDAR\r\n"
+        db.transaction { tx ->
+            for ((id, ics) in mapOf(
+                "plain" to resource(plain), "folded" to resource(plain + folded), "detached" to resource(detached),
+                "malformed" to "UID:other", "mismatched" to resource(plain.replace("END:VEVENT", "END:VTODO")),
+            )) {
+                tx.exec(
+                    """INSERT INTO events(id, calendar_id, uid, icalendar_data, start_epoch_ms, end_epoch_ms, created_at_ms, updated_at_ms)
+                       VALUES (?, ?, 'main', ?, 0, 1, 0, 0)""",
+                    id, CAL_A, ics,
+                )
+            }
+            tx.exec("INSERT INTO sync_outbox(event_id, op_kind, target_calendar_id, created_at_ms) VALUES ('folded', 'UPDATE', ?, 0)", CAL_A)
+            tx.exec("INSERT INTO fired_reminders VALUES ('old|2026-01-05T00:00:00Z|5', 123)")
         }
     }
 }

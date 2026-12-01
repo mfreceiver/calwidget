@@ -22,7 +22,7 @@ internal const val CALENDAR_COLUMNS =
 internal const val EVENT_COLUMNS =
     "id, calendar_id, uid, remote_href, etag, icalendar_data, summary, description, location, is_all_day, start_epoch_ms, end_epoch_ms, " +
         "all_day_start_date, all_day_end_date_excl, timezone_id, is_floating, rrule, recurrence_id, reminder_minutes, sync_status, " +
-        "conflict_remote_ics, conflict_remote_etag, conflict_remote_deleted, last_error, deleted_at_ms, created_at_ms, updated_at_ms"
+        "conflict_remote_ics, conflict_remote_etag, conflict_remote_deleted, last_error, deleted_at_ms, created_at_ms, updated_at_ms, has_rdate"
 internal const val OUTBOX_COLUMNS =
     "id, event_id, op_kind, target_calendar_id, target_href, old_calendar_id, old_remote_href, old_etag, attempt_count, last_error, " +
         "next_attempt_at_ms, created_at_ms"
@@ -88,6 +88,7 @@ internal fun SqlRow.toEvent(): Event = Event(
     deletedAtMs = longOrNull(24),
     createdAtMs = long(25),
     updatedAtMs = long(26),
+    hasRdate = bool(27),
 )
 
 internal fun SqlRow.toOutboxEntry(): OutboxEntry = OutboxEntry(

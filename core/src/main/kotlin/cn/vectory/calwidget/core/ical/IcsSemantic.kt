@@ -1,6 +1,9 @@
 package cn.vectory.calwidget.core.ical
 
-import java.time.Duration
+import cn.vectory.calwidget.core.series.DateRange
+import cn.vectory.calwidget.core.series.InstantRange
+import cn.vectory.calwidget.core.series.ResourceZoneResolver
+import cn.vectory.calwidget.core.series.componentSpan
 import java.time.ZoneId
 
 /**
@@ -20,34 +23,48 @@ object IcsSemantic {
     /** 比较时忽略的属性名（大小写不敏感）。 */
     private val IGNORED_PROPERTIES = setOf("DTSTAMP", "CREATED", "LAST-MODIFIED", "SEQUENCE", "X-MOZ-GENERATION")
 
-    private val editor: IcsEditor = DefaultIcsEditor()
-    private val zone: ZoneId = ZoneId.systemDefault()
-    private val zoneResolver: TimezoneResolver = DefaultTimezoneResolver()
+    private val editor = DefaultIcsEditor()
 
     /** 两段 ICS 中 [uid] 的主 VEVENT（及其例外实例）是否语义相同。 */
-    fun equal(icsA: String, icsB: String, uid: String): Boolean {
-        val a = runCatching { fingerprints(icsA, uid) }.getOrNull() ?: return false
-        val b = runCatching { fingerprints(icsB, uid) }.getOrNull() ?: return false
+    fun equal(icsA: String, icsB: String, uid: String): Boolean =
+        equal(icsA, icsB, uid, ZoneId.systemDefault())
+
+    fun equal(icsA: String, icsB: String, uid: String, systemZone: ZoneId): Boolean {
+        val a = runCatching { fingerprints(icsA, uid, systemZone) }.getOrNull() ?: return false
+        val b = runCatching { fingerprints(icsB, uid, systemZone) }.getOrNull() ?: return false
         return a == b
     }
 
     /** 该 UID 下全部 VEVENT 的比较键（排序后）；找不到主 VEVENT 返回 null。 */
-    private fun fingerprints(ics: String, uid: String): List<String>? {
-        val nodes = IcsDocument.parse(ics).findComponents("VEVENT").filter { it.prop("UID")?.value?.trim() == uid }
+    private fun fingerprints(ics: String, uid: String, systemZone: ZoneId): List<String>? {
+        val doc = IcsDocument.parse(ics)
+        val calendars = doc.findComponents("VCALENDAR")
+        if (calendars.size > 1) return null
+        val calendar = calendars.singleOrNull() ?: doc.root
+        val nodes = calendar.children.filter { IcsText.nameEquals(it.name, "VEVENT") && editor.uidOf(it) == uid }
         if (nodes.none { it.prop("RECURRENCE-ID") == null }) return null
-        val parsed = editor.parse(ics)
-        return nodes.map { componentKey(it, parsed, uid) }.sorted()
+        val zones = ResourceZoneResolver(editor.collectVtimezones(calendar))
+        return nodes.map { componentKey(it, zones, systemZone) ?: return null }.sorted()
     }
 
-    /** 单个 VEVENT 的比较键：自身属性多重集 + 结束时刻 + 嵌套组件多重集。 */
-    private fun componentKey(node: IcsNode, parsed: ParsedCalendar, uid: String): String {
-        val recurrenceId = node.prop("RECURRENCE-ID")?.let(DefaultIcsEditor::parseDateTime)?.raw
-        val event = parsed.events.firstOrNull { it.uid == uid && it.recurrenceId?.raw == recurrenceId }
+    /** 按源节点独立解析，避免用相同 UID/RID 的第一条排期替代其它版本。 */
+    private fun componentKey(node: IcsNode, zones: ResourceZoneResolver, systemZone: ZoneId): String? {
+        val event = editor.parseEvent(node, systemZone, zones::resolve)
+        if (event == null && node.prop("STATUS")?.value?.trim()?.equals("CANCELLED", ignoreCase = true) != true) return null
         val properties = node.props.map { node.lines[it] }.mapNotNull(::propertyKey).sorted()
         val children = node.children
             .map { child -> child.props.map { child.lines[it] }.mapNotNull(::propertyKey).sorted().joinToString("\n") }
             .sorted()
-        return (properties + endKey(event, parsed.vtimezones) + children).joinToString("\u0001")
+        val bindings = node.bodyLines.filterNot { IcsText.nameEquals(it.name, "DTEND") }
+            .mapNotNull { it.paramValue("TZID") }.distinct().sorted().map {
+            "ZONE:$it:${zones.resolve(it).id}"
+        }
+        val end = when (val span = event?.componentSpan(systemZone, zones::resolve)) {
+            is DateRange -> "END:D${span.endExcl}"
+            is InstantRange -> "END:T${span.endExcl}"
+            null -> "END:none"
+        }
+        return (properties + end + children + bindings).joinToString("\u0001")
     }
 
     /** 单个属性行的比较键；返回 null 表示该行不参与比较。 */
@@ -69,36 +86,11 @@ object IcsSemantic {
     private fun dtStartKey(line: IcsContentLine): String {
         val value = line.value.trim()
         val dt = DefaultIcsEditor.parseDateTime(line) ?: return "DTSTART;?;$value"
-        val tz = line.paramValue("TZID")?.trim()?.uppercase() ?: if (dt.isUtc) "UTC" else ""
-        return "DTSTART;$tz;${dt.raw.trim().uppercase()}"
-    }
-
-    /** 结束时刻键：DTEND / DURATION（相对 DTSTART）/ 缺省（仅由 DTSTART 的值类型决定）。 */
-    private fun endKey(event: ParsedVEvent?, vtimezones: Map<String, String>): String {
-        if (event == null) return "END:none"
-        val zoneOfTzid: (String) -> ZoneId? = { tzid ->
-            runCatching { zoneResolver.resolve(tzid, vtimezones[tzid], zone) }.getOrNull()
+        val tz = dt.tzid ?: if (dt.isUtc) "UTC" else ""
+        val normalized = when {
+            dt.isDateOnly -> IcsDateTime.ofDate(dt.localDate)
+            else -> IcsDateTime.ofFloating(dt.localDateTime)
         }
-        val start = runCatching { event.dtStart.resolve(zone, zone, zoneOfTzid) }.getOrNull() ?: return "END:bad"
-        return when {
-            event.dtEnd != null -> "END:at:" + instantKey(runCatching { event.dtEnd.resolve(zone, zone, zoneOfTzid) }.getOrNull())
-            event.duration != null -> {
-                val duration = runCatching { IcsDuration.parse(event.duration) }.getOrNull() ?: return "END:bad"
-                "END:at:" + instantKey(plusDuration(start, duration))
-            }
-            // RFC 5545 §3.6.1：无 DTEND/DURATION 时，DATE 值类型的结束日期为开始日期的下一天，DATE-TIME 则在同一时刻结束
-            else -> "END:at:" + instantKey(plusDuration(start, if (start is ResolvedDateTime.DateOnly) Duration.ofDays(1) else Duration.ZERO))
-        }
-    }
-
-    private fun instantKey(resolved: ResolvedDateTime?): String = when (resolved) {
-        null -> "?"
-        is ResolvedDateTime.DateOnly -> "D" + resolved.date
-        is ResolvedDateTime.AtInstant -> "T" + resolved.instant.toEpochMilli()
-    }
-
-    private fun plusDuration(start: ResolvedDateTime, duration: Duration): ResolvedDateTime = when (start) {
-        is ResolvedDateTime.DateOnly -> ResolvedDateTime.DateOnly(start.date.plusDays(duration.toDays()), start.dayZone)
-        is ResolvedDateTime.AtInstant -> ResolvedDateTime.AtInstant(start.instant.plus(duration), start.zone)
+        return "DTSTART;$tz;${normalized.raw}${if (dt.isUtc) "Z" else ""}"
     }
 }

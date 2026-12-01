@@ -3,15 +3,15 @@ package cn.vectory.calwidget.core.storage
 import cn.vectory.calwidget.core.ical.AlarmTrigger
 import cn.vectory.calwidget.core.ical.IcsEditor
 import cn.vectory.calwidget.core.ical.ParsedVEvent
-import cn.vectory.calwidget.core.ical.ResolvedDateTime
 import cn.vectory.calwidget.core.model.Event
 import cn.vectory.calwidget.core.model.EventDraft
 import cn.vectory.calwidget.core.model.EventTiming
 import cn.vectory.calwidget.core.model.ReminderSpec
 import cn.vectory.calwidget.core.model.RruleEdit
-import java.time.Duration
-import java.time.Instant
-import java.time.LocalDate
+import cn.vectory.calwidget.core.series.DateRange
+import cn.vectory.calwidget.core.series.InstantRange
+import cn.vectory.calwidget.core.series.ResourceZoneResolver
+import cn.vectory.calwidget.core.series.componentSpan
 import java.time.ZoneId
 
 /**
@@ -23,13 +23,19 @@ import java.time.ZoneId
  *   但调用方若用 [IcsEditor.update] 重写需注意它们会随草稿重写而丢失，见 [IcsEditor.replaceDisplayAlarms]）。
  */
 fun draftOf(event: Event, icsEditor: IcsEditor, systemZone: ZoneId = ZoneId.systemDefault()): EventDraft {
-    val parsed = icsEditor.parse(event.icalendarData).mainEvent(event.uid)
+    val resource = icsEditor.parse(event.icalendarData, systemZone)
+    val parsed = resource.mainEvent(event.uid)
         ?: throw IllegalArgumentException("事件 ${event.id} 的 icalendar_data 不含 VEVENT")
-    return draftOfParsed(parsed, fallbackSummary = event.summary, systemZone = systemZone)
+    return draftOfParsed(parsed, event.summary, systemZone, ResourceZoneResolver(resource.vtimezones))
 }
 
-internal fun draftOfParsed(v: ParsedVEvent, fallbackSummary: String, systemZone: ZoneId): EventDraft {
-    val timing = timingOf(v, systemZone)
+private fun draftOfParsed(
+    v: ParsedVEvent, fallbackSummary: String, systemZone: ZoneId, zones: ResourceZoneResolver,
+): EventDraft {
+    val timing = when (val span = v.componentSpan(systemZone, zones::resolve)) {
+        is DateRange -> EventTiming.AllDay(span.start, span.endExcl)
+        is InstantRange -> EventTiming.Timed(span.start, span.endExcl, floating = !v.dtStart.isUtc && v.dtStart.tzid == null)
+    }
     val recurrence = if (v.rrule != null || v.rdates.isNotEmpty()) RruleEdit.KeepOriginal else RruleEdit.None
     val reminders = remindersOf(v, timing)
     val summary = v.summary.ifBlank { fallbackSummary.ifBlank { "（无标题）" } }
@@ -41,35 +47,6 @@ internal fun draftOfParsed(v: ParsedVEvent, fallbackSummary: String, systemZone:
         recurrence = recurrence,
         reminders = reminders,
     )
-}
-
-private fun timingOf(v: ParsedVEvent, systemZone: ZoneId): EventTiming {
-    val start = v.dtStart.resolve(systemZone, systemZone) { tzid -> runCatching { ZoneId.of(tzid) }.getOrNull() }
-    return when (start) {
-        is ResolvedDateTime.DateOnly -> EventTiming.AllDay(start.date, allDayEndExcl(start.date, v, systemZone))
-        is ResolvedDateTime.AtInstant -> {
-            val end: Instant = when (val e = v.dtEnd?.resolve(systemZone, systemZone) { tzid -> runCatching { ZoneId.of(tzid) }.getOrNull() }) {
-                is ResolvedDateTime.AtInstant -> e.instant
-                is ResolvedDateTime.DateOnly -> e.date.atStartOfDay(systemZone).toInstant()
-                null -> start.instant + (v.duration?.let { parseDurationOrNull(it) } ?: Duration.ZERO)
-            }
-            val floating = !v.dtStart.isDateOnly && !v.dtStart.isUtc && v.dtStart.tzid == null
-            EventTiming.Timed(start = start.instant, end = if (end.isAfter(start.instant)) end else start.instant, floating = floating)
-        }
-    }
-}
-
-private fun allDayEndExcl(start: LocalDate, v: ParsedVEvent, systemZone: ZoneId): LocalDate {
-    when (val e = v.dtEnd?.resolve(systemZone, systemZone) { tzid -> runCatching { ZoneId.of(tzid) }.getOrNull() }) {
-        is ResolvedDateTime.DateOnly -> if (e.date.isAfter(start)) return e.date
-        is ResolvedDateTime.AtInstant -> {
-            val endDay = e.instant.atZone(systemZone).toLocalDate()
-            if (endDay.isAfter(start)) return endDay
-        }
-        null -> Unit
-    }
-    v.duration?.let { d -> parseDurationOrNull(d)?.toDays() }?.let { days -> if (days >= 1) return start.plusDays(days) }
-    return start.plusDays(1)
 }
 
 private fun remindersOf(v: ParsedVEvent, timing: EventTiming): List<ReminderSpec> {
@@ -101,11 +78,3 @@ private fun allDayReminderAt(minutes: Long): ReminderSpec.AllDayAt {
     }
     return ReminderSpec.AllDayAt(dayOffset = offset, time = java.time.LocalTime.of(minuteOfDay / 60, minuteOfDay % 60))
 }
-
-/** RFC 5545 DURATION 的最小解析（支持 `PnW`，其余交给 java.time.Duration.parse）。 */
-internal fun parseDurationOrNull(text: String): Duration? {
-    val weekly = Regex("^([+-]?)P(\\d+)W$").matchEntire(text.trim()) ?: return runCatching { Duration.parse(text.trim()) }.getOrNull()
-    val days = weekly.groupValues[2].toLong() * 7
-    return Duration.ofDays(if (weekly.groupValues[1] == "-") -days else days)
-}
-

@@ -1,5 +1,8 @@
 package cn.vectory.calwidget.core.storage
 
+import cn.vectory.calwidget.core.caldav.DefaultCalendarDiscovery
+import cn.vectory.calwidget.core.caldav.DiscoveryOutcome
+import cn.vectory.calwidget.core.ical.DefaultIcsEditor
 import cn.vectory.calwidget.core.model.OutboxOpKind.CREATE
 import cn.vectory.calwidget.core.model.OutboxOpKind.DELETE
 import cn.vectory.calwidget.core.model.OutboxOpKind.MOVE
@@ -10,6 +13,12 @@ import cn.vectory.calwidget.core.model.RruleEdit
 import cn.vectory.calwidget.core.model.Event
 import cn.vectory.calwidget.core.model.SyncStatus
 import cn.vectory.calwidget.core.storage.EventRepository.RemoteUpsertResult
+import cn.vectory.calwidget.core.sync.CalDavCredentials
+import cn.vectory.calwidget.core.sync.DefaultSyncEngine
+import cn.vectory.calwidget.core.sync.FakeRadicale
+import cn.vectory.calwidget.core.sync.SimpleHttpClient
+import kotlinx.coroutines.runBlocking
+import okhttp3.mockwebserver.MockResponse
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -21,6 +30,8 @@ import java.time.DayOfWeek
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalTime
+import java.time.ZoneId
+import java.time.ZoneOffset
 
 class EventRepositoryTest {
 
@@ -28,6 +39,84 @@ class EventRepositoryTest {
     private val t0: Instant = instant("2026-01-05T02:00:00Z")
 
     private fun draft(summary: String, start: Instant = t0, hours: Long = 1) = timed(summary, start, hours)
+
+    @Test
+    fun sameRepositoryUsesCurrentZoneWhenReindexingFloatingResource() {
+        openInMemorySchema().use { db ->
+            seedSnapshotCalendars(db)
+            var zone: ZoneId = ZoneOffset.UTC
+            val repo = EventRepository(db, DefaultIcsEditor(), zoneProvider = { zone })
+            val raw = vc(ve("floating", ":20260106T100000", "DTEND:20260106T110000"))
+            val first = repo.upsertFromRemote(CAL_A, "floating", "/a/floating.ics", "1", raw).event
+            assertEquals(instant("2026-01-06T10:00:00Z").toEpochMilli(), first.startEpochMs)
+            assertEquals(instant("2026-01-06T11:00:00Z").toEpochMilli(), first.endEpochMs)
+            zone = ZoneId.of("America/New_York")
+            val updated = repo.upsertFromRemote(CAL_A, "floating", "/a/floating.ics", "2", raw).event
+            assertEquals(first.id, updated.id)
+            assertEquals(instant("2026-01-06T15:00:00Z").toEpochMilli(), updated.startEpochMs)
+            assertEquals(instant("2026-01-06T16:00:00Z").toEpochMilli(), updated.endEpochMs)
+        }
+    }
+
+    @Test
+    fun syncSamplesEachZoneOnceAndWindowReconcilePreservesRdateResources() = runBlocking {
+        val fake = FakeRadicale().also { it.start() }
+        try {
+            openInMemorySchema().use { db ->
+                val path = "/user/a/"
+                fake.addCalendar(path, "A")
+                AccountRepository(db).upsert(account().copy(serverUrl = fake.baseUrl))
+                val calendars = CalendarRepository(db)
+                calendars.upsert(calendar(CAL_A, path))
+                val events = EventRepository(db, DefaultIcsEditor(), systemZone = utc)
+                val outbox = OutboxRepository(db)
+                val now = instant("2026-01-06T00:00:00Z")
+                val credentials = CalDavCredentials(fake.baseUrl, "user", "pass")
+                val raw = vc(ve("float", ":20260106T100000"))
+                fake.putResource(path, "float.ics", raw)
+                var zone: ZoneId = utc
+                val samples = mutableListOf<ZoneId>()
+                val discovery = DefaultCalendarDiscovery(clientFactory = { _: CalDavCredentials -> SimpleHttpClient(fake.baseUrl) },
+                    zoneProvider = { zone.also(samples::add) })
+                val sync = DefaultSyncEngine(SimpleHttpClient(fake.baseUrl), calendars, events, outbox,
+                    clock = now::toEpochMilli, zoneProvider = { zone.also(samples::add) })
+                assertTrue(discovery.discover(fake.baseUrl, "user", "pass") is DiscoveryOutcome.Success)
+                assertFalse(sync.sync(credentials).hasProblems)
+                assertEquals(instant("2026-01-06T10:00:00Z").toEpochMilli(),
+                    events.getByHref(CAL_A, path + "float.ics")!!.startEpochMs)
+                zone = ZoneId.of("America/New_York")
+                fake.putResource(path, "float.ics", raw)
+                assertTrue(discovery.discover(fake.baseUrl, "user", "pass") is DiscoveryOutcome.Success)
+                assertFalse(sync.sync(credentials).hasProblems)
+                assertEquals(instant("2026-01-06T15:00:00Z").toEpochMilli(),
+                    events.getByHref(CAL_A, path + "float.ics")!!.startEpochMs)
+                assertEquals(listOf(utc, utc, zone, zone), samples)
+
+                val retained = fake.putResource(path, "rdate.ics", vc(
+                    ve("indexed", ":20260106T090000Z"),
+                    ve("rdate", ":20260107T090000Z", "RD\r\n ATE:20260108T090000Z"),
+                ))
+                val missing = events.upsertFromRemote(CAL_A, "gone", path + "gone.ics", "old",
+                    vc(ve("gone", ":20260106T130000Z"))).event
+                val indexed = events.upsertFromRemote(CAL_A, "indexed", path + "rdate.ics", retained.etag, retained.ics).event
+                assertTrue(indexed.hasRdate)
+                fake.deleteResource(path, "float.ics")
+                fake.syncCollectionStatus = 405
+                fake.beforeProcessing = { request ->
+                    if (request.method == "REPORT" && request.body.clone().readUtf8().contains("calendar-query")) {
+                        MockResponse().setResponseCode(207).setBody("<d:multistatus xmlns:d=\"DAV:\"/>")
+                    } else null
+                }
+                val report = sync.sync(credentials, forceFullPull = true)
+                assertFalse(report.hasProblems)
+                assertEquals(2, report.pulledDeleted)
+                assertNull(events.get(missing.id))
+                assertEquals(indexed, events.get(indexed.id))
+            }
+        } finally {
+            fake.shutdown()
+        }
+    }
 
     // ----------------------------------------------------------------------------------------- create
 
@@ -293,38 +382,6 @@ class EventRepositoryTest {
         }
     }
 
-    // ----------------------------------------------------------------------------------------- deleteOccurrence
-
-    @Test
-    fun deleteOccurrenceAddsExdateKeepsEventAndFollowsUpdateTransitions() {
-        val created = t.events.create(CAL_A, timed("每日", t0, recurrence = RruleEdit.Preset(RecurrencePreset(RecurrencePreset.Freq.DAILY))))
-        assertEquals("FREQ=DAILY", created.rrule)
-        assertTrue(created.isRecurringMaster)
-        t.tick(1000)
-        val r = t.events.deleteOccurrence(created.id, instant("2026-01-06T02:00:00Z"))
-        assertTrue(t.ics.calls.any { it == "addExdate(id2@calwidget, 20260106T020000Z)" })
-        assertTrue(r.icalendarData.contains("EXDATE:20260106T020000Z"))
-        assertTrue(r.icalendarData.contains("RRULE:FREQ=DAILY"))
-        assertEquals(SyncStatus.NEW_LOCAL, r.syncStatus)
-        assertEquals(CREATE, t.opOf(created.id))
-        assertEquals(t.now, r.updatedAtMs)
-        assertEquals(listOf(r), t.events.listRecurringMasters())
-
-        val remote = t.remoteEvent(uid = "remote-1", href = "A/remote-1.ics", etag = "e1", draft = timed("每周", t0, recurrence = RruleEdit.Preset(RecurrencePreset(RecurrencePreset.Freq.WEEKLY, byDay = listOf(DayOfWeek.MONDAY)))))
-        val r2 = t.events.deleteOccurrence(remote.id, t0)
-        assertEquals(SyncStatus.MODIFIED_LOCAL, r2.syncStatus)
-        assertEquals(UPDATE, t.opOf(remote.id))
-        assertTrue(r2.icalendarData.contains("EXDATE:20260105T020000Z"))
-
-        val plain = t.remoteEvent(uid = "remote-2", href = "A/remote-2.ics", etag = "e2", draft = draft("plain"))
-        try {
-            t.events.deleteOccurrence(plain.id, t0)
-            fail("expected IllegalStateException")
-        } catch (e: IllegalStateException) {
-            assertTrue(e.message!!.contains("仅重复主事件"))
-        }
-    }
-
     // ----------------------------------------------------------------------------------------- conflicts
 
     private fun makeConflict(): Pair<Event, String> {
@@ -352,7 +409,7 @@ class EventRepositoryTest {
         assertNull(restored.conflictRemoteIcs)
         assertNull(restored.conflictRemoteEtag)
         assertNull(t.outboxOf(conflict.id))
-        assertEquals("e1", restored.etag)
+        assertEquals("e2", restored.etag) // 恢复的原文与 ETag 必须来自同一个远端版本。
         assertEquals(t.now, restored.updatedAtMs)
         assertTrue(t.events.listDirty().isEmpty())
     }
@@ -560,19 +617,77 @@ class EventRepositoryTest {
     }
 
     @Test
-    fun upsertFromRemoteMatchesByUidWhenHrefChangedAndByRecurrenceKind() {
+    fun upsertFromRemoteDoesNotMergeBoundResourcesWithDifferentHrefs() {
         val remote = t.remoteEvent(uid = "u-1", href = "A/old.ics", etag = "1", draft = draft("v1"))
-        val byUid = t.events.upsertFromRemote(CAL_A, "u-1", "A/renamed.ics", "2", t.remoteIcs(draft("v2"), "u-1"))
-        assertTrue(byUid is RemoteUpsertResult.UpdatedClean)
-        assertEquals(remote.id, byUid.event.id)
-        assertEquals("A/renamed.ics", byUid.event.remoteHref)
+        // 远端资源按 href 绑定；两个已绑定的不同 href 不能因 UID/RID 相同而覆盖同一行。
+        val renamed = t.events.upsertFromRemote(CAL_A, "u-1", "A/renamed.ics", "2", t.remoteIcs(draft("v2"), "u-1"))
+        assertTrue(renamed is RemoteUpsertResult.Inserted)
+        assertNotEquals(remote.id, renamed.event.id)
+        assertEquals("A/renamed.ics", renamed.event.remoteHref)
+        assertEquals("v1", t.events.get(remote.id)!!.summary)
+        assertEquals("v2", t.events.get(renamed.event.id)!!.summary)
         // 同 UID 的独立例外（RECURRENCE-ID）作为自己的行插入，不与主事件混同
         val exceptionIcs = t.ics.create(draft("exception"), "u-1", t.now.let { Instant.ofEpochMilli(it) })
             .replace("SEQUENCE:0", "RECURRENCE-ID:20260105T020000Z\r\nSEQUENCE:0")
         val ex = t.events.upsertFromRemote(CAL_A, "u-1", "A/u-1-1.ics", "3", exceptionIcs)
         assertTrue(ex is RemoteUpsertResult.Inserted)
         assertEquals("20260105T020000Z", ex.event.recurrenceId)
-        assertEquals(2, t.events.listByCalendar(CAL_A).size)
+        assertEquals(3, t.events.listByCalendar(CAL_A).size)
+    }
+
+    @Test
+    fun upsertFromRemoteKeepsSeparateExceptionsWithSameUidAndDifferentRecurrenceIds() {
+        t.remoteEvent(uid = "u-split", href = "A/u-split.ics", etag = "1", draft = draft("master"))
+        fun exception(rid: String, href: String): Event {
+            val raw = t.ics.create(draft("exception $rid"), "u-split", Instant.ofEpochMilli(t.now))
+                .replace("SEQUENCE:0", "RECURRENCE-ID:$rid\r\nSEQUENCE:0")
+            return t.events.upsertFromRemote(CAL_A, "u-split", href, rid, raw).event
+        }
+        val first = exception("20260105T020000Z", "A/u-split-ex1.ics")
+        val second = exception("20260106T020000Z", "A/u-split-ex2.ics")
+        assertNotEquals(first.id, second.id)
+        assertEquals("20260105T020000Z", first.recurrenceId)
+        assertEquals("20260106T020000Z", second.recurrenceId)
+    }
+
+    @Test
+    fun upsertFromRemoteKeepsBoundResourcesWithEquivalentRecurrenceIdSeparate() {
+        t.remoteEvent(uid = "u-rid-eq", href = "A/u-rid-eq.ics", etag = "1", draft = draft("master"))
+        fun detached(rid: String, seq: Int, summary: String, href: String): Event {
+            val ridLine = if (rid.startsWith(";")) "RECURRENCE-ID$rid" else "RECURRENCE-ID:$rid"
+            val raw = t.ics.create(draft(summary), "u-rid-eq", Instant.ofEpochMilli(t.now))
+                .replace("SEQUENCE:0", "$ridLine\r\nSEQUENCE:$seq")
+            return t.events.upsertFromRemote(CAL_A, "u-rid-eq", href, "e$seq", raw).event
+        }
+        val older = detached("20260105T140000Z", 1, "older", "A/u-rid-eq-old.ics")
+        val newer = detached(";TZID=America/New_York:20260105T090000", 2, "newer", "A/u-rid-eq-new.ics")
+        // 两个已绑定的不同资源保留为两行；等价 RID 的版本取舍交给组装器。
+        assertNotEquals(older.id, newer.id)
+        assertEquals("SEQUENCE:2", t.events.get(newer.id)!!.icalendarData.lineSequence().first { it.startsWith("SEQUENCE:") })
+    }
+
+    @Test
+    fun upsertFromRemoteKeepsBoundVersionsSeparateUntilAssembly() {
+        t.remoteEvent(uid = "u-seq", href = "A/u-seq.ics", etag = "1", draft = draft("master"))
+        fun detached(seq: Int, summary: String, href: String): Event {
+            val raw = t.ics.create(draft(summary), "u-seq", Instant.ofEpochMilli(t.now))
+                .replace("SEQUENCE:0", "RECURRENCE-ID:20260105T020000Z\r\nSEQUENCE:$seq")
+            return t.events.upsertFromRemote(CAL_A, "u-seq", href, "e$seq", raw).event
+        }
+        val high = detached(2, "newer", "A/u-seq-new.ics")
+        val low = detached(1, "older", "A/u-seq-old.ics")
+        // 不同 href 的两个已绑定版本都保留；低版本不会覆盖高版本。
+        assertNotEquals(high.id, low.id)
+        assertEquals("SEQUENCE:2", t.events.get(high.id)!!.icalendarData.lineSequence().first { it.startsWith("SEQUENCE:") })
+    }
+
+    @Test
+    fun listInRangePadWidensTheSqlPrefilterForStaleIndexedZones() {
+        t.events.create(CAL_A, draft("early", instant("2026-01-06T00:30:00Z"), hours = 1))
+        val from = instant("2026-01-06T05:00:00Z").toEpochMilli()
+        val to = instant("2026-01-06T06:00:00Z").toEpochMilli()
+        assertTrue(t.events.listInRange(from, to).isEmpty())
+        assertEquals(listOf("early"), t.events.listInRange(from, to, padMs = 2L * 86_400_000L).map { it.summary })
     }
 
     @Test

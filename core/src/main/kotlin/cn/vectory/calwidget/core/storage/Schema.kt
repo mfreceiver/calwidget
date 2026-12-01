@@ -12,7 +12,7 @@ class Migration(val from: Int, val to: Int, val apply: (SqlTx) -> Unit)
  * 生产端 `AndroidSqlDatabase` 与测试端 `JdbcSqlDatabase` 共用同一份 DDL 与迁移链，禁止在 app 模块另写 SQL 建表。
  */
 object Schema {
-    const val VERSION = 1
+    const val VERSION = 2
 
     /** v1 全部 DDL（docs/DESIGN.md §4.1 逐字拷贝；执行时按 `;` 拆成单条语句，因为 SQLite 的 exec 一次只跑一条）。 */
     val V1_DDL: String = """
@@ -108,6 +108,38 @@ object Schema {
     /** 迁移链：按 `from` 升序，首条必须从 0 开始且相邻首尾相接（[SchemaMigrator] 校验）。 */
     val MIGRATIONS: List<Migration> = listOf(
         Migration(0, 1) { tx -> statements(V1_DDL).forEach { tx.exec(it) } },
+        Migration(1, 2) { tx ->
+            tx.exec("ALTER TABLE events ADD COLUMN has_rdate INTEGER NOT NULL DEFAULT 1")
+            val resources = tx.query("SELECT id, icalendar_data FROM events") { it.string(0) to it.string(1) }
+            for ((id, ics) in resources) {
+                if (!resourceHasRdate(ics)) tx.exec("UPDATE events SET has_rdate = 0 WHERE id = ?", id)
+            }
+            tx.exec("CREATE INDEX idx_events_rdate ON events(calendar_id, uid) WHERE has_rdate = 1")
+            tx.exec(
+                """CREATE TABLE sync_put_submissions (
+                    event_id TEXT PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
+                    href TEXT NOT NULL,
+                    icalendar_data TEXT NOT NULL,
+                    event_version INTEGER NOT NULL
+                )""",
+            )
+            tx.exec(
+                """CREATE TABLE series_removal_guards (
+                    event_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+                    occurrence_key TEXT NOT NULL,
+                    master_event_id TEXT NOT NULL,
+                    PRIMARY KEY (event_id, occurrence_key, master_event_id)
+                )""",
+            )
+            tx.exec(
+                """CREATE TABLE snoozes (
+                    alarm_key TEXT PRIMARY KEY,
+                    calendar_id TEXT NOT NULL REFERENCES calendars(id) ON DELETE CASCADE,
+                    expected_at_s INTEGER NOT NULL,
+                    due_at_ms INTEGER NOT NULL
+                )""",
+            )
+        },
     )
 
     /**

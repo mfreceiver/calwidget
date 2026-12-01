@@ -1,0 +1,2017 @@
+[
+  {
+    "name": "rfc-wkst-mo",
+    "zone": "America/New_York",
+    "resources": [
+      "master"
+    ],
+    "dates": [
+      "1900-01-01",
+      "2100-01-01"
+    ],
+    "instants": [
+      "1900-01-01T00:00:00Z",
+      "2100-01-01T00:00:00Z"
+    ],
+    "complete": true,
+    "reason": null,
+    "items": [
+      {
+        "slot": "i:1997-08-05T13:00:00Z",
+        "start": "1997-08-05T13:00:00Z",
+        "end": "1997-08-05T13:01:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "i:1997-08-10T13:00:00Z",
+        "start": "1997-08-10T13:00:00Z",
+        "end": "1997-08-10T13:01:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "i:1997-08-19T13:00:00Z",
+        "start": "1997-08-19T13:00:00Z",
+        "end": "1997-08-19T13:01:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "i:1997-08-24T13:00:00Z",
+        "start": "1997-08-24T13:00:00Z",
+        "end": "1997-08-24T13:01:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      }
+    ],
+    "absent": []
+  },
+  {
+    "name": "rfc-wkst-su",
+    "zone": "America/New_York",
+    "resources": [
+      "master"
+    ],
+    "dates": [
+      "1900-01-01",
+      "2100-01-01"
+    ],
+    "instants": [
+      "1900-01-01T00:00:00Z",
+      "2100-01-01T00:00:00Z"
+    ],
+    "complete": true,
+    "reason": null,
+    "items": [
+      {
+        "slot": "i:1997-08-05T13:00:00Z",
+        "start": "1997-08-05T13:00:00Z",
+        "end": "1997-08-05T13:01:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "i:1997-08-17T13:00:00Z",
+        "start": "1997-08-17T13:00:00Z",
+        "end": "1997-08-17T13:01:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "i:1997-08-19T13:00:00Z",
+        "start": "1997-08-19T13:00:00Z",
+        "end": "1997-08-19T13:01:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "i:1997-08-31T13:00:00Z",
+        "start": "1997-08-31T13:00:00Z",
+        "end": "1997-08-31T13:01:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      }
+    ],
+    "absent": []
+  },
+  {
+    "name": "rfc-invalid-monthday",
+    "zone": "America/New_York",
+    "resources": [
+      "master"
+    ],
+    "dates": [
+      "1900-01-01",
+      "2100-01-01"
+    ],
+    "instants": [
+      "1900-01-01T00:00:00Z",
+      "2100-01-01T00:00:00Z"
+    ],
+    "complete": true,
+    "reason": null,
+    "items": [
+      {
+        "slot": "i:2007-01-15T14:00:00Z",
+        "start": "2007-01-15T14:00:00Z",
+        "end": "2007-01-15T14:01:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "i:2007-01-30T14:00:00Z",
+        "start": "2007-01-30T14:00:00Z",
+        "end": "2007-01-30T14:01:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "i:2007-02-15T14:00:00Z",
+        "start": "2007-02-15T14:00:00Z",
+        "end": "2007-02-15T14:01:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "i:2007-03-15T13:00:00Z",
+        "start": "2007-03-15T13:00:00Z",
+        "end": "2007-03-15T13:01:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "i:2007-03-30T13:00:00Z",
+        "start": "2007-03-30T13:00:00Z",
+        "end": "2007-03-30T13:01:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      }
+    ],
+    "absent": []
+  },
+  {
+    "name": "rfc-negative-ordinal",
+    "zone": "America/New_York",
+    "resources": [
+      "master"
+    ],
+    "dates": [
+      "1900-01-01",
+      "2100-01-01"
+    ],
+    "instants": [
+      "1900-01-01T00:00:00Z",
+      "2100-01-01T00:00:00Z"
+    ],
+    "complete": true,
+    "reason": null,
+    "items": [
+      {
+        "slot": "i:1997-09-22T13:00:00Z",
+        "start": "1997-09-22T13:00:00Z",
+        "end": "1997-09-22T13:01:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "i:1997-10-20T13:00:00Z",
+        "start": "1997-10-20T13:00:00Z",
+        "end": "1997-10-20T13:01:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "i:1997-11-17T14:00:00Z",
+        "start": "1997-11-17T14:00:00Z",
+        "end": "1997-11-17T14:01:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "i:1997-12-22T14:00:00Z",
+        "start": "1997-12-22T14:00:00Z",
+        "end": "1997-12-22T14:01:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      }
+    ],
+    "absent": []
+  },
+  {
+    "name": "rfc-weekno-new-year",
+    "zone": "UTC",
+    "resources": [
+      "master"
+    ],
+    "dates": [
+      "1900-01-01",
+      "2100-01-01"
+    ],
+    "instants": [
+      "1900-01-01T00:00:00Z",
+      "2100-01-01T00:00:00Z"
+    ],
+    "complete": true,
+    "reason": null,
+    "items": [
+      {
+        "slot": "d:2019-12-30",
+        "start": "2019-12-30",
+        "end": "2019-12-31",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "d:2021-01-04",
+        "start": "2021-01-04",
+        "end": "2021-01-05",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "d:2022-01-03",
+        "start": "2022-01-03",
+        "end": "2022-01-04",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      }
+    ],
+    "absent": []
+  },
+  {
+    "name": "rfc-yearly-negative-ordinal",
+    "zone": "UTC",
+    "resources": [
+      "master"
+    ],
+    "dates": [
+      "1900-01-01",
+      "2100-01-01"
+    ],
+    "instants": [
+      "1900-01-01T00:00:00Z",
+      "2100-01-01T00:00:00Z"
+    ],
+    "complete": true,
+    "reason": null,
+    "items": [
+      {
+        "slot": "i:2023-12-26T09:00:00Z",
+        "start": "2023-12-26T09:00:00Z",
+        "end": "2023-12-26T09:01:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "i:2024-12-31T09:00:00Z",
+        "start": "2024-12-31T09:00:00Z",
+        "end": "2024-12-31T09:01:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "i:2025-12-30T09:00:00Z",
+        "start": "2025-12-30T09:00:00Z",
+        "end": "2025-12-30T09:01:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      }
+    ],
+    "absent": []
+  },
+  {
+    "name": "rfc-leap-year-day",
+    "zone": "UTC",
+    "resources": [
+      "master"
+    ],
+    "dates": [
+      "1900-01-01",
+      "2100-01-01"
+    ],
+    "instants": [
+      "1900-01-01T00:00:00Z",
+      "2100-01-01T00:00:00Z"
+    ],
+    "complete": true,
+    "reason": null,
+    "items": [
+      {
+        "slot": "d:2020-03-01",
+        "start": "2020-03-01",
+        "end": "2020-03-02",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "d:2020-12-31",
+        "start": "2020-12-31",
+        "end": "2021-01-01",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "d:2021-03-02",
+        "start": "2021-03-02",
+        "end": "2021-03-03",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "d:2021-12-31",
+        "start": "2021-12-31",
+        "end": "2022-01-01",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      }
+    ],
+    "absent": []
+  },
+  {
+    "name": "rfc-gap-before-setpos",
+    "zone": "America/New_York",
+    "resources": [
+      "master"
+    ],
+    "dates": [
+      "1900-01-01",
+      "2100-01-01"
+    ],
+    "instants": [
+      "1900-01-01T00:00:00Z",
+      "2100-01-01T00:00:00Z"
+    ],
+    "complete": true,
+    "reason": null,
+    "items": [
+      {
+        "slot": "i:2026-02-08T07:30:00Z",
+        "start": "2026-02-08T07:30:00Z",
+        "end": "2026-02-08T07:31:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "i:2026-03-09T06:30:00Z",
+        "start": "2026-03-09T06:30:00Z",
+        "end": "2026-03-09T06:31:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "i:2026-04-08T06:30:00Z",
+        "start": "2026-04-08T06:30:00Z",
+        "end": "2026-04-08T06:31:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      }
+    ],
+    "absent": []
+  },
+  {
+    "name": "apia-until-gap-edge",
+    "zone": "Pacific/Apia",
+    "resources": [
+      "master"
+    ],
+    "dates": [
+      "1900-01-01",
+      "2100-01-01"
+    ],
+    "instants": [
+      "1900-01-01T00:00:00Z",
+      "2100-01-01T00:00:00Z"
+    ],
+    "complete": true,
+    "reason": null,
+    "items": [
+      {
+        "slot": "i:2011-12-30T09:58:00Z",
+        "start": "2011-12-30T09:58:00Z",
+        "end": "2011-12-30T09:59:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "i:2011-12-30T10:00:00Z",
+        "start": "2011-12-30T10:00:00Z",
+        "end": "2011-12-30T10:01:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      }
+    ],
+    "absent": []
+  },
+  {
+    "name": "lord-howe-until-gap-edge",
+    "zone": "Australia/Lord_Howe",
+    "resources": [
+      "master"
+    ],
+    "dates": [
+      "1900-01-01",
+      "2100-01-01"
+    ],
+    "instants": [
+      "1900-01-01T00:00:00Z",
+      "2100-01-01T00:00:00Z"
+    ],
+    "complete": true,
+    "reason": null,
+    "items": [
+      {
+        "slot": "i:2026-10-03T15:29:30Z",
+        "start": "2026-10-03T15:29:30Z",
+        "end": "2026-10-03T15:30:30Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "i:2026-10-03T15:34:30Z",
+        "start": "2026-10-03T15:34:30Z",
+        "end": "2026-10-03T15:35:30Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      }
+    ],
+    "absent": []
+  },
+  {
+    "name": "monrovia-subminute-gap",
+    "zone": "Africa/Monrovia",
+    "resources": [
+      "master"
+    ],
+    "dates": [
+      "1900-01-01",
+      "2100-01-01"
+    ],
+    "instants": [
+      "1900-01-01T00:00:00Z",
+      "2100-01-01T00:00:00Z"
+    ],
+    "complete": true,
+    "reason": null,
+    "items": [
+      {
+        "slot": "i:1972-01-07T00:43:30Z",
+        "start": "1972-01-07T00:43:30Z",
+        "end": "1972-01-07T00:44:30Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "i:1972-01-07T00:45:00Z",
+        "start": "1972-01-07T00:45:00Z",
+        "end": "1972-01-07T00:46:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      }
+    ],
+    "absent": []
+  },
+  {
+    "name": "colombo-midnight-gap",
+    "zone": "Asia/Colombo",
+    "resources": [
+      "master"
+    ],
+    "dates": [
+      "1900-01-01",
+      "2100-01-01"
+    ],
+    "instants": [
+      "1900-01-01T00:00:00Z",
+      "2100-01-01T00:00:00Z"
+    ],
+    "complete": true,
+    "reason": null,
+    "items": [
+      {
+        "slot": "i:1996-05-24T18:29:00Z",
+        "start": "1996-05-24T18:29:00Z",
+        "end": "1996-05-24T18:30:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "i:1996-05-24T18:30:00Z",
+        "start": "1996-05-24T18:30:00Z",
+        "end": "1996-05-24T18:31:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      }
+    ],
+    "absent": []
+  },
+  {
+    "name": "sao-paulo-explicit-gap",
+    "zone": "America/Sao_Paulo",
+    "resources": [
+      "master"
+    ],
+    "dates": [
+      "1900-01-01",
+      "2100-01-01"
+    ],
+    "instants": [
+      "1900-01-01T00:00:00Z",
+      "2100-01-01T00:00:00Z"
+    ],
+    "complete": true,
+    "reason": null,
+    "items": [
+      {
+        "slot": "i:2018-11-04T03:15:00Z",
+        "start": "2018-11-04T03:15:00Z",
+        "end": "2018-11-04T03:16:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "i:2018-11-05T02:15:00Z",
+        "start": "2018-11-05T02:15:00Z",
+        "end": "2018-11-05T02:16:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      }
+    ],
+    "absent": []
+  },
+  {
+    "name": "sao-paulo-adjacent-day",
+    "zone": "America/Sao_Paulo",
+    "resources": [
+      "master"
+    ],
+    "dates": [
+      "2018-11-04",
+      "2018-11-05"
+    ],
+    "instants": [
+      "2018-11-04T03:00:00Z",
+      "2018-11-05T02:00:00Z"
+    ],
+    "complete": true,
+    "reason": null,
+    "items": [],
+    "absent": []
+  },
+  {
+    "name": "apia-all-day",
+    "zone": "Pacific/Apia",
+    "resources": [
+      "master"
+    ],
+    "dates": [
+      "1900-01-01",
+      "2100-01-01"
+    ],
+    "instants": [
+      "1900-01-01T00:00:00Z",
+      "2100-01-01T00:00:00Z"
+    ],
+    "complete": true,
+    "reason": null,
+    "items": [
+      {
+        "slot": "d:2011-12-29",
+        "start": "2011-12-29",
+        "end": "2011-12-31",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "d:2011-12-30",
+        "start": "2011-12-30",
+        "end": "2012-01-01",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "d:2011-12-31",
+        "start": "2011-12-31",
+        "end": "2012-01-02",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      }
+    ],
+    "absent": []
+  },
+  {
+    "name": "apia-empty-instant-window",
+    "zone": "Pacific/Apia",
+    "resources": [
+      "master"
+    ],
+    "dates": [
+      "2011-12-30",
+      "2011-12-31"
+    ],
+    "instants": [
+      "2011-12-30T10:00:00Z",
+      "2011-12-30T10:00:00Z"
+    ],
+    "complete": true,
+    "reason": null,
+    "items": [
+      {
+        "slot": "d:2011-12-29",
+        "start": "2011-12-29",
+        "end": "2011-12-31",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "d:2011-12-30",
+        "start": "2011-12-30",
+        "end": "2012-01-01",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      }
+    ],
+    "absent": []
+  },
+  {
+    "name": "fold-mixed-slots",
+    "zone": "America/New_York",
+    "resources": [
+      "master"
+    ],
+    "dates": [
+      "1900-01-01",
+      "2100-01-01"
+    ],
+    "instants": [
+      "1900-01-01T00:00:00Z",
+      "2100-01-01T00:00:00Z"
+    ],
+    "complete": true,
+    "reason": null,
+    "items": [
+      {
+        "slot": "w:2024-11-03T01:30",
+        "start": "2024-11-03T05:30:00Z",
+        "end": "2024-11-03T06:30:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "i:2024-11-03T05:30:00Z",
+        "start": "2024-11-03T05:30:00Z",
+        "end": "2024-11-03T06:30:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "i:2024-11-03T06:30:00Z",
+        "start": "2024-11-03T06:30:00Z",
+        "end": "2024-11-03T07:30:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      }
+    ],
+    "absent": []
+  },
+  {
+    "name": "fold-exclude-wall",
+    "zone": "America/New_York",
+    "resources": [
+      "master"
+    ],
+    "dates": [
+      "1900-01-01",
+      "2100-01-01"
+    ],
+    "instants": [
+      "1900-01-01T00:00:00Z",
+      "2100-01-01T00:00:00Z"
+    ],
+    "complete": true,
+    "reason": null,
+    "items": [
+      {
+        "slot": "i:2024-11-03T05:30:00Z",
+        "start": "2024-11-03T05:30:00Z",
+        "end": "2024-11-03T06:30:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "i:2024-11-03T06:30:00Z",
+        "start": "2024-11-03T06:30:00Z",
+        "end": "2024-11-03T07:30:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      }
+    ],
+    "absent": [
+      "w:2024-11-03T01:30"
+    ]
+  },
+  {
+    "name": "fold-change-device-zone",
+    "zone": "UTC",
+    "resources": [
+      "master"
+    ],
+    "dates": [
+      "1900-01-01",
+      "2100-01-01"
+    ],
+    "instants": [
+      "1900-01-01T00:00:00Z",
+      "2100-01-01T00:00:00Z"
+    ],
+    "complete": true,
+    "reason": null,
+    "items": [
+      {
+        "slot": "w:2024-11-03T01:30",
+        "start": "2024-11-03T01:30:00Z",
+        "end": "2024-11-03T02:30:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "i:2024-11-03T05:30:00Z",
+        "start": "2024-11-03T05:30:00Z",
+        "end": "2024-11-03T06:30:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "i:2024-11-03T06:30:00Z",
+        "start": "2024-11-03T06:30:00Z",
+        "end": "2024-11-03T07:30:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      }
+    ],
+    "absent": []
+  },
+  {
+    "name": "floating-exdate-system-candidate",
+    "zone": "UTC",
+    "resources": [
+      "master"
+    ],
+    "dates": [
+      "1900-01-01",
+      "2100-01-01"
+    ],
+    "instants": [
+      "2024-01-02T13:00:00Z",
+      "2024-01-02T16:00:00Z"
+    ],
+    "complete": true,
+    "reason": null,
+    "items": [],
+    "absent": [
+      "i:2024-01-02T14:00:00Z"
+    ],
+    "outsideWindow": [
+      {
+        "slot": "i:2024-01-02T09:00:00Z",
+        "start": "2024-01-02T09:00:00Z",
+        "end": "2024-01-02T10:00:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      }
+    ]
+  },
+  {
+    "name": "floating-exdate-master-candidate",
+    "zone": "UTC",
+    "resources": [
+      "master"
+    ],
+    "dates": [
+      "1900-01-01",
+      "2100-01-01"
+    ],
+    "instants": [
+      "2024-01-02T13:00:00Z",
+      "2024-01-02T16:00:00Z"
+    ],
+    "complete": true,
+    "reason": null,
+    "items": [],
+    "absent": [
+      "i:2024-01-02T14:00:00Z"
+    ]
+  },
+  {
+    "name": "floating-exdate-new-york-1400",
+    "zone": "UTC",
+    "resources": [
+      "master"
+    ],
+    "dates": [
+      "1900-01-01",
+      "2100-01-01"
+    ],
+    "instants": [
+      "2026-03-01T00:00:00Z",
+      "2026-03-11T00:00:00Z"
+    ],
+    "complete": true,
+    "reason": null,
+    "items": [
+      {
+        "slot": "i:2026-03-01T14:00:00Z",
+        "start": "2026-03-01T14:00:00Z",
+        "end": "2026-03-01T15:00:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "i:2026-03-02T14:00:00Z",
+        "start": "2026-03-02T14:00:00Z",
+        "end": "2026-03-02T15:00:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "i:2026-03-03T14:00:00Z",
+        "start": "2026-03-03T14:00:00Z",
+        "end": "2026-03-03T15:00:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      }
+    ],
+    "absent": []
+  },
+  {
+    "name": "floating-master-absolute-rid",
+    "zone": "America/New_York",
+    "resources": [
+      "master",
+      "wall-rid",
+      "absolute-rid"
+    ],
+    "dates": [
+      "1900-01-01",
+      "2100-01-01"
+    ],
+    "instants": [
+      "2026-11-01T04:00:00Z",
+      "2026-11-02T05:00:00Z"
+    ],
+    "complete": true,
+    "reason": null,
+    "items": [
+      {
+        "slot": "i:2026-11-01T05:30:00Z",
+        "start": "2026-11-01T09:00:00Z",
+        "end": "2026-11-01T10:00:00Z",
+        "owner": "absolute-rid:0",
+        "master": "master:0",
+        "summary": "测试事件",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "i:2026-11-01T06:30:00Z",
+        "start": "2026-11-01T06:30:00Z",
+        "end": "2026-11-01T08:30:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "w:2026-11-01T01:30",
+        "start": "2026-11-01T09:00:00Z",
+        "end": "2026-11-01T10:00:00Z",
+        "owner": "wall-rid:0",
+        "master": "master:0",
+        "summary": "测试事件",
+        "location": null,
+        "description": null,
+        "alarms": []
+      }
+    ],
+    "absent": []
+  },
+  {
+    "name": "rdate-only-period",
+    "zone": "UTC",
+    "resources": [
+      "master"
+    ],
+    "dates": [
+      "1900-01-01",
+      "2100-01-01"
+    ],
+    "instants": [
+      "1900-01-01T00:00:00Z",
+      "2100-01-01T00:00:00Z"
+    ],
+    "complete": true,
+    "reason": null,
+    "items": [
+      {
+        "slot": "i:2024-01-03T09:00:00Z",
+        "start": "2024-01-03T09:00:00Z",
+        "end": "2024-01-03T10:00:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      }
+    ],
+    "absent": [
+      "i:2024-01-01T09:00:00Z"
+    ]
+  },
+  {
+    "name": "count-until-exdate-rdate",
+    "zone": "UTC",
+    "resources": [
+      "master"
+    ],
+    "dates": [
+      "1900-01-01",
+      "2100-01-01"
+    ],
+    "instants": [
+      "1900-01-01T00:00:00Z",
+      "2100-01-01T00:00:00Z"
+    ],
+    "complete": false,
+    "items": [],
+    "absent": [],
+    "reasons": [
+      "UNSUPPORTED"
+    ],
+    "indeterminate": [
+      "i:2024-01-01T09:00:00Z",
+      "i:2024-01-05T09:00:00Z"
+    ]
+  },
+  {
+    "name": "count-exdate-rdate",
+    "zone": "UTC",
+    "resources": [
+      "master"
+    ],
+    "dates": [
+      "1900-01-01",
+      "2100-01-01"
+    ],
+    "instants": [
+      "1900-01-01T00:00:00Z",
+      "2100-01-01T00:00:00Z"
+    ],
+    "complete": true,
+    "reason": null,
+    "items": [
+      {
+        "slot": "i:2024-01-01T09:00:00Z",
+        "start": "2024-01-01T09:00:00Z",
+        "end": "2024-01-01T09:01:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "i:2024-01-03T09:00:00Z",
+        "start": "2024-01-03T09:00:00Z",
+        "end": "2024-01-03T09:01:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "i:2024-01-04T09:00:00Z",
+        "start": "2024-01-04T09:00:00Z",
+        "end": "2024-01-04T09:01:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "i:2024-01-05T09:00:00Z",
+        "start": "2024-01-05T09:00:00Z",
+        "end": "2024-01-05T09:01:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      }
+    ],
+    "absent": [
+      "i:2024-01-02T09:00:00Z",
+      "i:2024-01-06T09:00:00Z"
+    ]
+  },
+  {
+    "name": "until-exdate-rdate",
+    "zone": "UTC",
+    "resources": [
+      "master"
+    ],
+    "dates": [
+      "1900-01-01",
+      "2100-01-01"
+    ],
+    "instants": [
+      "1900-01-01T00:00:00Z",
+      "2100-01-01T00:00:00Z"
+    ],
+    "complete": true,
+    "reason": null,
+    "items": [
+      {
+        "slot": "i:2024-01-01T09:00:00Z",
+        "start": "2024-01-01T09:00:00Z",
+        "end": "2024-01-01T09:01:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "i:2024-01-03T09:00:00Z",
+        "start": "2024-01-03T09:00:00Z",
+        "end": "2024-01-03T09:01:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "i:2024-01-05T09:00:00Z",
+        "start": "2024-01-05T09:00:00Z",
+        "end": "2024-01-05T09:01:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      }
+    ],
+    "absent": [
+      "i:2024-01-02T09:00:00Z",
+      "i:2024-01-04T09:00:00Z"
+    ]
+  },
+  {
+    "name": "dtstart-after-until-rdate",
+    "zone": "UTC",
+    "resources": [
+      "master"
+    ],
+    "dates": [
+      "1900-01-01",
+      "2100-01-01"
+    ],
+    "instants": [
+      "1900-01-01T00:00:00Z",
+      "2100-01-01T00:00:00Z"
+    ],
+    "complete": true,
+    "reason": null,
+    "items": [
+      {
+        "slot": "i:2024-01-05T09:00:00Z",
+        "start": "2024-01-05T09:00:00Z",
+        "end": "2024-01-05T09:01:00Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      }
+    ],
+    "absent": [
+      "i:2024-01-01T09:00:00Z"
+    ]
+  },
+  {
+    "name": "leap-second",
+    "zone": "UTC",
+    "resources": [
+      "master"
+    ],
+    "dates": [
+      "1900-01-01",
+      "2100-01-01"
+    ],
+    "instants": [
+      "1900-01-01T00:00:00Z",
+      "2100-01-01T00:00:00Z"
+    ],
+    "complete": true,
+    "reason": null,
+    "items": [
+      {
+        "slot": "i:2016-12-31T23:59:59Z",
+        "start": "2016-12-31T23:59:59Z",
+        "end": "2017-01-01T00:00:59Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": [
+          "0:2016-12-31T23:59:59Z"
+        ]
+      }
+    ],
+    "absent": []
+  },
+  {
+    "name": "sequence-tie-cross-type",
+    "zone": "UTC",
+    "resources": [
+      "master",
+      "a-copy",
+      "b-copy",
+      "z-copy"
+    ],
+    "dates": [
+      "1900-01-01",
+      "2100-01-01"
+    ],
+    "instants": [
+      "1900-01-01T00:00:00Z",
+      "2100-01-01T00:00:00Z"
+    ],
+    "complete": true,
+    "reason": null,
+    "items": [
+      {
+        "slot": "d:2024-01-01",
+        "start": "2024-01-01",
+        "end": "2024-01-02",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "d:2024-01-02",
+        "start": "2026-07-01T11:00:00Z",
+        "end": "2026-07-01T12:00:00Z",
+        "owner": "b-copy:1",
+        "master": "master:0",
+        "summary": "winner",
+        "location": "place",
+        "description": "effective",
+        "alarms": [
+          "0:PT-15M",
+          "1:2026-07-01T10:00:00Z"
+        ]
+      }
+    ],
+    "absent": []
+  },
+  {
+    "name": "no-master",
+    "zone": "UTC",
+    "resources": [
+      "orphan"
+    ],
+    "dates": [
+      "1900-01-01",
+      "2100-01-01"
+    ],
+    "instants": [
+      "1900-01-01T00:00:00Z",
+      "2100-01-01T00:00:00Z"
+    ],
+    "complete": true,
+    "reason": null,
+    "items": [
+      {
+        "slot": "i:2024-01-01T09:00:00Z",
+        "start": "2024-01-02",
+        "end": "2024-01-03",
+        "owner": "orphan:0",
+        "master": null,
+        "summary": "orphan",
+        "location": null,
+        "description": null,
+        "alarms": []
+      }
+    ],
+    "absent": []
+  },
+  {
+    "name": "tombstone-suppresses-higher-sequence",
+    "zone": "UTC",
+    "resources": [
+      "master",
+      "active",
+      "cancel"
+    ],
+    "dates": [
+      "1900-01-01",
+      "2100-01-01"
+    ],
+    "instants": [
+      "1900-01-01T00:00:00Z",
+      "2100-01-01T00:00:00Z"
+    ],
+    "complete": true,
+    "reason": null,
+    "items": [
+      {
+        "slot": "d:2024-01-01",
+        "start": "2024-01-01",
+        "end": "2024-01-02",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "d:2024-01-02",
+        "start": "2024-01-03",
+        "end": "2024-01-04",
+        "owner": "active:0",
+        "master": "master:0",
+        "summary": "active",
+        "location": null,
+        "description": null,
+        "alarms": []
+      }
+    ],
+    "absent": [
+      "d:2024-01-03"
+    ]
+  },
+  {
+    "name": "unsupported-range",
+    "zone": "UTC",
+    "resources": [
+      "master"
+    ],
+    "dates": [
+      "1900-01-01",
+      "2100-01-01"
+    ],
+    "instants": [
+      "1900-01-01T00:00:00Z",
+      "2100-01-01T00:00:00Z"
+    ],
+    "complete": false,
+    "reason": "UNSUPPORTED",
+    "items": [],
+    "absent": [],
+    "indeterminate": [
+      "d:2024-01-01",
+      "d:2024-01-02",
+      "d:2024-01-03"
+    ]
+  },
+  {
+    "name": "unsupported-range-losing-version",
+    "zone": "UTC",
+    "resources": [
+      "master",
+      "active"
+    ],
+    "dates": [
+      "2024-01-01",
+      "2026-01-01"
+    ],
+    "instants": [
+      "2024-01-01T00:00:00Z",
+      "2024-01-01T00:00:00Z"
+    ],
+    "complete": false,
+    "reason": "UNSUPPORTED",
+    "items": [],
+    "absent": [],
+    "indeterminate": [
+      "d:2024-01-01",
+      "d:2024-01-02",
+      "d:2024-01-04"
+    ]
+  },
+  {
+    "name": "rfc-yearly-weekno-default-weekday",
+    "zone": "UTC",
+    "resources": [
+      "master"
+    ],
+    "dates": [
+      "2024-01-01",
+      "2026-01-01"
+    ],
+    "instants": [
+      "2024-01-01T00:00:00Z",
+      "2024-01-01T00:00:00Z"
+    ],
+    "complete": true,
+    "reason": null,
+    "items": [
+      {
+        "slot": "d:2024-01-03",
+        "start": "2024-01-03",
+        "end": "2024-01-04",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "d:2025-01-01",
+        "start": "2025-01-01",
+        "end": "2025-01-02",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      }
+    ],
+    "absent": [
+      "d:2024-01-04",
+      "d:2024-12-30",
+      "d:2025-12-31"
+    ]
+  },
+  {
+    "name": "rfc-yearly-monthday-default-month",
+    "zone": "UTC",
+    "resources": [
+      "master"
+    ],
+    "dates": [
+      "2024-01-01",
+      "2026-01-01"
+    ],
+    "instants": [
+      "2024-01-01T00:00:00Z",
+      "2024-01-01T00:00:00Z"
+    ],
+    "complete": true,
+    "reason": null,
+    "items": [
+      {
+        "slot": "d:2024-03-15",
+        "start": "2024-03-15",
+        "end": "2024-03-16",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "d:2025-03-15",
+        "start": "2025-03-15",
+        "end": "2025-03-16",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      }
+    ],
+    "absent": [
+      "d:2024-04-15",
+      "d:2025-01-15",
+      "d:2026-03-15"
+    ]
+ },
+  {
+    "name": "mixed-all-day-references",
+    "zone": "UTC",
+    "resources": [
+      "master"
+    ],
+    "dates": [
+      "2011-12-28",
+      "2024-12-03"
+    ],
+    "instants": [
+      "2011-12-28T00:00:00Z",
+      "2024-12-03T00:00:00Z"
+    ],
+    "complete": true,
+    "reason": null,
+    "items": [
+      {
+        "slot": "d:2011-12-29",
+        "start": "2011-12-29",
+        "end": "2011-12-30",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "d:2011-12-31",
+        "start": "2024-06-03",
+        "end": "2024-06-04",
+        "owner": "master:2",
+        "master": "master:0",
+        "summary": "Apia override",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "d:2024-06-01",
+        "start": "2024-06-03",
+        "end": "2024-06-04",
+        "owner": "master:1",
+        "master": "master:0",
+        "summary": "New York override",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "d:2024-06-02",
+        "start": "2024-06-03",
+        "end": "2024-06-04",
+        "owner": "master:3",
+        "master": "master:0",
+        "summary": "Floating override",
+        "location": null,
+        "description": null,
+        "alarms": []
+      }
+    ],
+    "absent": [
+      "d:2011-12-30"
+    ],
+    "additionalZones": [
+      "America/Los_Angeles"
+    ],
+    "exactCount": 4
+  },
+  {
+    "name": "mixed-absolute-date-fold",
+    "zone": "UTC",
+    "resources": [
+      "master"
+    ],
+    "dates": [
+      "2011-12-28",
+      "2024-12-03"
+    ],
+    "instants": [
+      "2011-12-28T00:00:00Z",
+      "2024-12-03T00:00:00Z"
+    ],
+    "complete": true,
+    "reason": null,
+    "items": [
+      {
+        "slot": "i:2024-01-01T06:30:45Z",
+        "start": "2024-01-01T06:30:45Z",
+        "end": "2024-01-01T07:30:45Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "i:2024-11-03T05:30:45Z",
+        "start": "2024-12-01T12:00:00Z",
+        "end": "2024-12-01T13:00:00Z",
+        "owner": "master:1",
+        "master": "master:0",
+        "summary": "DATE override",
+        "location": null,
+        "description": null,
+        "alarms": []
+      }
+    ],
+    "absent": [
+      "i:2024-11-03T06:30:45Z"
+    ],
+    "additionalZones": [
+      "America/Los_Angeles"
+    ],
+    "exactCount": 2
+  },
+  {
+    "name": "mixed-absolute-date-gap",
+    "zone": "UTC",
+    "resources": [
+      "master"
+    ],
+    "dates": [
+      "2011-12-28",
+      "2024-12-03"
+    ],
+    "instants": [
+      "2011-12-28T00:00:00Z",
+      "2024-12-03T00:00:00Z"
+    ],
+    "complete": true,
+    "reason": null,
+    "items": [
+      {
+        "slot": "i:2024-01-01T07:30:45Z",
+        "start": "2024-01-01T07:30:45Z",
+        "end": "2024-01-01T08:30:45Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "i:2024-03-10T07:30:45Z",
+        "start": "2024-12-01T12:00:00Z",
+        "end": "2024-12-01T13:00:00Z",
+        "owner": "master:1",
+        "master": "master:0",
+        "summary": "DATE override",
+        "location": null,
+        "description": null,
+        "alarms": []
+      }
+    ],
+    "absent": [
+      "i:2024-03-10T06:30:45Z"
+    ],
+    "additionalZones": [
+      "America/Los_Angeles"
+    ],
+    "exactCount": 2
+  },
+  {
+    "name": "mixed-floating-date",
+    "zone": "UTC",
+    "resources": [
+      "master"
+    ],
+    "dates": [
+      "2011-12-28",
+      "2024-12-03"
+    ],
+    "instants": [
+      "2011-12-28T00:00:00Z",
+      "2024-12-03T00:00:00Z"
+    ],
+    "complete": true,
+    "reason": null,
+    "items": [
+      {
+        "slot": "w:2024-03-09T02:30:45",
+        "start": "2024-03-09T02:30:45Z",
+        "end": "2024-03-09T03:30:45Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "w:2024-03-10T02:30:45",
+        "start": "2024-03-10T04:00:00Z",
+        "end": "2024-03-10T05:00:00Z",
+        "owner": "master:1",
+        "master": "master:0",
+        "summary": "DATE override",
+        "location": null,
+        "description": null,
+        "alarms": []
+      }
+    ],
+    "absent": [
+      "w:2024-03-10T03:30:45",
+      "w:2024-03-10T04:00"
+    ],
+    "exactCount": 2
+  },
+  {
+    "name": "mixed-floating-date",
+    "zone": "America/Los_Angeles",
+    "resources": [
+      "master"
+    ],
+    "dates": [
+      "2011-12-28",
+      "2024-12-03"
+    ],
+    "instants": [
+      "2011-12-28T00:00:00Z",
+      "2024-12-03T00:00:00Z"
+    ],
+    "complete": true,
+    "reason": null,
+    "items": [
+      {
+        "slot": "w:2024-03-09T02:30:45",
+        "start": "2024-03-09T10:30:45Z",
+        "end": "2024-03-09T11:30:45Z",
+        "owner": "master:0",
+        "master": "master:0",
+        "summary": "master",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "w:2024-03-10T02:30:45",
+        "start": "2024-03-10T11:00:00Z",
+        "end": "2024-03-10T12:00:00Z",
+        "owner": "master:1",
+        "master": "master:0",
+        "summary": "DATE override",
+        "location": null,
+        "description": null,
+        "alarms": []
+      }
+    ],
+    "absent": [
+      "w:2024-03-10T03:30:45",
+      "w:2024-03-10T04:00"
+    ],
+    "exactCount": 2
+  },
+  {
+    "name": "interrupted-override-scan",
+    "zone": "UTC",
+    "resources": [
+      "master"
+    ],
+    "dates": [
+      "2024-06-01",
+      "2024-06-05"
+    ],
+    "instants": [
+      "2024-06-01T00:00:00Z",
+      "2024-06-05T00:00:00Z"
+    ],
+    "complete": true,
+    "reason": null,
+    "items": [
+      {
+        "slot": "d:2024-06-01",
+        "start": "2024-06-04",
+        "end": "2024-06-05",
+        "owner": "master:1",
+        "master": "master:0",
+        "summary": "Confirmed override",
+        "location": null,
+        "description": null,
+        "alarms": []
+      }
+    ],
+    "absent": [
+      "d:2024-06-03"
+    ],
+    "outsideWindow": [
+      {
+        "slot": "d:2024-06-02",
+        "start": "2024-06-06",
+        "end": "2024-06-07",
+        "owner": "master:2",
+        "master": "master:0",
+        "summary": "Moved out",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "d:2024-06-04",
+        "start": "2024-06-07",
+        "end": "2024-06-08",
+        "owner": "master:4",
+        "master": "master:0",
+        "summary": "Also moved out",
+        "location": null,
+        "description": null,
+        "alarms": []
+      }
+    ],
+    "exactCount": 7
+  },
+  {
+    "name": "interrupted-override-scan",
+    "zone": "UTC",
+    "resources": [
+      "master"
+    ],
+    "dates": [
+      "2024-06-01",
+      "2024-06-05"
+    ],
+    "instants": [
+      "2024-06-01T00:00:00Z",
+      "2024-06-05T00:00:00Z"
+    ],
+    "complete": false,
+    "reason": "STEPS",
+    "items": [
+      {
+        "slot": "d:2024-06-01",
+        "start": "2024-06-04",
+        "end": "2024-06-05",
+        "owner": "master:1",
+        "master": "master:0",
+        "summary": "Confirmed override",
+        "location": null,
+        "description": null,
+        "alarms": []
+      }
+    ],
+    "absent": [
+      "d:2024-06-03"
+    ],
+    "outsideWindow": [
+      {
+        "slot": "d:2024-06-02",
+        "start": "2024-06-06",
+        "end": "2024-06-07",
+        "owner": "master:2",
+        "master": "master:0",
+        "summary": "Moved out",
+        "location": null,
+        "description": null,
+        "alarms": []
+      },
+      {
+        "slot": "d:2024-06-04",
+        "start": "2024-06-07",
+        "end": "2024-06-08",
+        "owner": "master:4",
+        "master": "master:0",
+        "summary": "Also moved out",
+        "location": null,
+        "description": null,
+        "alarms": []
+      }
+    ],
+    "exactCount": 7,
+    "partialScanStepLimit": 6
+  }
+]

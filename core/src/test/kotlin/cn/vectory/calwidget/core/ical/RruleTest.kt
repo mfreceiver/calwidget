@@ -1,5 +1,6 @@
 package cn.vectory.calwidget.core.ical
 
+import cn.vectory.calwidget.core.series.StopReason
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -125,6 +126,62 @@ class RruleTest {
         assertEquals("-1FR", WeekDayNum(-1, DayOfWeek.FRIDAY).toString())
         assertThrows(IllegalArgumentException::class.java) { WeekDayNum.parse("TU2") }
         assertThrows(IllegalArgumentException::class.java) { WeekDayNum.parse("") }
+    }
+
+    @Test
+    fun `series whitelist classifies unsupported rules without changing tolerant parsing`() {
+        val unsupported = listOf(
+            "FREQ=DAILY;BYHOUR=10",
+            "FREQ=DAILY;BYMINUTE=30",
+            "FREQ=DAILY;BYSECOND=45",
+            "FREQ=DAILY;X-SAMPLE=10",
+            "FREQ=DAILY;freq=WEEKLY",
+            "FREQ=MONTHLY;BYDAY=MO;BYDAY=TU",
+            "FREQ=FORTNIGHTLY",
+            "FREQ=DAILY;COUNT=3;UNTIL=20261231",
+            "FREQ=MONTHLY;BYWEEKNO=1",
+            "FREQ=DAILY;BYYEARDAY=1",
+            "FREQ=WEEKLY;BYYEARDAY=1",
+            "FREQ=MONTHLY;BYYEARDAY=1",
+            "FREQ=WEEKLY;BYMONTHDAY=1",
+            "FREQ=DAILY;BYDAY=-1MO",
+            "FREQ=WEEKLY;BYDAY=-1MO",
+            "FREQ=HOURLY;BYDAY=-1MO",
+            "FREQ=MINUTELY;BYDAY=-1MO",
+            "FREQ=SECONDLY;BYDAY=-1MO",
+            "FREQ=YEARLY;BYWEEKNO=1;BYDAY=1MO",
+            "FREQ=DAILY;BYSETPOS=1",
+        )
+        for (text in unsupported) {
+            val ex = assertThrows(text, RruleValidationException::class.java) { Rrule.parseForSeries(text, allDay = false) }
+            assertEquals(text, StopReason.UNSUPPORTED, ex.reason)
+        }
+        for (freq in listOf(RruleFreq.HOURLY, RruleFreq.MINUTELY, RruleFreq.SECONDLY)) {
+            val text = "FREQ=${freq.keyword}"
+            val ex = assertThrows(text, RruleValidationException::class.java) { Rrule.parseForSeries(text, allDay = true) }
+            assertEquals(text, StopReason.UNSUPPORTED, ex.reason)
+            assertEquals(freq, Rrule.parseForSeries(text, allDay = false).freq)
+        }
+    }
+
+    @Test
+    fun `series rejects malformed ordinals and invalid years`() {
+        val invalid = listOf(
+            "BYDAY=MO", "FREQ=", "FREQ=DAILY;BYMONTH=", "FREQ=MONTHLY;BYDAY=MO,",
+            "FREQ=MONTHLY;BYDAY=0MO", "FREQ=MONTHLY;BYDAY=-54MO", "FREQ=MONTHLY;BYDAY=54MO",
+            "FREQ=DAILY;UNTIL=00001231", "FREQ=DAILY;UNTIL=100000101",
+            "FREQ=YEARLY;BYMONTH=1;BYSETPOS=0",
+            "FREQ=YEARLY;BYMONTH=1;BYSETPOS=-367",
+            "FREQ=YEARLY;BYMONTH=1;BYSETPOS=367",
+        )
+        for (text in invalid) {
+            val ex = assertThrows(text, RruleValidationException::class.java) { Rrule.parseForSeries(text, allDay = false) }
+            assertEquals(text, StopReason.INVALID_DATA, ex.reason)
+        }
+        assertEquals(listOf(-53, 53), Rrule.parseForSeries("FREQ=YEARLY;BYDAY=-53MO,+53FR", allDay = true).byDay.map { it.ordinal })
+        assertEquals(RruleUntil.OnDate(LocalDate.of(1, 1, 1)), Rrule.parseForSeries("FREQ=DAILY;UNTIL=00010101", allDay = true).until)
+        assertEquals(RruleUntil.AtTime(LocalDateTime.of(9999, 12, 31, 23, 59, 59), ZoneOffset.UTC),
+            Rrule.parseForSeries("FREQ=DAILY;UNTIL=99991231T235960Z", allDay = false).until)
     }
 
     @Test

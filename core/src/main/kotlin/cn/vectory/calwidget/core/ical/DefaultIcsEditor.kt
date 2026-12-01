@@ -4,6 +4,15 @@ import cn.vectory.calwidget.core.model.EventDraft
 import cn.vectory.calwidget.core.model.EventTiming
 import cn.vectory.calwidget.core.model.ReminderSpec
 import cn.vectory.calwidget.core.model.RruleEdit
+import cn.vectory.calwidget.core.series.DateRange
+import cn.vectory.calwidget.core.series.ExclusionInput
+import cn.vectory.calwidget.core.series.InstantRange
+import cn.vectory.calwidget.core.series.RecurrenceSlot
+import cn.vectory.calwidget.core.series.ResourceZoneResolver
+import cn.vectory.calwidget.core.series.compile
+import cn.vectory.calwidget.core.series.componentSpan
+import cn.vectory.calwidget.core.series.snapshotList
+import cn.vectory.calwidget.core.series.snapshotMap
 import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
@@ -16,7 +25,7 @@ import java.time.ZoneOffset
  * - [parse]：语义视图（VEVENT / VALARM / VTIMEZONE / PRODID）；浮动时间与绝对触发器按 `ZoneId.systemDefault()` 解释；
  * - [index]：按 DESIGN §4.1 DDL 口径推导事件索引列（全天 = 本地 00:00 毫秒；`timezoneId` 为 TZID 解析出的区域 id，
  *   UTC / 浮动 / 全天为 null；`reminderMinutes` = 最早触发的 DISPLAY 提醒相对 DTSTART 的分钟数，提前为正、延后为负，向零取整）；
- * - [create]：生成规范 VCALENDAR（UTC `Z`；`floating=true` 时按 `ZoneId.systemDefault()` 写浮动墙上时间——本方法无时区参数）；
+ * - [create]：生成规范 VCALENDAR（UTC `Z`；`floating=true` 时按传入时区写浮动墙钟，旧重载使用系统默认时区）；
  * - [update] / [replaceDisplayAlarms] / [addExdate]：只替换语义值发生变化的受管属性行，其余行逐字节保留
  *   （未改动行沿用原文折行形态；仅新建 / 改动的行按 75 字节折行）。每次编辑 SEQUENCE+1、刷新 DTSTAMP / LAST-MODIFIED、保留 CREATED。
  *   [addExdate] 接口无 `now` 参数，取 `Instant.now()`；该实例已在 EXDATE 中时原样返回输入。
@@ -27,16 +36,18 @@ import java.time.ZoneOffset
  * @param timezoneResolver TZID → ZoneId 解析器，默认 [DefaultTimezoneResolver]。
  */
 class DefaultIcsEditor(
-    private val timezoneResolver: TimezoneResolver = DefaultTimezoneResolver(),
+    private val timezoneResolver: TimezoneResolver = DefaultTimezoneResolver.builtin,
 ) : IcsEditor {
 
-    override fun parse(ics: String): ParsedCalendar {
+    override fun parse(ics: String): ParsedCalendar = parse(ics, ZoneId.systemDefault())
+
+    override fun parse(ics: String, systemZone: ZoneId): ParsedCalendar {
         val doc = IcsDocument.parse(ics)
         val calendar = doc.findComponents("VCALENDAR").firstOrNull() ?: doc.root
         val vtimezones = collectVtimezones(calendar)
-        val systemZone = ZoneId.systemDefault()
-        val events = calendar.findAll("VEVENT").mapNotNull { parseEvent(it, systemZone, vtimezones) }
-        return ParsedCalendar(events = events, vtimezones = vtimezones, prodId = calendar.prop("PRODID")?.value)
+        val zoneOfTzid = zoneLookup(vtimezones)
+        val events = calendar.findAll("VEVENT").mapNotNull { parseEvent(it, systemZone, zoneOfTzid) }
+        return ParsedCalendar(snapshotList(events), vtimezones, calendar.prop("PRODID")?.value)
     }
 
     override fun index(ics: String, uid: String?, systemZone: ZoneId): EventIndex {
@@ -57,12 +68,15 @@ class DefaultIcsEditor(
             rrule = event.rrule,
             recurrenceId = context.node.prop("RECURRENCE-ID")?.value?.trim()?.takeIf { it.isNotEmpty() },
             reminderMinutes = earliestDisplayReminderMinutes(event.alarms, timing),
+            hasRdate = context.doc.findComponents("VEVENT").any { it.prop("RDATE") != null },
         )
     }
 
-    override fun create(draft: EventDraft, uid: String, now: Instant): String {
+    override fun create(draft: EventDraft, uid: String, now: Instant): String =
+        create(draft, uid, now, ZoneId.systemDefault())
+
+    override fun create(draft: EventDraft, uid: String, now: Instant, systemZone: ZoneId): String {
         val stamp = IcsFormat.utc(now)
-        val systemZone = ZoneId.systemDefault()
         val lines = ArrayList<IcsContentLine>()
         lines += IcsContentLine.begin("VCALENDAR")
         lines += IcsContentLine.of("VERSION", "2.0")
@@ -137,7 +151,7 @@ class DefaultIcsEditor(
         return context.rebuild(editor.body).serialize(preserveFolding = true)
     }
 
-    override fun addExdate(ics: String, uid: String?, occurrenceStart: Instant, systemZone: ZoneId): String {
+    override fun addExdate(ics: String, uid: String?, occurrenceStart: Instant, systemZone: ZoneId, allDayDate: LocalDate?): String {
         val context = locate(ics, uid, systemZone)
         val dtStartLine = context.node.prop("DTSTART") ?: throw IllegalArgumentException("VEVENT 缺少 DTSTART")
         val dtStart = context.event.dtStart
@@ -146,11 +160,20 @@ class DefaultIcsEditor(
         when {
             dtStart.isDateOnly -> {
                 paramsText = ";VALUE=DATE"
-                value = IcsFormat.date(occurrenceStart.atZone(systemZone).toLocalDate())
+                value = IcsFormat.date(allDayDate ?: occurrenceStart.atZone(systemZone).toLocalDate())
             }
             dtStart.tzid != null -> {
-                paramsText = dtStartLine.paramsText // 沿用 DTSTART 的参数（TZID=…，可能带引号 / 其他参数）
-                value = IcsFormat.local(occurrenceStart.atZone(context.timing.zone).toLocalDateTime())
+                // 回拨日的同一墙上时间有两个合法偏移，TZID 本地写法只能命中第一次；此时改写成 UTC，
+                // 才能精确排除用户选中的那个绝对时刻。
+                val local = occurrenceStart.atZone(context.timing.zone).toLocalDateTime()
+                val offsets = context.timing.zone.rules.getValidOffsets(local)
+                if (offsets.size == 1) {
+                    paramsText = dtStartLine.paramsText // 沿用 DTSTART 的参数（TZID=…，可能带引号 / 其他参数）
+                    value = IcsFormat.local(local)
+                } else {
+                    paramsText = ""
+                    value = IcsFormat.utc(occurrenceStart)
+                }
             }
             dtStart.isUtc -> {
                 paramsText = ""
@@ -161,7 +184,8 @@ class DefaultIcsEditor(
                 value = IcsFormat.local(occurrenceStart.atZone(systemZone).toLocalDateTime())
             }
         }
-        val type = exdateType(dtStart)
+        // 合并到同「值类型」的 EXDATE 行：歧义回拨改写 UTC 时必须新建 UTC 行，不能把 UTC 值追加到 TZID 行。
+        val type = exdateTypeOf(IcsContentLine.of("EXDATE", value, paramsText)) ?: exdateType(dtStart)
         val editor = ComponentEditor(context.node.bodyLines.toMutableList())
         val sameType = editor.structure().props("EXDATE").filter { exdateTypeOf(it) == type }
         if (sameType.any { line -> IcsContentLine.splitRespectingQuotes(line.value, ',').any { it.trim() == value } }) {
@@ -177,6 +201,53 @@ class DefaultIcsEditor(
         return context.rebuild(editor.body).serialize(preserveFolding = true)
     }
 
+    override fun addExdate(
+        ics: String,
+        masterIndex: Int,
+        slot: RecurrenceSlot,
+        now: Instant,
+        systemZone: ZoneId,
+    ): String {
+        val doc = IcsDocument.parse(ics)
+        val node = requireNotNull(doc.findComponents("VEVENT").getOrNull(masterIndex))
+        require(node.prop("RECURRENCE-ID") == null)
+        val calendar = doc.findComponents("VCALENDAR").firstOrNull { it.begin < node.begin && node.end <= it.end }
+            ?: doc.root
+        val zones = ResourceZoneResolver(collectVtimezones(calendar))
+        val event = requireNotNull(parseEvent(node, systemZone, zones::resolve))
+        val start = event.dtStart
+        val masterZone = (zones.resolve(start, systemZone) as? ResolvedDateTime.AtInstant)?.zone ?: systemZone
+        val input = ExclusionInput(start, event.exdates, zones)
+        if (compile(input, masterZone).excludes(slot, masterZone)) return ics
+
+        val line = when (slot) {
+            is RecurrenceSlot.CivilDate -> IcsContentLine.of("EXDATE", IcsFormat.date(slot.date), ";VALUE=DATE")
+            is RecurrenceSlot.FloatingWall -> IcsContentLine.of("EXDATE", IcsFormat.local(slot.wall))
+            is RecurrenceSlot.ExactInstant -> IcsContentLine.of("EXDATE", IcsFormat.utc(slot.at))
+        }
+        val value = checkNotNull(parseDateTime(line))
+        require(slot in compile(input.copy(values = listOf(value)), masterZone).slots)
+        val editor = ComponentEditor(node.bodyLines.toMutableList())
+        editor.insert(line, EXDATE_ANCHORS)
+        bumpRevision(editor, now)
+        return rebuild(doc, node, editor.body).serialize(preserveFolding = true)
+    }
+
+    override fun removeComponents(ics: String, indices: Set<Int>, now: Instant, systemZone: ZoneId): String? {
+        if (indices.isEmpty()) return ics
+        val doc = IcsDocument.parse(ics)
+        val events = doc.findComponents("VEVENT")
+        require(indices.all { it in events.indices })
+        val removed = BooleanArray(doc.lines.size)
+        for (index in indices) {
+            val node = events[index]
+            val endExcl = if (node.hasEnd) node.end + 1 else node.end
+            removed.fill(true, node.begin, endExcl)
+        }
+        if (events.all { removed[it.begin] }) return null
+        return IcsDocument(doc.lines.filterIndexed { index, _ -> !removed[index] }).serialize(preserveFolding = true)
+    }
+
     // ---------------------------------------------------------------- 定位与解析
 
     /** 已定位的目标 VEVENT 及其上下文。 */
@@ -187,15 +258,7 @@ class DefaultIcsEditor(
         val timing: EventTimingInfo,
     ) {
         /** 用编辑后的组件正文重建整篇文档（未闭合的组件顺带补上 END）。 */
-        fun rebuild(body: List<IcsContentLine>): IcsDocument {
-            val out = ArrayList<IcsContentLine>(doc.lines.size + 16)
-            out += doc.lines.subList(0, node.begin)
-            out += doc.lines[node.begin]
-            out += body
-            out += if (node.hasEnd) doc.lines[node.end] else IcsContentLine.end(node.name)
-            out += doc.lines.subList(if (node.hasEnd) node.end + 1 else node.end, doc.lines.size)
-            return IcsDocument(out)
-        }
+        fun rebuild(body: List<IcsContentLine>): IcsDocument = rebuild(doc, node, body)
     }
 
     /** 按 [uid] 定位主 VEVENT（优先无 RECURRENCE-ID 的组件）；没有 VEVENT 时抛 `VCALENDAR 中没有 VEVENT`。 */
@@ -208,26 +271,35 @@ class DefaultIcsEditor(
         val candidates = if (uid == null) events else events.filter { uidOf(it) == uid }
         if (candidates.isEmpty()) throw IllegalArgumentException("VCALENDAR 中没有 UID 为 \"$uid\" 的 VEVENT")
         val node = candidates.firstOrNull { it.prop("RECURRENCE-ID") == null } ?: candidates.first()
-        val zoneOfTzid: (String) -> ZoneId = { tzid -> timezoneResolver.resolve(tzid, vtimezones[tzid], systemZone) }
-        val event = parseEvent(node, systemZone, vtimezones)
+        val zoneOfTzid = zoneLookup(vtimezones)
+        val event = parseEvent(node, systemZone, zoneOfTzid)
             ?: throw IllegalArgumentException("VEVENT 缺少 DTSTART 或 DTSTART 无法解析（uid=${uid ?: ""}）")
         return Located(doc, node, event, EventTimingInfo.of(event, systemZone, zoneOfTzid))
     }
 
-    private fun collectVtimezones(calendar: IcsContainer): Map<String, String> {
-        val out = LinkedHashMap<String, String>()
-        for (node in calendar.findAll("VTIMEZONE")) {
-            val tzid = node.prop("TZID")?.value?.trim()?.let(IcsText::unquote)?.takeIf { it.isNotEmpty() } ?: continue
-            out[tzid] = node.componentLines.joinToString("\r\n") { it.raw } + "\r\n"
+    private fun zoneLookup(vtimezones: Map<String, String>): (String) -> ZoneId =
+        if (timezoneResolver is DefaultTimezoneResolver) {
+            ResourceZoneResolver(vtimezones)::resolve
+        } else {
+            { tzid -> timezoneResolver.resolve(tzid, vtimezones[tzid], DefaultTimezoneResolver.utc) }
         }
-        return out
+
+    internal fun collectVtimezones(calendar: IcsContainer): Map<String, String> {
+        val out = LinkedHashMap<String, String>()
+        for (node in calendar.children.filter { IcsText.nameEquals(it.name, "VTIMEZONE") }) {
+            val tzid = node.prop("TZID")?.value?.trim()?.let(IcsText::unquote)?.takeIf { it.isNotEmpty() } ?: continue
+            // 设计条款 C（时区作用域）的解释：同一资源内同名的不同声明无法唯一绑定。
+            val declaration = node.componentLines.joinToString("\r\n") { it.raw } + "\r\n"
+            val previous = out.putIfAbsent(tzid, declaration)
+            if (previous != null && previous != declaration) out[tzid] = ""
+        }
+        return snapshotMap(out)
     }
 
-    private fun uidOf(node: IcsNode): String? = node.prop("UID")?.value?.let(IcsText::unescape)?.trim()
+    internal fun uidOf(node: IcsNode): String? = node.prop("UID")?.value?.let(IcsText::unescape)
 
-    private fun parseEvent(node: IcsNode, systemZone: ZoneId, vtimezones: Map<String, String>): ParsedVEvent? {
+    internal fun parseEvent(node: IcsNode, systemZone: ZoneId, zoneOfTzid: (String) -> ZoneId): ParsedVEvent? {
         val dtStart = node.prop("DTSTART")?.let(::parseDateTime) ?: return null
-        val zoneOfTzid: (String) -> ZoneId = { tzid -> timezoneResolver.resolve(tzid, vtimezones[tzid], systemZone) }
         return ParsedVEvent(
             uid = uidOf(node) ?: "",
             summary = node.prop("SUMMARY")?.value?.let(IcsText::unescape) ?: "",
@@ -237,14 +309,20 @@ class DefaultIcsEditor(
             dtEnd = node.prop("DTEND")?.let(::parseDateTime),
             duration = node.prop("DURATION")?.value?.trim()?.takeIf { it.isNotEmpty() },
             rrule = node.prop("RRULE")?.value?.trim()?.takeIf { it.isNotEmpty() },
-            rdates = node.props("RDATE").flatMap(::parseDateTimeList),
-            exdates = node.props("EXDATE").flatMap(::parseDateTimeList),
+            rdates = snapshotList(node.props("RDATE").flatMap(::parseDateTimeList)),
+            exdates = snapshotList(node.props("EXDATE").flatMap(::parseDateTimeList)),
             recurrenceId = node.prop("RECURRENCE-ID")?.let(::parseDateTime),
-            alarms = node.children.filter { IcsText.nameEquals(it.name, "VALARM") }.map { parseValarm(it, systemZone, zoneOfTzid) },
+            alarms = parseAlarms(node, systemZone, zoneOfTzid),
             sequence = node.prop("SEQUENCE")?.value?.trim()?.toIntOrNull(),
             status = node.prop("STATUS")?.value?.trim()?.takeIf { it.isNotEmpty() },
+            hasExplicitEnd = node.prop("DTEND") != null,
         )
     }
+
+    internal fun parseAlarms(node: IcsNode, systemZone: ZoneId, zoneOfTzid: (String) -> ZoneId): List<ParsedValarm> =
+        snapshotList(node.children.filter { IcsText.nameEquals(it.name, "VALARM") }.map {
+            parseValarm(it, systemZone, zoneOfTzid)
+        })
 
     private fun parseValarm(node: IcsNode, systemZone: ZoneId, zoneOfTzid: (String) -> ZoneId): ParsedValarm =
         ParsedValarm(
@@ -293,12 +371,7 @@ class DefaultIcsEditor(
             fun of(event: ParsedVEvent, systemZone: ZoneId, zoneOfTzid: (String) -> ZoneId): EventTimingInfo {
                 val dtStart = event.dtStart
                 if (dtStart.isDateOnly) {
-                    val start = dtStart.localDate
-                    var end = event.dtEnd?.takeIf { it.isDateOnly }?.localDate
-                    if (end == null && event.duration != null) {
-                        end = runCatching { start.plusDays(IcsDuration.parse(event.duration).toDays()) }.getOrNull()
-                    }
-                    if (end == null) end = start.plusDays(1) // RFC 5545 §3.6.1：DATE 且无 DTEND/DURATION → 一天
+                    val (start, end) = event.componentSpan(systemZone, zoneOfTzid) as DateRange
                     return EventTimingInfo(
                         TimeKind.ALL_DAY, systemZone, null, start, end,
                         start.atStartOfDay(systemZone).toInstant(),
@@ -312,10 +385,8 @@ class DefaultIcsEditor(
                     dtStart.tzid != null -> TimeKind.TZID
                     else -> TimeKind.FLOATING
                 }
-                val endInstant = event.dtEnd?.let { resolveOrNull(it, systemZone, zoneOfTzid) as? ResolvedDateTime.AtInstant }?.instant
-                    ?: event.duration?.let { d -> runCatching { startResolved.instant.plus(IcsDuration.parse(d)) }.getOrNull() }
-                    ?: startResolved.instant // RFC 5545 §3.6.1：DATE-TIME 且无 DTEND/DURATION → 零时长
-                return EventTimingInfo(kind, startResolved.zone, dtStart.tzid, null, null, startResolved.instant, endInstant)
+                val span = event.componentSpan(systemZone, zoneOfTzid) as InstantRange
+                return EventTimingInfo(kind, startResolved.zone, dtStart.tzid, null, null, span.start, span.endExcl)
             }
         }
     }
@@ -547,29 +618,51 @@ class DefaultIcsEditor(
         private val DURATION_LIKE = Regex("^[+-]?P", RegexOption.IGNORE_CASE)
 
 
-        /** 解析单个 DATE / DATE-TIME 值（含其值类型参数）；格式明显不对返回 null。 */
+        private val DATE_TOKEN = Regex("[0-9]{8}")
+        private val TIME_TOKEN = Regex("[0-9]{8}T[0-9]{6}Z?", RegexOption.IGNORE_CASE)
+
+        /** 解析并校验整个值，源文本仍由 IcsDocument 保留。 */
         internal fun parseDateTime(line: IcsContentLine): IcsDateTime? {
             val value = line.value.trim()
-            if (value.length < 8 || !value[0].isDigit()) return null
             val valueParam = line.paramValue("VALUE")?.uppercase()
-            val isDate = valueParam == "DATE" || (valueParam == null && !value.contains('T'))
-            if (isDate) return IcsDateTime(value.substring(0, 8), isDateOnly = true)
-            val tzid = line.paramValue("TZID")?.takeIf { it.isNotBlank() }
-            return when {
-                tzid != null -> IcsDateTime(value, tzid = tzid)
-                value.endsWith("Z", ignoreCase = true) -> IcsDateTime(value, isUtc = true)
-                else -> IcsDateTime(value)
+            val isDate = valueParam == "DATE" || (valueParam == null && DATE_TOKEN.matches(value))
+            val isUtc = !isDate && value.endsWith("Z", ignoreCase = true)
+            if (isDate && !DATE_TOKEN.matches(value)) return null
+            val periodStart = valueParam == "PERIOD" && IcsText.nameEquals(line.name, "RDATE")
+            if (!isDate && (!TIME_TOKEN.matches(value) || (valueParam != null && valueParam != "DATE-TIME" && !periodStart))) {
+                return null
+            }
+            val tzid = if (isDate || isUtc) null else line.paramValue("TZID")?.takeIf { it.isNotBlank() }
+            val time = IcsDateTime(value, tzid, isDate, isUtc)
+            return try {
+                if (time.localDate.year !in 1..9999) return null
+                if (!isDate) time.localDateTime
+                time
+            } catch (_: java.time.DateTimeException) {
+                null
             }
         }
 
-        /** 解析多值行（RDATE / EXDATE），PERIOD 值取其起始。 */
-        internal fun parseDateTimeList(line: IcsContentLine): List<IcsDateTime> =
-            IcsContentLine.splitRespectingQuotes(line.value, ',')
-                .map { it.trim() }
-                .filter { it.isNotEmpty() }
-                .map { v -> line.withValue(v.substringBefore('/')) }
-                .mapNotNull(::parseDateTime)
+        /** 解析 RDATE/EXDATE；PERIOD 只取开始时刻。空或非法成员保留为 null 供组装识别。 */
+        internal fun dateListMembers(line: IcsContentLine): List<IcsDateTime?> =
+            IcsContentLine.splitRespectingQuotes(line.value, ',').map { value ->
+                val period = IcsText.nameEquals(line.name, "RDATE") && line.hasParam("VALUE", "PERIOD")
+                if (!period && line.hasParam("VALUE", "PERIOD")) null
+                else parseDateTime(line.withValue(if (period) value.substringBefore('/') else value))
+            }
+
+        internal fun parseDateTimeList(line: IcsContentLine): List<IcsDateTime> = dateListMembers(line).filterNotNull()
+
     }
+}
+
+private fun rebuild(doc: IcsDocument, node: IcsNode, body: List<IcsContentLine>): IcsDocument {
+    val out = ArrayList<IcsContentLine>(doc.lines.size + 16)
+    out += doc.lines.subList(0, node.begin + 1)
+    out += body
+    out += if (node.hasEnd) doc.lines[node.end] else IcsContentLine.end(node.name)
+    out += doc.lines.subList(if (node.hasEnd) node.end + 1 else node.end, doc.lines.size)
+    return IcsDocument(out)
 }
 
 /** 解析 DATE / DATE-TIME 为具体时刻；格式不对（如非法日期）返回 null 而不是抛出。 */

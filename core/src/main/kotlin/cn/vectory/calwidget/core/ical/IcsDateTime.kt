@@ -4,6 +4,7 @@ import java.util.Locale
 import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
+import java.time.LocalDateTime
 import java.time.ZoneId
 
 /**
@@ -33,22 +34,32 @@ data class IcsDateTime(
     /** 本地墙上时间 `HHMMSS`（浮动/TZID 值），日期时间值形如 `20260101T093000`。 */
     val localTimeText: String? get() = if (isDateOnly) null else raw.substring(9)
 
-    /** 解析为绝对语义；浮动时间按 [systemZone] 解释。全天值无绝对语义，用 [dayZone] 的 00:00 代表（仅供索引）。 */
+    /** 源墙钟秒 60 对齐到 59，原文由 [raw] 保留。 */
+    val localDateTime: LocalDateTime
+        get() {
+            val text = requireNotNull(localTimeText)
+            val second = text.substring(4, 6).toInt()
+            return localDate.atTime(text.substring(0, 2).toInt(), text.substring(2, 4).toInt(),
+                if (second == 60) 59 else second)
+        }
+
+    /** 全天值只在旧索引兼容层换算午夜。 */
     fun resolve(systemZone: ZoneId, dayZone: ZoneId = systemZone, zoneOfTzid: (String) -> ZoneId?): ResolvedDateTime {
         if (isDateOnly) return ResolvedDateTime.DateOnly(localDate, dayZone)
-        val date = localDate
-        val t = localTimeText ?: "000000"
-        val h = t.substring(0, 2).toInt(); val m = t.substring(2, 4).toInt(); val s = t.substring(4, 6).toInt()
-        if (isUtc) return ResolvedDateTime.AtInstant(Instant.parse("${raw.substring(0, 4)}-${raw.substring(4, 6)}-${raw.substring(6, 8)}T${t.substring(0, 2)}:${t.substring(2, 4)}:${t.substring(4, 6)}Z"), ZoneId.of("UTC"))
-        val zdt = date.atTime(h, m, s).atZone(tzid?.let(zoneOfTzid) ?: systemZone)
-        return ResolvedDateTime.AtInstant(zdt.toInstant(), zdt.zone)
+        val zone = when {
+            isUtc -> DefaultTimezoneResolver.utc
+            tzid != null -> zoneOfTzid(tzid) ?: DefaultTimezoneResolver.builtin.resolve(tzid, null, DefaultTimezoneResolver.utc)
+            else -> systemZone
+        }
+        // atZone 采用缺口前偏移，并在回拨时取最早瞬时。
+        return ResolvedDateTime.AtInstant(localDateTime.atZone(zone).toInstant(), zone)
     }
 
     companion object {
         fun ofDate(date: LocalDate) = IcsDateTime(String.format(Locale.ROOT, "%04d%02d%02d", date.year, date.monthValue, date.dayOfMonth), isDateOnly = true)
 
         fun ofInstantUtc(instant: Instant): IcsDateTime {
-            val z = instant.atZone(ZoneId.of("UTC"))
+            val z = instant.atZone(DefaultTimezoneResolver.utc)
             return IcsDateTime(String.format(Locale.ROOT, "%04d%02d%02dT%02d%02d%02dZ", z.year, z.monthValue, z.dayOfMonth, z.hour, z.minute, z.second), isUtc = true)
         }
 

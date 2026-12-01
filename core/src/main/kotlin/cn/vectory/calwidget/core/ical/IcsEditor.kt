@@ -2,6 +2,7 @@ package cn.vectory.calwidget.core.ical
 
 import cn.vectory.calwidget.core.model.EventDraft
 import cn.vectory.calwidget.core.model.ReminderSpec
+import cn.vectory.calwidget.core.series.RecurrenceSlot
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -25,6 +26,7 @@ data class EventIndex(
     val recurrenceId: String?,
     /** 最早触发的 DISPLAY 提醒相对 DTSTART 的分钟数（可负）；无显示提醒为 null。 */
     val reminderMinutes: Int?,
+    val hasRdate: Boolean = false,
 )
 
 /**
@@ -36,11 +38,17 @@ interface IcsEditor {
     /** 解析 VCALENDAR 原文（展开续行、反转义文本），未知行保留在实现内部的结构里。 */
     fun parse(ics: String): ParsedCalendar
 
+    /** 显式解释时区。旧实现可继续沿用单参数入口。 */
+    fun parse(ics: String, systemZone: ZoneId): ParsedCalendar = parse(ics)
+
     /** 从原文派生 events 表索引列（按 [uid] 定位主 VEVENT，缺省取主 VEVENT）。 */
     fun index(ics: String, uid: String?, systemZone: ZoneId): EventIndex
 
     /** 新建规范 VCALENDAR（PRODID `-//CalWidget//Android Calendar//ZH`），定时事件写 UTC `Z`（floating 除外）。 */
     fun create(draft: EventDraft, uid: String, now: Instant): String
+
+    fun create(draft: EventDraft, uid: String, now: Instant, systemZone: ZoneId): String =
+        create(draft, uid, now)
 
     /**
      * 外科编辑：按 [uid] 定位主 VEVENT，只改语义发生变化的属性行；RRULE 按 [EventDraft.recurrence] 处理；
@@ -50,7 +58,19 @@ interface IcsEditor {
     fun update(ics: String, uid: String?, draft: EventDraft, now: Instant, systemZone: ZoneId): String
 
     /** 删除单次重复实例：向主 VEVENT 追加 EXDATE（值类型与 DTSTART 一致）。[occurrenceStart] 为该实例绝对起始。 */
-    fun addExdate(ics: String, uid: String?, occurrenceStart: Instant, systemZone: ZoneId): String
+    /**
+     * 追加一条 EXDATE。全天事件以 [allDayDate] 为权威日期（缺省时按 [occurrenceStart] 在系统时区的民用日期）；
+     * 时区整天被跳过时，相邻日期的午夜会解析成同一时刻，必须显式传入日期才能删除正确的实例。
+     */
+    fun addExdate(ics: String, uid: String?, occurrenceStart: Instant, systemZone: ZoneId, allDayDate: LocalDate? = null): String
+
+    /** 按原文 VEVENT 序位定位主组件，并按原始槽位写入 EXDATE。 */
+    fun addExdate(ics: String, masterIndex: Int, slot: RecurrenceSlot, now: Instant, systemZone: ZoneId): String =
+        throw UnsupportedOperationException()
+
+    /** 一次删除指定的原文 VEVENT 序位，资源已无 VEVENT 时返回 null。 */
+    fun removeComponents(ics: String, indices: Set<Int>, now: Instant, systemZone: ZoneId): String? =
+        throw UnsupportedOperationException()
 
     /** 把 [ReminderSpec] 列表写入指定 VEVENT 的 DISPLAY VALARM（用于设置默认提醒变化后仅刷新提醒块）。 */
     fun replaceDisplayAlarms(ics: String, uid: String?, reminders: List<ReminderSpec>, allDay: Boolean, now: Instant, systemZone: ZoneId): String

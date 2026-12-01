@@ -31,16 +31,20 @@ class DefaultCalendarDiscovery(
     private val clientFactory: (CalDavCredentials) -> CalDavClient = { credentials ->
         OkHttpCalDavClient(credentials.serverUrl, credentials.username, credentials.password)
     },
-    @Suppress("unused") private val systemZone: ZoneId = ZoneId.systemDefault(),
+    systemZone: ZoneId? = null,
+    private val zoneProvider: () -> ZoneId = { systemZone ?: ZoneId.systemDefault() },
 ) : CalendarDiscovery {
     constructor(
         clientFactory: (serverUrl: String, username: String, password: String) -> CalDavClient,
-        systemZone: ZoneId = ZoneId.systemDefault(),
-    ) : this({ credentials -> clientFactory(credentials.serverUrl, credentials.username, credentials.password) }, systemZone)
+        systemZone: ZoneId? = null,
+        zoneProvider: () -> ZoneId = { systemZone ?: ZoneId.systemDefault() },
+    ) : this({ credentials -> clientFactory(credentials.serverUrl, credentials.username, credentials.password) }, systemZone, zoneProvider)
 
     override suspend fun discover(serverUrl: String, username: String, password: String): DiscoveryOutcome {
         val base = normalizeServerUrl(serverUrl) ?: return discoveryFailure(DiscoveryFailure.PATH)
         return try {
+            // 发现链仅消费集合元数据；当前时区供本次操作采样，无需转换服务器属性。
+            zoneProvider()
             discoverCalendars(clientFactory(CalDavCredentials(base.toString(), username, password)), base.toString())
         } catch (e: Exception) {
             classifyDiscoveryException(e)

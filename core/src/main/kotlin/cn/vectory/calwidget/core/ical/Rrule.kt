@@ -1,12 +1,12 @@
 package cn.vectory.calwidget.core.ical
 
+import cn.vectory.calwidget.core.series.StopReason
 import java.time.DayOfWeek
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.temporal.ChronoUnit
-import kotlin.math.abs
 
 /** RFC 5545 §3.3.10 的 FREQ 值；[unit] 为该频率的基础周期单位。 */
 enum class RruleFreq(val keyword: String, val unit: ChronoUnit) {
@@ -43,7 +43,7 @@ data class WeekDayNum(val ordinal: Int, val day: DayOfWeek) {
             val m = PATTERN.matchEntire(text.trim()) ?: throw IllegalArgumentException("非法 RRULE: 无法识别 BYDAY 值「$text」")
             val ordGroup = m.groupValues[1]
             // RFC 5545 ordwk 为 ±1..53，显式 0 非法；省略序数即 0（每个该周几）
-            val ord = if (ordGroup.isEmpty()) 0 else ordGroup.toIntOrNull()?.takeIf { it != 0 }
+            val ord = if (ordGroup.isEmpty()) 0 else ordGroup.toIntOrNull()?.takeIf { it in -53..-1 || it in 1..53 }
                 ?: throw IllegalArgumentException("非法 RRULE: BYDAY 序数超出范围「$text」")
             val day = DAY_KEYWORD.entries.first { it.value == m.groupValues[2].uppercase() }.key
             return WeekDayNum(ord, day)
@@ -86,17 +86,34 @@ data class Rrule(
     val wkst: DayOfWeek = DayOfWeek.MONDAY,
     val raw: Map<String, String> = emptyMap(),
 ) {
-    /** 是否有 COUNT/UNTIL 限制（否则实例数无上界）。 */
+    /** 是否有 COUNT/UNTIL 限制。 */
     val isBounded: Boolean get() = count != null || until != null
 
     companion object {
+        private val supportedParts = setOf(
+            "FREQ", "INTERVAL", "COUNT", "UNTIL", "BYDAY", "BYMONTHDAY", "BYYEARDAY",
+            "BYWEEKNO", "BYMONTH", "BYSETPOS", "WKST",
+        )
+        private val PART_NAME = Regex("[A-Z0-9-]+")
         private val UNTIL_PATTERN = Regex("^(\\d{8})(?:T(\\d{4}|\\d{6})(Z)?)?$", RegexOption.IGNORE_CASE)
 
         /**
          * 解析 RRULE 文本（大小写不敏感、允许任意片段顺序与空白）。
          * @throws IllegalArgumentException 文本非法时，消息以 `非法 RRULE: ` 开头。
          */
-        fun parse(text: String): Rrule {
+        fun parse(text: String): Rrule = parse(text, allDay = null)
+
+        /** 组装和展开使用同一规则白名单，旧编辑器继续使用宽容的 parse。 */
+        internal fun parseForSeries(text: String, allDay: Boolean): Rrule =
+            try {
+                parse(text, allDay)
+            } catch (error: RruleValidationException) {
+                throw error
+            } catch (error: IllegalArgumentException) {
+                throw RruleValidationException(StopReason.INVALID_DATA, error)
+            }
+
+        private fun parse(text: String, allDay: Boolean?): Rrule {
             fun bad(msg: String): Nothing = throw IllegalArgumentException("非法 RRULE: $msg「$text」")
             val body = text.trim().removeSurrounding("\"")
             if (body.isEmpty()) bad("内容为空")
@@ -105,16 +122,28 @@ data class Rrule(
                 if (piece.isBlank()) continue
                 val eq = piece.indexOf('=')
                 if (eq <= 0) bad("无法识别的片段「$piece」")
-                parts += piece.substring(0, eq).trim().uppercase() to piece.substring(eq + 1).trim()
+                val key = piece.substring(0, eq).trim().uppercase()
+                val value = piece.substring(eq + 1).trim()
+                if (allDay != null && (!PART_NAME.matches(key) || value.isEmpty())) bad("非法片段「$piece」")
+                parts += key to value
             }
             val raw = LinkedHashMap<String, String>()
             for ((k, v) in parts) raw[k] = if (raw.containsKey(k)) raw[k] + "," + v else v
+            if (allDay != null) {
+                if (parts.size != raw.size || raw.keys.any { it !in supportedParts }) unsupportedRule()
+                val frequency = raw["FREQ"] ?: bad("缺少 FREQ")
+                if (!PART_NAME.matches(frequency.uppercase())) bad("非法 FREQ")
+                if (RruleFreq.entries.none { it.keyword.equals(frequency, ignoreCase = true) }) unsupportedRule()
+                if (raw.any { (key, value) -> key.startsWith("BY") && value.split(',').any { it.isBlank() } }) {
+                    bad("BY 列表包含空值")
+                }
+            }
             fun scalar(key: String): String? = parts.lastOrNull { it.first == key }?.second
             fun list(key: String): List<String> =
                 parts.filter { it.first == key }.flatMap { it.second.split(',') }.map { it.trim() }.filter { it.isNotEmpty() }
             fun ints(values: List<String>, name: String, maxAbs: Int): List<Int> = values.map { v ->
                 val n = v.toIntOrNull() ?: bad("$name 值非整数「$v」")
-                if (n == 0 || abs(n) > maxAbs) bad("$name 值超出范围「$v」")
+                if (n == 0 || n !in -maxAbs..maxAbs) bad("$name 值超出范围「$v」")
                 n
             }
 
@@ -129,9 +158,20 @@ data class Rrule(
             val byYearDay = ints(list("BYYEARDAY"), "BYYEARDAY", 366)
             val byWeekNo = ints(list("BYWEEKNO"), "BYWEEKNO", 53)
             val byMonth = ints(list("BYMONTH"), "BYMONTH", 12).map { if (it < 0) bad("BYMONTH 值超出范围「$it」") else it }
-            val bySetPos = ints(list("BYSETPOS"), "BYSETPOS", Int.MAX_VALUE)
+            val bySetPos = ints(list("BYSETPOS"), "BYSETPOS", if (allDay == null) Int.MAX_VALUE else 366)
             val wkst = scalar("WKST")?.let { w -> WeekDayNum.DAY_KEYWORD.entries.firstOrNull { it.value == w.uppercase() }?.key ?: bad("无法识别 WKST「$w」") }
                 ?: DayOfWeek.MONDAY
+            if (allDay != null) {
+                val hasOrdinal = byDay.any { it.ordinal != 0 }
+                if ((allDay && freq.isSubDaily) ||
+                    (count != null && until != null) ||
+                    (byWeekNo.isNotEmpty() && freq != RruleFreq.YEARLY) ||
+                    (byYearDay.isNotEmpty() && freq in setOf(RruleFreq.DAILY, RruleFreq.WEEKLY, RruleFreq.MONTHLY)) ||
+                    (byMonthDay.isNotEmpty() && freq == RruleFreq.WEEKLY) ||
+                    (hasOrdinal && (freq !in setOf(RruleFreq.MONTHLY, RruleFreq.YEARLY) || byWeekNo.isNotEmpty())) ||
+                    (bySetPos.isNotEmpty() && raw.keys.none { it.startsWith("BY") && it != "BYSETPOS" })
+                ) unsupportedRule()
+            }
             return Rrule(freq, interval, count, until, byDay, byMonthDay, byYearDay, byWeekNo, byMonth, bySetPos, wkst, raw)
         }
 
@@ -139,17 +179,23 @@ data class Rrule(
             val m = UNTIL_PATTERN.matchEntire(text.trim()) ?: return null
             // 月/日/时刻越界时 java.time 抛 DateTimeException，统一视为无法识别
             return runCatching {
-                val date = LocalDate.of(m.groupValues[1].substring(0, 4).toInt(), m.groupValues[1].substring(4, 6).toInt(), m.groupValues[1].substring(6, 8).toInt())
+                val year = m.groupValues[1].substring(0, 4).toInt()
+                if (year !in 1..9999) return null
+                val date = LocalDate.of(year, m.groupValues[1].substring(4, 6).toInt(), m.groupValues[1].substring(6, 8).toInt())
                 val time = m.groupValues[2]
                 if (time.isEmpty()) return@runCatching RruleUntil.OnDate(date)
                 val hour = time.substring(0, 2).toInt()
                 val minute = time.substring(2, 4).toInt()
                 val second = if (time.length == 6) time.substring(4, 6).toInt() else 0
                 RruleUntil.AtTime(
-                    LocalDateTime.of(date, java.time.LocalTime.of(hour, minute, second)),
+                    LocalDateTime.of(date, java.time.LocalTime.of(hour, minute, if (second == 60) 59 else second)),
                     if (m.groupValues[3].isNotEmpty()) java.time.ZoneOffset.UTC else null,
                 )
             }.getOrNull()
         }
     }
 }
+
+internal class RruleValidationException(val reason: StopReason, cause: Throwable? = null) : IllegalArgumentException(cause)
+
+private fun unsupportedRule(): Nothing = throw RruleValidationException(StopReason.UNSUPPORTED)

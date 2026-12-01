@@ -1,133 +1,137 @@
 package cn.vectory.calwidget.core.domain
 
-import cn.vectory.calwidget.core.ical.EventSchedule
-import cn.vectory.calwidget.core.ical.Occurrence
-import cn.vectory.calwidget.core.ical.ParsedCalendar
-import cn.vectory.calwidget.core.ical.ParsedVEvent
-import cn.vectory.calwidget.core.ical.RecurrenceExpander
-import cn.vectory.calwidget.core.ical.IcsDateTime
-import cn.vectory.calwidget.core.ical.EventIndex
-import cn.vectory.calwidget.core.ical.IcsEditor
-import cn.vectory.calwidget.core.ical.ResolvedDateTime
 import cn.vectory.calwidget.core.model.Event
-import cn.vectory.calwidget.core.model.EventDraft
-import cn.vectory.calwidget.core.model.ReminderSpec
-import cn.vectory.calwidget.core.model.SyncStatus
+import cn.vectory.calwidget.core.series.AlarmSpec
+import cn.vectory.calwidget.core.series.Completeness
+import cn.vectory.calwidget.core.series.DateRange
+import cn.vectory.calwidget.core.series.DefaultSeriesExpander
+import cn.vectory.calwidget.core.series.ExpansionResult
+import cn.vectory.calwidget.core.series.InstantRange
+import cn.vectory.calwidget.core.series.OccurrenceId
+import cn.vectory.calwidget.core.series.QueryWindow
+import cn.vectory.calwidget.core.series.RecurrenceSlot
+import cn.vectory.calwidget.core.series.ResolvedOccurrence
+import cn.vectory.calwidget.core.series.SeriesAssembler
+import cn.vectory.calwidget.core.series.SeriesAssembly
+import cn.vectory.calwidget.core.series.fixtureEvent
+import cn.vectory.calwidget.core.storage.AgendaRead
+import cn.vectory.calwidget.core.storage.CAL_A
+import cn.vectory.calwidget.core.storage.DefaultSeriesRepository
+import cn.vectory.calwidget.core.storage.calendar
+import cn.vectory.calwidget.core.storage.openInMemorySchema
+import cn.vectory.calwidget.core.storage.seedSnapshotCalendars
+import cn.vectory.calwidget.core.storage.snapshotBudget
+import cn.vectory.calwidget.core.storage.snapshotEvents
+import cn.vectory.calwidget.core.storage.snapshotWindow
+import cn.vectory.calwidget.core.storage.utc
+import cn.vectory.calwidget.core.storage.vc
+import cn.vectory.calwidget.core.storage.ve
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
-import java.time.LocalTime
+import java.time.LocalDateTime
 import java.time.ZoneId
-import java.time.ZonedDateTime
 
-private val ZONE: ZoneId = ZoneId.of("Asia/Shanghai")
+private val shanghai = ZoneId.of("Asia/Shanghai")
 
-private fun at(y: Int, m: Int, d: Int, h: Int, min: Int): Instant =
-    ZonedDateTime.of(y, m, d, h, min, 0, 0, ZONE).toInstant()
+private fun resource(id: String, uid: String, ics: String) = fixtureEvent(id, ics).copy(calendarId = CAL_A, uid = uid)
 
-private fun allDay(start: LocalDate, days: Long): Occurrence {
-    val end = start.plusDays(days)
-    return Occurrence(
-        start = start.atStartOfDay(ZONE).toInstant(),
-        end = end.atStartOfDay(ZONE).toInstant(),
-        allDay = true,
-        allDayStart = start,
-        allDayEndExcl = end,
-        zone = ZONE,
-    )
+private fun expand(events: List<Event>, window: QueryWindow, zone: ZoneId): List<ResolvedOccurrence> {
+    val expander = DefaultSeriesExpander()
+    return SeriesAssembler().assemble(events, zone).values.flatMap { assembly ->
+        val result = expander.expand((assembly as SeriesAssembly.Ready).series, window, snapshotBudget)
+        assertEquals(Completeness.Complete, result.completeness)
+        result.items
+    }
 }
 
-private fun timed(start: Instant, end: Instant, masterStart: Instant? = null): Occurrence =
-    Occurrence(start = start, end = end, allDay = false, allDayStart = null, allDayEndExcl = null, zone = ZONE, masterStart = masterStart)
+private fun expandDates(events: List<Event>, from: String, to: String, zone: ZoneId) =
+    expand(events, snapshotWindow(from, to, zone), zone)
+
+private fun expandTimed(events: List<Event>, from: Instant, to: Instant, zone: ZoneId) =
+    expand(events, QueryWindow(DateRange(LocalDate.EPOCH, LocalDate.EPOCH), InstantRange(from, to)), zone)
 
 class WidgetAgendaProjectorTest {
-    // 基准时刻：2026-11-27（周五）10:00
-    private val now = at(2026, 11, 27, 10, 0)
-    private val today = LocalDate.of(2026, 11, 27)
-
-    private fun item(id: String, summary: String, occ: Occurrence, color: String = "#112233") = AgendaInput(id, summary, color, occ)
+    private val today = LocalDate.parse("2026-11-27")
+    private val now = today.atTime(10, 0).atZone(shanghai).toInstant()
 
     @Test
-    fun `隐藏已结束实例且进行中的保留`() {
-        val ended = timed(at(2026, 11, 27, 8, 0), at(2026, 11, 27, 9, 0))
-        val ongoing = timed(at(2026, 11, 27, 9, 30), at(2026, 11, 27, 11, 0))
-        val allDayEnded = allDay(LocalDate.of(2026, 11, 26), 1)
-        val r = WidgetAgendaProjector.project(now, ZONE, listOf(item("a", "已结束", ended), item("b", "进行中", ongoing), item("c", "昨天全天", allDayEnded)), 4)
-        assertEquals(listOf("b"), r.rows.map { it.eventId })
-        assertTrue(r.rows[0].ongoing)
-        assertEquals("09:30", r.rows[0].timeLabel)
-    }
-
-    @Test
-    fun `时间标签规则`() {
-        val items = listOf(
-            item("today", "今天", timed(at(2026, 11, 27, 14, 30), at(2026, 11, 27, 15, 30))),
-            item("tmrw", "明天", timed(at(2026, 11, 28, 9, 30), at(2026, 11, 28, 10, 30))),
-            item("later", "周日", timed(at(2026, 11, 29, 10, 0), at(2026, 11, 29, 11, 0))),
-            item("all", "全天", allDay(today.plusDays(1), 1)),
+    fun `widget clips the week filters ended events and sorts ongoing with upcoming rows`() {
+        fun event(uid: String, start: String, vararg fields: String) = resource(uid, uid, vc(ve(uid, start, *fields)))
+        val events = listOf(
+            event("outside", ":20261203T160000Z", "DURATION:PT1H"),
+            event("late", ":20261203T150000Z", "DURATION:PT1H"),
+            event("tomorrow-timed", ":20261128T013000Z"),
+            event("tomorrow-date", ";VALUE=DATE:20261128"),
+            event("today-later", ":20261127T063000Z"),
+            event("ongoing-today", ":20261127T013000Z", "DURATION:PT90M"),
+            event("ongoing-timed", ":20261126T140000Z", "DURATION:PT14H"),
+            event("ongoing-date", ";VALUE=DATE:20261126", "DURATION:P3D"),
+            event("ended", ":20261127T010000Z", "DURATION:PT1H"),
+            event("yesterday", ";VALUE=DATE:20261126"),
         )
-        val r = WidgetAgendaProjector.project(now, ZONE, items, 10)
-        assertEquals(listOf("14:30", "+1 全天", "+1 09:30", "+2 10:00"), r.rows.map { it.timeLabel })
-        assertEquals(listOf(0, 1, 1, 2), r.rows.map { it.dayOffsetDays })
-        assertEquals(listOf("14:30", "全天", "09:30", "10:00"), r.rows.map { it.timeText })
-        assertEquals(listOf("今天", "明天", "明天", "11月29日"), r.rows.map { it.dateText })
-        assertEquals("近期日程", r.title)
-    }
-
-    @Test
-    fun `跨多日进行中实例保持零偏移并标识进行中或全天`() {
-        val ongoingAllDay = allDay(LocalDate.of(2026, 11, 26), 3)
-        val ongoingTimed = timed(at(2026, 11, 26, 22, 0), at(2026, 11, 27, 12, 0))
-        val r = WidgetAgendaProjector.project(
-            now,
-            ZONE,
-            listOf(item("x", "出差", ongoingAllDay), item("y", "值班", ongoingTimed)),
-            4,
+        val window = QueryWindow.forDates(DateRange(today.minusDays(1), today.plusDays(8)), shanghai)
+        val input = AgendaRead(
+            mapOf(CAL_A to calendar(CAL_A, "https://example.test/")),
+            ExpansionResult(expand(events, window, shanghai), Completeness.Complete),
         )
-        assertEquals(listOf(0, 0), r.rows.map { it.dayOffsetDays })
-        assertEquals(listOf("全天", "进行中"), r.rows.map { it.timeText })
-        assertEquals(listOf("全天", "进行中"), r.rows.map { it.timeLabel })
-        assertEquals(listOf("今天", "今天"), r.rows.map { it.dateText })
-        assertTrue(r.rows.all { it.ongoing })
+        val all = WidgetAgendaProjector.projectAll(now, shanghai, input)
+        assertEquals(listOf("ongoing-date", "ongoing-timed", "ongoing-today", "today-later", "tomorrow-date", "tomorrow-timed", "late"),
+            all.rows.map { it.occurrence.id.seriesKey.uid })
+        assertEquals(listOf(0L, 0L, 0L, 0L, 1L, 1L, 6L), all.rows.map { it.day.toEpochDay() - today.toEpochDay() })
+        assertEquals(0, all.overflowCount)
+
+        val capped = WidgetAgendaProjector.project(now, shanghai, input, 3)
+        assertEquals(all.rows.take(3), capped.rows)
+        assertEquals(4, capped.overflowCount)
+        assertFalse(capped.isEmpty)
+        assertTrue(WidgetAgendaProjector.projectAll(now, shanghai, input.copy(
+            occurrences = ExpansionResult(emptyList(), Completeness.Complete),
+        )).isEmpty)
     }
 
     @Test
-    fun `排序为日期 全天置顶 开始时间`() {
-        val items = listOf(
-            item("b", "b", timed(at(2026, 11, 27, 14, 30), at(2026, 11, 27, 15, 30))),
-            item("z", "z", allDay(LocalDate.of(2026, 11, 27), 1)),
-            item("a", "a", timed(at(2026, 11, 27, 9, 0), at(2026, 11, 27, 9, 30)).let { timed(it.start.plus(Duration.ofHours(1)), it.end.plus(Duration.ofHours(1))) }),
-        )
-        val r = WidgetAgendaProjector.project(now, ZONE, items, 10)
-        assertEquals(listOf("z", "a", "b"), r.rows.map { it.eventId })
-    }
-
-    @Test
-    fun `固定条数与溢出计数`() {
-        val items = (0 until 10).map { i ->
-            val s = at(2026, 11, 30, 8 + i, 0)
-            item("e$i", "事件$i", timed(s, s.plus(Duration.ofMinutes(30))))
+    fun `真实 RRULE 每 30 分钟重复的日程经展开后全部进入挂件投影（300+ 行）`() {
+        openInMemorySchema().use { db ->
+            seedSnapshotCalendars(db)
+            snapshotEvents(db).upsertFromRemote(CAL_A, "recur", "/recur.ics", "1",
+                vc(ve("recur", ":20261127T020000Z", "DURATION:PT10M", "RRULE:FREQ=MINUTELY;INTERVAL=30", "SUMMARY:站会")))
+            val window = QueryWindow.forDates(DateRange(today, today.plusDays(7)), shanghai)
+            val read = DefaultSeriesRepository(db).query(window, shanghai, snapshotBudget)
+            val expected = (0L until 316L).map { now.plusSeconds(it * 1800) }
+            assertEquals(Completeness.Complete, read.occurrences.completeness)
+            assertEquals(expected, read.occurrences.items.map { (it.span as InstantRange).start })
+            val result = WidgetAgendaProjector.projectAll(now, shanghai, read)
+            assertEquals(expected, result.rows.map { (it.occurrence.span as InstantRange).start })
+            assertEquals(0, result.overflowCount)
         }
-        val r = WidgetAgendaProjector.project(now, ZONE, items, 3)
-        assertEquals(3, r.rows.size)
-        assertEquals(7, r.overflowCount)
-        assertFalse(r.isEmpty)
     }
 
     @Test
-    fun `七天窗口边界`() {
-        val justOutside = timed(at(2026, 12, 4, 0, 0), at(2026, 12, 4, 1, 0))
-        val lastMinute = timed(at(2026, 12, 3, 23, 0), at(2026, 12, 4, 0, 0))
-        val r = WidgetAgendaProjector.project(now, ZONE, listOf(item("out", "x", justOutside), item("in", "y", lastMinute)), 5)
-        assertEquals(listOf("in"), r.rows.map { it.eventId })
-        assertEquals(6, r.rows[0].dayOffsetDays)
-        assertEquals("12月3日", r.rows[0].dateText)
+    fun `跳日里的七天窗口保留最后一个民用日`() {
+        val apia = ZoneId.of("Pacific/Apia")
+        val today = LocalDate.parse("2011-12-24")
+        val now = today.atTime(12, 0).atZone(apia).toInstant()
+        openInMemorySchema().use { db ->
+            seedSnapshotCalendars(db)
+            snapshotEvents(db).upsertFromRemote(CAL_A, "apia", "/apia.ics", "1",
+                vc(ve("apia", ";VALUE=DATE:20111229", "RRULE:FREQ=DAILY;COUNT=3")))
+            val read = DefaultSeriesRepository(db).query(
+                QueryWindow.forDates(DateRange(today, today.plusDays(7)), apia), apia, snapshotBudget,
+            )
+            assertEquals(Completeness.Complete, read.occurrences.completeness)
+            val rows = WidgetAgendaProjector.projectAll(now, apia, read).rows
+            assertEquals(listOf(today.plusDays(5), today.plusDays(6)), rows.map { it.day })
+            assertEquals(listOf("12月29日", "12月30日"), rows.map {
+                WidgetAgendaProjector.wideDateLabel((it.day.toEpochDay() - today.toEpochDay()).toInt(), it.day)
+            })
+        }
     }
 
     @Test
@@ -137,185 +141,332 @@ class WidgetAgendaProjectorTest {
         assertEquals("1月2日", WidgetAgendaProjector.wideDateLabel(2, LocalDate.of(2027, 1, 2)))
         assertEquals("1月6日", WidgetAgendaProjector.wideDateLabel(6, LocalDate.of(2027, 1, 6)))
     }
-
-    @Test
-    fun `空标题显示无标题`() {
-        val r = WidgetAgendaProjector.project(now, ZONE, listOf(item("e", "   ", timed(at(2026, 11, 27, 14, 0), at(2026, 11, 27, 15, 0)))), 3)
-        assertEquals("(无标题)", r.rows[0].title)
-        assertTrue(WidgetAgendaProjector.project(now, ZONE, emptyList(), 3).isEmpty)
-    }
 }
 
 class ReminderPlannerTest {
-    private val now = at(2026, 11, 27, 10, 0)
+    private val now = Instant.parse("2026-11-27T02:00:00Z")
+
+    private fun alarm(trigger: String) = "BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER$trigger\r\nEND:VALARM"
+
+    private fun read(vararg events: Event, zone: ZoneId = shanghai, from: String = "2026-11-26", to: String = "2026-12-24") =
+        AgendaRead(mapOf(CAL_A to calendar(CAL_A, "https://example.test/")),
+            ExpansionResult(expandDates(events.toList(), from, to, zone), Completeness.Complete))
 
     @Test
-    fun `定时事件提前分钟数`() {
-        val occ = timed(at(2026, 11, 27, 14, 0), at(2026, 11, 27, 15, 0))
-        val plan = ReminderPlanner.plan(now, ZONE, listOf(ReminderCandidate("e1", occ, listOf(ReminderTrigger.Relative(ReminderSpec.BeforeStart(15))))), emptySet())
-        assertEquals(1, plan.size)
-        assertEquals(at(2026, 11, 27, 13, 45), plan[0].triggerAt)
-        assertEquals(15, plan[0].triggerMinutes)
-        assertEquals("e1|${occ.start}|15", plan[0].key)
+    fun `relative and absolute alarms sort by trigger time and filter fired alarms`() {
+        val work = resource("work", "work", vc(ve("work", ":20261127T060000Z", "DURATION:PT1H",
+            alarm(":-PT15M"), alarm(";VALUE=DATE-TIME:20261127T030000Z"), alarm(":PT9H"))))
+        val holiday = resource("date", "date", vc(ve("date", ";VALUE=DATE:20261128", alarm(":PT9H"), alarm(":-PT3H"))))
+        val input = read(work, holiday)
+        val plan = ReminderPlanner.plan(now, shanghai, input)
+        assertEquals(listOf("2026-11-27T03:00:00Z", "2026-11-27T05:45:00Z", "2026-11-27T13:00:00Z", "2026-11-28T01:00:00Z")
+            .map(Instant::parse), plan.map { it.triggerAt })
+        assertTrue(plan.first().id.trigger is AlarmSpec.Absolute)
+        assertEquals(AlarmSpec.Relative(Duration.ofMinutes(-15)), plan[1].id.trigger)
+        val fired = FiredKeyCodec.encode(plan[1].id, plan[1].triggerAt)
+        assertEquals(plan[1].id to plan[1].triggerAt, FiredKeyCodec.decode(fired))
+        assertEquals(listOf(plan[0], plan[2], plan[3]),
+            ReminderPlanner.plan(now, shanghai, input.copy(firedAtMs = mapOf(fired to 1L))))
     }
 
     @Test
-    fun `全天事件当天九点与前一天二十一点`() {
-        val occ = allDay(LocalDate.of(2026, 11, 28), 1)
-        val triggers = listOf(
-            ReminderTrigger.Relative(ReminderSpec.AllDayAt(0, LocalTime.of(9, 0))),
-            ReminderTrigger.Relative(ReminderSpec.AllDayAt(-1, LocalTime.of(21, 0))),
+    fun `ended late and far relative alarms are filtered`() {
+        fun event(uid: String, start: String, trigger: String) =
+            resource(uid, uid, vc(ve(uid, start, "DURATION:PT1H", alarm(":$trigger"))))
+        val input = read(
+            event("ended", ":20261127T010000Z", "-PT5M"),
+            event("grace", ":20261127T030000Z", "-PT30M"),
+            event("late", ":20261127T023000Z", "-PT2H"),
+            event("far", ":20261220T010000Z", "-PT10M"),
         )
-        val plan = ReminderPlanner.plan(now, ZONE, listOf(ReminderCandidate("e2", occ, triggers)), emptySet())
-        assertEquals(listOf(at(2026, 11, 27, 21, 0), at(2026, 11, 28, 9, 0)), plan.map { it.triggerAt })
-        assertEquals(listOf(-180, 540), plan.map { it.triggerMinutes })
+        assertEquals("grace", ReminderPlanner.plan(now, shanghai, input).single().id.occurrenceId.seriesKey.uid)
     }
 
     @Test
-    fun `全天触发器对定时事件无效`() {
-        val occ = timed(at(2026, 11, 27, 14, 0), at(2026, 11, 27, 15, 0))
-        val plan = ReminderPlanner.plan(now, ZONE, listOf(ReminderCandidate("e", occ, listOf(ReminderTrigger.Relative(ReminderSpec.AllDayAt(0, LocalTime.of(9, 0)))))), emptySet())
-        assertTrue(plan.isEmpty())
+    fun `skipped and following civil days use separate alarm keys at the same instant`() {
+        val apia = ZoneId.of("Pacific/Apia")
+        val event = resource("apia", "apia", vc(ve("apia", ";VALUE=DATE:20111230", "RRULE:FREQ=DAILY;COUNT=2", alarm(":PT9H"))))
+        val input = read(event, zone = apia, from = "2011-12-30", to = "2012-01-01")
+        val plan = ReminderPlanner.plan(Instant.parse("2011-12-29T10:00:00Z"), apia, input)
+        val dates = listOf("2011-12-30", "2011-12-31").map(LocalDate::parse)
+        assertEquals(dates.map { RecurrenceSlot.CivilDate(it) }, plan.map { (it.id.occurrenceId as OccurrenceId.Recurring).originalSlot })
+        assertEquals(1, plan.map { it.triggerAt }.distinct().size)
+        assertNotEquals(FiredKeyCodec.encode(plan[0].id, plan[0].triggerAt), FiredKeyCodec.encode(plan[1].id, plan[1].triggerAt))
     }
 
     @Test
-    fun `绝对触发与已触发过滤`() {
-        val occ = timed(at(2026, 11, 27, 14, 0), at(2026, 11, 27, 15, 0))
-        val abs = ReminderTrigger.Absolute(at(2026, 11, 27, 11, 0))
-        val fired = ReminderTrigger.Relative(ReminderSpec.BeforeStart(30))
-        val plan = ReminderPlanner.plan(
-            now, ZONE,
-            candidates = listOf(ReminderCandidate("e", occ, listOf(abs, fired))),
-            firedKeys = setOf(ReminderPlanner.key("e", occ, 30)),
-        )
-        assertEquals(1, plan.size)
-        assertNull(plan[0].triggerMinutes)
-        assertEquals("e|${occ.start}|abs", plan[0].key)
-        assertEquals(at(2026, 11, 27, 11, 0), ReminderPlanner.nextTriggerAt(plan))
-    }
-
-    @Test
-    fun `过期与超出窗口的提醒被跳过`() {
-        val occSoon = timed(at(2026, 11, 27, 9, 30), at(2026, 11, 27, 9, 40))     // 已结束
-        val occGrace = timed(at(2026, 11, 27, 11, 0), at(2026, 11, 27, 12, 0))    // 提前 30 分钟 → 10:30 尚未触发
-        val occLate = timed(at(2026, 11, 27, 10, 30), at(2026, 11, 27, 12, 0))    // 提前 60 分钟 → 09:00，超过宽限 60 分钟
-        val far = timed(at(2026, 12, 20, 9, 0), at(2026, 12, 20, 10, 0))         // 超出 14 天窗口
-        val plan = ReminderPlanner.plan(
-            now, ZONE,
-            listOf(
-                ReminderCandidate("soon", occSoon, listOf(ReminderTrigger.Relative(ReminderSpec.BeforeStart(5)))),
-                ReminderCandidate("grace", occGrace, listOf(ReminderTrigger.Relative(ReminderSpec.BeforeStart(30)))),
-                ReminderCandidate("late", occLate, listOf(ReminderTrigger.Relative(ReminderSpec.BeforeStart(120)))),
-                ReminderCandidate("far", far, listOf(ReminderTrigger.Relative(ReminderSpec.BeforeStart(10)))),
-            ),
-            emptySet(),
-        )
-        assertEquals(listOf("grace"), plan.map { it.eventId })
-    }
-
-    @Test
-    fun `按触发时刻升序`() {
-        val a = timed(at(2026, 11, 28, 9, 0), at(2026, 11, 28, 10, 0))
-        val b = timed(at(2026, 11, 27, 20, 0), at(2026, 11, 27, 21, 0))
-        val plan = ReminderPlanner.plan(
-            now, ZONE,
-            listOf(
-                ReminderCandidate("a", a, listOf(ReminderTrigger.Relative(ReminderSpec.BeforeStart(60)))),
-                ReminderCandidate("b", b, listOf(ReminderTrigger.Relative(ReminderSpec.BeforeStart(15)))),
-            ),
-            emptySet(),
-        )
-        assertEquals(listOf("b", "a"), plan.map { it.eventId })
+    fun `同一最终起点但原始身份不同的定时实例使用不同提醒键`() {
+        val event = resource("move", "move", vc(
+            ve("move", ":20261201T100000Z", "RRULE:FREQ=DAILY;COUNT=1", "RDATE:20261201T110000Z", alarm(":-PT15M")),
+            ve("move", ":20261201T110000Z", "RECURRENCE-ID:20261201T100000Z", alarm(":-PT15M")),
+        ))
+        val plan = ReminderPlanner.plan(now, shanghai, read(event))
+        assertEquals(listOf("2026-12-01T10:00:00Z", "2026-12-01T11:00:00Z").map {
+            RecurrenceSlot.ExactInstant(Instant.parse(it))
+        }.toSet(), plan.map { (it.id.occurrenceId as OccurrenceId.Recurring).originalSlot }.toSet())
+        assertTrue(plan.all { (it.occurrence.span as InstantRange).start == Instant.parse("2026-12-01T11:00:00Z") })
+        assertEquals(2, plan.map { FiredKeyCodec.encode(it.id, it.triggerAt) }.distinct().size)
     }
 }
 
-/** 用最小假实现验证 [EventSchedule] 的分组与归属逻辑（真实引擎另有测试）。 */
-class EventScheduleTest {
-    private val editor = object : IcsEditor {
-        override fun parse(ics: String): ParsedCalendar = ParsedCalendar(
-            events = listOf(
-                ParsedVEvent(
-                    uid = ics.substringAfter("uid:").substringBefore(';'),
-                    summary = ics,
-                    description = null,
-                    location = null,
-                    dtStart = IcsDateTime.ofInstantUtc(at(2026, 11, 27, 9, 0)),
-                    dtEnd = IcsDateTime.ofInstantUtc(at(2026, 11, 27, 10, 0)),
-                    duration = null,
-                    rrule = if ("recurring" in ics) "FREQ=DAILY" else null,
-                    rdates = emptyList(),
-                    exdates = emptyList(),
-                    recurrenceId = if ("ex" in ics) IcsDateTime.ofInstantUtc(at(2026, 11, 29, 9, 0)) else null,
-                    alarms = emptyList(),
-                    sequence = 0,
-                    status = null,
-                ),
-            ),
-            vtimezones = emptyMap(),
-            prodId = null,
-        )
-
-        override fun index(ics: String, uid: String?, systemZone: ZoneId): EventIndex = throw UnsupportedOperationException()
-        override fun create(draft: EventDraft, uid: String, now: Instant): String = "created:$uid"
-        override fun update(ics: String, uid: String?, draft: EventDraft, now: Instant, systemZone: ZoneId): String = "updated"
-        override fun addExdate(ics: String, uid: String?, occurrenceStart: Instant, systemZone: ZoneId): String = "exdate"
-        override fun replaceDisplayAlarms(ics: String, uid: String?, reminders: List<ReminderSpec>, allDay: Boolean, now: Instant, systemZone: ZoneId): String = "alarms"
-    }
-
-    private val expander = object : RecurrenceExpander {
-        var expandedWith: List<ParsedVEvent>? = null
-        override fun expand(master: ParsedVEvent, exceptions: List<ParsedVEvent>, windowStart: Instant, windowEnd: Instant, systemZone: ZoneId, zoneOfTzid: (String) -> ZoneId?): List<Occurrence> {
-            expandedWith = exceptions
-            val first = master.dtStart.resolve(systemZone, systemZone, zoneOfTzid)
-            val start = (first as ResolvedDateTime.AtInstant).instant
-            return listOf(
-                timed(start, start.plus(Duration.ofHours(1)), masterStart = start),
-                timed(start.plus(Duration.ofDays(2)), start.plus(Duration.ofDays(2)).plus(Duration.ofHours(1)), masterStart = start.plus(Duration.ofDays(2))),
-            )
-        }
-
-        override fun single(event: ParsedVEvent, systemZone: ZoneId, zoneOfTzid: (String) -> ZoneId?): Occurrence? {
-            val s = (event.dtStart.resolve(systemZone, systemZone, zoneOfTzid) as ResolvedDateTime.AtInstant).instant
-            val e = (event.dtEnd!!.resolve(systemZone, systemZone, zoneOfTzid) as ResolvedDateTime.AtInstant).instant
-            return timed(s, e)
-        }
-
-        override fun countInstances(master: ParsedVEvent, systemZone: ZoneId, zoneOfTzid: (String) -> ZoneId?, cap: Int): Int? = 2
-    }
-
-    private fun event(id: String, uid: String, ics: String, recurrenceId: String? = null) = Event(
-        id = id, calendarId = "cal", uid = uid, remoteHref = null, etag = null, icalendarData = ics,
-        summary = ics, description = null, location = null, isAllDay = false,
-        startEpochMs = 0, endEpochMs = 0, allDayStartDate = null, allDayEndDateExcl = null,
-        timezoneId = null, isFloating = false, rrule = if (recurrenceId == null && "recurring" in ics) "FREQ=DAILY" else null,
-        recurrenceId = recurrenceId, reminderMinutes = null, syncStatus = SyncStatus.CLEAN,
-        conflictRemoteIcs = null, conflictRemoteEtag = null, conflictRemoteDeleted = false, lastError = null,
-        deletedAtMs = null, createdAtMs = 0, updatedAtMs = 0,
-    )
-
+class SeriesProjectionIcsTest {
     @Test
-    fun `重复主事件展开并吸收例外`() {
-        val schedule = EventSchedule(editor, expander)
-        val events = listOf(
-            event("m", "u1", "uid:u1;recurring"),
-            event("x", "u1", "uid:u1;ex", recurrenceId = "20261129T090000Z"),
-        )
-        val out = schedule.occurrences(events, at(2026, 11, 1, 0, 0), at(2026, 12, 31, 0, 0), ZONE)
-        assertEquals(2, out.size)
-        assertNotNull(expander.expandedWith)
-        assertEquals(1, expander.expandedWith!!.size)
-        // 第 2 个实例对应例外行的 RECURRENCE-ID → 归属例外行
-        assertEquals("x", out[1].event.id)
-        assertEquals("m", out[0].event.id)
+    fun `vendor prefixed tzid resolves the same instant in schedule`() {
+        val zone = ZoneId.of("Asia/Taipei")
+        val ics = listOf(
+            "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//test//CN",
+            "BEGIN:VEVENT", "UID:prefixed@test", "DTSTAMP:20261101T000000Z",
+            "DTSTART;TZID=/apple.com/America/New_York:20261201T090000",
+            "DTEND;TZID=/apple.com/America/New_York:20261201T100000",
+            "SUMMARY:前缀时区", "END:VEVENT", "END:VCALENDAR",
+        ).joinToString("\r\n", "", "\r\n")
+        val start = Instant.parse("2026-12-01T14:00:00Z")
+        val master = resource("prefix", "prefixed@test", ics)
+        val out = expandTimed(listOf(master), start, start.plusSeconds(3600), zone)
+        assertEquals(listOf(start), out.map { (it.span as InstantRange).start })
     }
 
     @Test
-    fun `已删除行不出现且非重复行作为单实例`() {
-        val schedule = EventSchedule(editor, expander)
-        val single = event("s", "u2", "uid:u2").copy(syncStatus = SyncStatus.CLEAN)
-        val deleted = event("d", "u3", "uid:u3").copy(syncStatus = SyncStatus.DELETED_LOCAL)
-        val out = schedule.occurrences(listOf(single, deleted), at(2026, 11, 1, 0, 0), at(2026, 12, 31, 0, 0), ZONE)
-        assertEquals(listOf("s"), out.map { it.event.id })
-        assertEquals(at(2026, 11, 27, 10, 0), out[0].occurrence.end)
+    fun `内嵌的 recurrence id 例外会抑制原始实例`() {
+        val ics = listOf(
+            "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//test//CN",
+            "BEGIN:VEVENT", "UID:embed@test", "DTSTAMP:20260101T000000Z",
+            "DTSTART:20260101T100000Z", "DTEND:20260101T110000Z", "RRULE:FREQ=DAILY;COUNT=3",
+            "SUMMARY:主事件", "END:VEVENT",
+            "BEGIN:VEVENT", "UID:embed@test", "DTSTAMP:20260101T000000Z",
+            "RECURRENCE-ID:20260102T100000Z", "DTSTART:20260102T110000Z", "DTEND:20260102T120000Z",
+            "SUMMARY:改期", "END:VEVENT", "END:VCALENDAR",
+        ).joinToString("\r\n", "", "\r\n")
+        val master = resource("m", "embed@test", ics)
+        val out = expandTimed(listOf(master), Instant.parse("2026-01-01T00:00:00Z"), Instant.parse("2026-01-04T00:00:00Z"), utc)
+        assertEquals(
+            listOf("2026-01-01T10:00:00Z", "2026-01-02T11:00:00Z", "2026-01-03T10:00:00Z"),
+            out.map { (it.span as InstantRange).start.toString() },
+        )
+    }
+
+    @Test
+    fun `无主分离例外输入重复时仍只出现一次并保留原始身份`() {
+        val ics = listOf(
+            "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//test//CN",
+            "BEGIN:VEVENT", "UID:orphan@test", "DTSTAMP:20260101T000000Z",
+            "RECURRENCE-ID:20260102T100000Z", "DTSTART:20260108T100000Z", "DTEND:20260108T110000Z",
+            "SUMMARY:孤儿例外", "END:VEVENT", "END:VCALENDAR",
+        ).joinToString("\r\n", "", "\r\n")
+        val row = resource("orphan", "orphan@test", ics)
+        val out = expandTimed(listOf(row, row), Instant.parse("2026-01-08T00:00:00Z"), Instant.parse("2026-01-09T00:00:00Z"), utc)
+        assertEquals(1, out.size)
+        assertEquals(RecurrenceSlot.ExactInstant(Instant.parse("2026-01-02T10:00:00Z")), (out[0].id as OccurrenceId.Recurring).originalSlot)
+        assertEquals("orphan", out.single().owner.event.id)
+        assertNull(out.single().master)
+    }
+
+    @Test
+    fun `内嵌高 sequence 例外优先于分离的低 sequence 例外并归主行`() {
+        val ics = listOf(
+            "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//test//CN",
+            "BEGIN:VEVENT", "UID:seq@test", "DTSTAMP:20260101T000000Z",
+            "DTSTART:20260101T100000Z", "DTEND:20260101T110000Z", "RRULE:FREQ=DAILY;COUNT=3",
+            "SUMMARY:主事件", "END:VEVENT",
+            "BEGIN:VEVENT", "UID:seq@test", "DTSTAMP:20260101T000000Z",
+            "RECURRENCE-ID:20260102T100000Z", "DTSTART:20260102T120000Z", "DTEND:20260102T130000Z",
+            "SEQUENCE:2", "SUMMARY:内嵌新版", "END:VEVENT", "END:VCALENDAR",
+        ).joinToString("\r\n", "", "\r\n")
+        val detached = listOf(
+            "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//test//CN",
+            "BEGIN:VEVENT", "UID:seq@test", "DTSTAMP:20260101T000000Z",
+            "RECURRENCE-ID:20260102T100000Z", "DTSTART:20260102T110000Z", "DTEND:20260102T120000Z",
+            "SEQUENCE:1", "SUMMARY:分离旧版", "END:VEVENT", "END:VCALENDAR",
+        ).joinToString("\r\n", "", "\r\n")
+        val master = resource("m", "seq@test", ics)
+        val ex = resource("ex", "seq@test", detached)
+        val out = expandTimed(listOf(master, ex), Instant.parse("2026-01-01T00:00:00Z"), Instant.parse("2026-01-04T00:00:00Z"), utc)
+        assertEquals(
+            listOf("2026-01-01T10:00:00Z", "2026-01-02T12:00:00Z", "2026-01-03T10:00:00Z"),
+            out.map { (it.span as InstantRange).start.toString() },
+        )
+        assertEquals("m", out[1].owner.event.id)
+        assertEquals(1, out[1].owner.index)
+        assertEquals(0, out[1].master?.index)
+        assertEquals("内嵌新版", out[1].effective.summary)
+    }
+
+    @Test
+    fun `分离例外自己的 vtimezone 也参与解析`() {
+        val ics = listOf(
+            "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//test//CN",
+            "BEGIN:VEVENT", "UID:tz-ex@test", "DTSTAMP:20260101T000000Z",
+            "DTSTART:20260101T010000Z", "DTEND:20260101T020000Z", "RRULE:FREQ=DAILY;COUNT=3",
+            "SUMMARY:主事件", "END:VEVENT", "END:VCALENDAR",
+        ).joinToString("\r\n", "", "\r\n")
+        val detached = listOf(
+            "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//test//CN",
+            "BEGIN:VTIMEZONE", "TZID:Audit/Fixed",
+            "BEGIN:STANDARD", "DTSTART:19700101T000000", "TZOFFSETFROM:+0800", "TZOFFSETTO:+0800",
+            "TZNAME:+08", "END:STANDARD", "END:VTIMEZONE",
+            "BEGIN:VEVENT", "UID:tz-ex@test", "DTSTAMP:20260101T000000Z",
+            "RECURRENCE-ID:20260102T010000Z",
+            "DTSTART;TZID=Audit/Fixed:20260104T100000", "DTEND;TZID=Audit/Fixed:20260104T110000",
+            "SEQUENCE:2", "SUMMARY:自定义时区例外", "END:VEVENT", "END:VCALENDAR",
+        ).joinToString("\r\n", "", "\r\n")
+        val master = resource("m", "tz-ex@test", ics)
+        val ex = resource("ex", "tz-ex@test", detached)
+        val out = expandTimed(listOf(master, ex), Instant.parse("2026-01-04T00:00:00Z"), Instant.parse("2026-01-05T00:00:00Z"), utc)
+        assertEquals(listOf("2026-01-04T02:00:00Z"), out.map { (it.span as InstantRange).start.toString() })
+        assertEquals("ex", out[0].owner.event.id)
+    }
+
+    @Test
+    fun `同 RID 同 sequence 同 DTSTAMP 时优先分离例外并保留归属`() {
+        val ics = listOf(
+            "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//test//CN",
+            "BEGIN:VEVENT", "UID:tie@test", "DTSTAMP:20260101T000000Z",
+            "DTSTART:20260101T100000Z", "DTEND:20260101T110000Z", "RRULE:FREQ=DAILY;COUNT=3",
+            "SUMMARY:主事件", "END:VEVENT",
+            "BEGIN:VEVENT", "UID:tie@test", "DTSTAMP:20260101T000000Z",
+            "RECURRENCE-ID:20260102T100000Z", "DTSTART:20260102T090000Z", "DTEND:20260102T100000Z",
+            "SEQUENCE:2", "SUMMARY:内嵌", "END:VEVENT", "END:VCALENDAR",
+        ).joinToString("\r\n", "", "\r\n")
+        val detached = listOf(
+            "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//test//CN",
+            "BEGIN:VEVENT", "UID:tie@test", "DTSTAMP:20260101T000000Z",
+            "RECURRENCE-ID:20260102T100000Z", "DTSTART:20260102T100000Z", "DTEND:20260102T110000Z",
+            "SEQUENCE:2", "SUMMARY:分离", "END:VEVENT", "END:VCALENDAR",
+        ).joinToString("\r\n", "", "\r\n")
+        val master = resource("m", "tie@test", ics)
+        val ex = resource("ex", "tie@test", detached)
+        val out = expandTimed(listOf(master, ex), Instant.parse("2026-01-01T00:00:00Z"), Instant.parse("2026-01-04T00:00:00Z"), utc)
+        assertEquals(
+            listOf("2026-01-01T10:00:00Z", "2026-01-02T10:00:00Z", "2026-01-03T10:00:00Z"),
+            out.map { (it.span as InstantRange).start.toString() },
+        )
+        assertEquals("ex", out[1].owner.event.id)
+    }
+
+    @Test
+    fun `无主分离例外的等价 RID 只保留最高 sequence`() {
+        fun orphan(id: String, rid: String, seq: Int): Event {
+            val ics = listOf(
+                "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//test//CN",
+                "BEGIN:VEVENT", "UID:orphan-eq@test", "DTSTAMP:20260101T000000Z",
+                (if (rid.startsWith(";")) "RECURRENCE-ID$rid" else "RECURRENCE-ID:$rid"), "SEQUENCE:$seq", "DTSTART:20260108T100000Z", "DTEND:20260108T110000Z",
+                "SUMMARY:$id", "END:VEVENT", "END:VCALENDAR",
+            ).joinToString("\r\n", "", "\r\n")
+            return resource(id, "orphan-eq@test", ics)
+        }
+        val older = orphan("old", "20260102T140000Z", 1)
+        val newer = orphan("new", ";TZID=America/New_York:20260102T090000", 2)
+        val out = expandTimed(listOf(older, newer), Instant.parse("2026-01-08T00:00:00Z"), Instant.parse("2026-01-09T00:00:00Z"), utc)
+        assertEquals(1, out.size)
+        assertEquals("new", out[0].owner.event.id)
+    }
+
+    @Test
+    fun `分离的全天例外归到例外行`() {
+        val zone = ZoneId.of("Pacific/Apia")
+        val masterIcs = listOf(
+            "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//test//CN",
+            "BEGIN:VEVENT", "UID:apia-ex@test", "DTSTAMP:20111201T000000Z",
+            "DTSTART;VALUE=DATE:20111229", "DTEND;VALUE=DATE:20111230", "RRULE:FREQ=DAILY;COUNT=3",
+            "SUMMARY:主事件", "END:VEVENT", "END:VCALENDAR",
+        ).joinToString("\r\n", "", "\r\n")
+        val exIcs = listOf(
+            "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//test//CN",
+            "BEGIN:VEVENT", "UID:apia-ex@test", "DTSTAMP:20111201T000000Z",
+            "RECURRENCE-ID;VALUE=DATE:20111229", "DTSTART;VALUE=DATE:20111231", "DTEND;VALUE=DATE:20120101",
+            "SUMMARY:挪到跳日之后", "END:VEVENT", "END:VCALENDAR",
+        ).joinToString("\r\n", "", "\r\n")
+        val master = resource("m", "apia-ex@test", masterIcs)
+        val ex = resource("ex", "apia-ex@test", exIcs)
+        val out = expandDates(listOf(master, ex), "2011-12-29", "2012-01-02", zone)
+        assertTrue(out.any { it.owner.event.id == "ex" && it.span == DateRange(LocalDate.of(2011, 12, 31), LocalDate.of(2012, 1, 1)) })
+    }
+
+    @Test
+    fun `跳日的两个全天例外分别归到各自例外行`() {
+        val zone = ZoneId.of("Pacific/Apia")
+        fun ics(rid: String, moved: String) = listOf(
+            "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//test//CN",
+            "BEGIN:VEVENT", "UID:apia-two@test", "DTSTAMP:20111201T000000Z",
+            "RECURRENCE-ID;VALUE=DATE:$rid", "DTSTART;VALUE=DATE:$moved", "DTEND;VALUE=DATE:${moved.toInt() + 1}",
+            "SUMMARY:$moved", "END:VEVENT", "END:VCALENDAR",
+        ).joinToString("\r\n", "", "\r\n")
+        val masterIcs = listOf(
+            "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//test//CN",
+            "BEGIN:VEVENT", "UID:apia-two@test", "DTSTAMP:20111201T000000Z",
+            "DTSTART;VALUE=DATE:20111230", "DTEND;VALUE=DATE:20120101", "RRULE:FREQ=DAILY;COUNT=2",
+            "SUMMARY:主事件", "END:VEVENT", "END:VCALENDAR",
+        ).joinToString("\r\n", "", "\r\n")
+        val master = resource("m", "apia-two@test", masterIcs)
+        val ex30 = resource("ex30", "apia-two@test", ics("20111230", "20120102"))
+        val ex31 = resource("ex31", "apia-two@test", ics("20111231", "20120103"))
+        val out = expandDates(listOf(master, ex30, ex31), "2012-01-01", "2012-01-05", zone)
+        assertEquals(mapOf(
+            "ex30" to RecurrenceSlot.CivilDate(LocalDate.parse("2011-12-30")),
+            "ex31" to RecurrenceSlot.CivilDate(LocalDate.parse("2011-12-31")),
+        ), out.associate { it.owner.event.id to (it.id as OccurrenceId.Recurring).originalSlot })
+    }
+
+    @Test
+    fun `内嵌例外改到全天时保留原始系列身份并出现在新日期`() {
+        val ics = listOf(
+            "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//test//CN",
+            "BEGIN:VEVENT", "UID:cross@test", "DTSTAMP:20260101T000000Z",
+            "DTSTART:20260301T100000Z", "DTEND:20260301T110000Z", "RRULE:FREQ=DAILY;COUNT=2",
+            "SUMMARY:主事件", "END:VEVENT",
+            "BEGIN:VEVENT", "UID:cross@test", "DTSTAMP:20260101T000000Z",
+            "RECURRENCE-ID:20260302T100000Z", "DTSTART;VALUE=DATE:20260304", "DTEND;VALUE=DATE:20260305",
+            "SUMMARY:改全天", "END:VEVENT", "END:VCALENDAR",
+        ).joinToString("\r\n", "", "\r\n")
+        val master = resource("m", "cross@test", ics)
+        val out = expandDates(listOf(master), "2026-03-04", "2026-03-05", utc)
+        assertEquals(1, out.size)
+        assertEquals(DateRange(LocalDate.parse("2026-03-04"), LocalDate.parse("2026-03-05")), out.single().span)
+        assertEquals(RecurrenceSlot.ExactInstant(Instant.parse("2026-03-02T10:00:00Z")),
+            (out.single().id as OccurrenceId.Recurring).originalSlot)
+    }
+
+    @Test
+    fun `浮动主的浮动和 UTC RID 按不同槽位保留`() {
+        val ics = listOf(
+            "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//test//CN",
+            "BEGIN:VEVENT", "UID:eq@test", "DTSTAMP:20260101T000000Z",
+            "DTSTART:20260301T100000", "DTEND:20260301T110000", "RRULE:FREQ=DAILY;COUNT=2",
+            "SUMMARY:主事件", "END:VEVENT",
+            "BEGIN:VEVENT", "UID:eq@test", "DTSTAMP:20260101T000000Z",
+            "RECURRENCE-ID:20260302T100000", "DTSTART:20260304T120000", "DTEND:20260304T130000",
+            "SEQUENCE:1", "SUMMARY:浮动例外", "END:VEVENT",
+            "BEGIN:VEVENT", "UID:eq@test", "DTSTAMP:20260101T000000Z",
+            "RECURRENCE-ID:20260302T100000Z", "DTSTART:20260304T130000Z", "DTEND:20260304T140000Z",
+            "SEQUENCE:2", "SUMMARY:UTC 例外", "END:VEVENT", "END:VCALENDAR",
+        ).joinToString("\r\n", "", "\r\n")
+        val master = resource("m", "eq@test", ics)
+        val out = expandTimed(listOf(master), Instant.parse("2026-03-04T00:00:00Z"), Instant.parse("2026-03-05T00:00:00Z"), utc)
+        assertEquals(listOf("2026-03-04T13:00:00Z", "2026-03-04T12:00:00Z"), out.map { (it.span as InstantRange).start.toString() })
+        assertEquals(listOf(
+            RecurrenceSlot.ExactInstant(Instant.parse("2026-03-02T10:00:00Z")),
+            RecurrenceSlot.FloatingWall(LocalDateTime.parse("2026-03-02T10:00:00")),
+        ), out.map { (it.id as OccurrenceId.Recurring).originalSlot })
+    }
+
+    @Test
+    fun `UTC EXDATE 只排除其绝对槽并保留同字面浮动例外`() {
+        val ics = listOf(
+            "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//test//CN",
+            "BEGIN:VEVENT", "UID:ex@test", "DTSTAMP:20260101T000000Z",
+            "DTSTART:20260301T100000", "DTEND:20260301T110000", "RRULE:FREQ=DAILY;COUNT=2",
+            "EXDATE:20260302T100000Z", "SUMMARY:主事件", "END:VEVENT",
+            "BEGIN:VEVENT", "UID:ex@test", "DTSTAMP:20260101T000000Z",
+            "RECURRENCE-ID:20260302T100000", "DTSTART:20260304T120000", "DTEND:20260304T130000",
+            "SEQUENCE:1", "SUMMARY:浮动例外", "END:VEVENT",
+            "BEGIN:VEVENT", "UID:ex@test", "DTSTAMP:20260101T000000Z",
+            "RECURRENCE-ID:20260302T100000Z", "DTSTART:20260304T130000Z", "DTEND:20260304T140000Z",
+            "SEQUENCE:2", "SUMMARY:UTC 例外", "END:VEVENT", "END:VCALENDAR",
+        ).joinToString("\r\n", "", "\r\n")
+        val master = resource("m", "ex@test", ics)
+        val out = expandTimed(listOf(master), Instant.parse("2026-03-04T00:00:00Z"), Instant.parse("2026-03-05T00:00:00Z"), utc)
+        assertEquals(Instant.parse("2026-03-04T12:00:00Z"), (out.single().span as InstantRange).start)
+        assertEquals(RecurrenceSlot.FloatingWall(LocalDateTime.parse("2026-03-02T10:00:00")),
+            (out.single().id as OccurrenceId.Recurring).originalSlot)
     }
 }
