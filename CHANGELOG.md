@@ -9,6 +9,12 @@
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-01
+
+### Fixed
+
+- **启动即崩溃 / 挂件停在「正在加载日程」**：`SqlDatabase.query` 的默认实现把查询写成了对自身的递归调用；JVM 测试端的 `JdbcSqlDatabase` 覆写了该方法所以测试全绿，而 Android 端 `AndroidSqlDatabase` 依赖默认实现，启动时 `SnoozeRepository.list()` 直接触发 `StackOverflowError`，进程在挂件首帧渲染前退出、主应用打开即闪退（0.6.x 覆盖安装与全新安装均复现）。默认实现改为经事务 `tx.query` 转发，并补 `SqlDatabaseDefaultQueryTest` 用与 Android 端同形的最小实现锁住该语义。
+
 ## [0.7.0] - 2026-12-01
 
 ### Changed

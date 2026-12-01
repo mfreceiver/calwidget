@@ -14,8 +14,12 @@ interface SqlDatabase : AutoCloseable {
     /** 当前 `PRAGMA user_version`。 */
     fun userVersion(): Int
 
-    /** 便捷：只读查询（实现内自行开启事务）。 */
-    fun <T> query(sql: String, vararg args: Any?, map: (SqlRow) -> T): List<T> = transaction { query(sql, *args, map = map) }
+    /**
+     * 便捷：只读查询（实现内自行开启事务）。必须经 `tx.query` 转发——若写成 `transaction { query(...) }`，
+     * lambda 里无接收者的 `query` 解析到本接口的默认方法自身，而 `AndroidSqlDatabase` 未覆写它，
+     * 启动即 `StackOverflowError`（0.7.0 真机：`SnoozeRepository.list()` 触发）。
+     */
+    fun <T> query(sql: String, vararg args: Any?, map: (SqlRow) -> T): List<T> = transaction { it.query(sql, *args, map = map) }
 }
 
 interface SqlTx {
