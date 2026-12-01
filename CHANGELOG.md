@@ -9,6 +9,18 @@
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-02
+
+### Changed
+
+- **挂件色点按日历颜色渲染**：统一颜色解析契约（`CalendarColor`），CalDAV `calendar-color` 的 `#RRGGBB`、`#AARRGGBB`、Apple 风格 `#RRGGBBAA` 与 RFC 7986 允许的 CSS3 颜色名（如 `red`）均可识别，未知值回落默认色；挂件/日历列表/设置页共用同一解析，挂件改为直接下发圆点位图，不再依赖启动器对 `setImageTintList` 的支持。
+- **挂件右侧日期与开始时间分栏对齐**：2×2 / 4×2 两种规格均预留固定宽度的日期栏与时间栏（`AgendaRowDisplay` 拆分 `dateText` / `timeText`，维度见 `values/dimens.xml`），2×2 今天的日期栏留空但时间位置一致；预览布局同步。
+- **年视图**：主界面左上角「年-月」标题可点击进入年视图——标题显示年份，下方 12 个月仅显示每月天数（闰年正确，不读取、不渲染任何事件），横向滑动切换前后年，点某月跳转到该月月视图；返回恢复原位置，月/周/列表模式均可进入。
+
+### Fixed
+
+- 发版候选与归档 APK 字节不一致：release 构建禁用 AGP `vcsInfo`，`--allow-dirty` 候选与干净树归档逐条目一致，`docs/RELEASE.md` 的 sha256 比对门禁可真正闭环。
+
 ## [0.7.1] - 2026-12-01
 
 ### Fixed
