@@ -2,7 +2,7 @@ package cn.vectory.calwidget.core.model
 
 /**
  * 日历集合（远端 CalDAV collection 的本地镜像 + 本地覆盖项）。
- * 颜色字符串统一为 `#AARRGGBB` 或 `#RRGGBB`；[effectiveColor] = localColor ?: remoteColor ?: 默认色。
+ * 颜色字符串统一为 `#AARRGGBB` 或 `#RRGGBB`；[effectiveColor] 依次取有效的本地覆盖、远端色、默认色。
  */
 data class Calendar(
     val id: String,
@@ -26,7 +26,7 @@ data class Calendar(
     /** 可编辑：可见且非只读（快捷创建/完整编辑的候选日历判定）。 */
     val isEditable: Boolean get() = isVisible && !isReadonly
 
-    val effectiveColor: String get() = localColor ?: remoteColor ?: DEFAULT_COLOR
+    val effectiveColor: String get() = CalendarColor.effectiveHex(localColor, remoteColor)
 
     companion object {
         const val DEFAULT_COLOR = CalendarColor.DEFAULT_HEX

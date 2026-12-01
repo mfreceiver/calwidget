@@ -1,6 +1,7 @@
 package cn.vectory.calwidget.core.sync
 
 import cn.vectory.calwidget.core.caldav.CalDavClient
+import cn.vectory.calwidget.core.domain.WidgetAgendaProjector
 import cn.vectory.calwidget.core.ical.DefaultIcsEditor
 import cn.vectory.calwidget.core.model.Account
 import cn.vectory.calwidget.core.model.Calendar
@@ -11,11 +12,14 @@ import cn.vectory.calwidget.core.model.OutboxOpKind
 import cn.vectory.calwidget.core.model.SyncStatus
 import cn.vectory.calwidget.core.storage.AccountRepository
 import cn.vectory.calwidget.core.storage.CalendarRepository
+import cn.vectory.calwidget.core.storage.DefaultSeriesRepository
 import cn.vectory.calwidget.core.storage.EventRepository
 import cn.vectory.calwidget.core.storage.EventRepository.RemoteUpsertResult
 import cn.vectory.calwidget.core.storage.OutboxRepository
 import cn.vectory.calwidget.core.storage.SqlDatabase
 import cn.vectory.calwidget.core.storage.openInMemorySchema
+import cn.vectory.calwidget.core.storage.snapshotBudget
+import cn.vectory.calwidget.core.storage.snapshotWindow
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.SocketPolicy
 import org.junit.After
@@ -657,6 +661,50 @@ class DefaultSyncEngineTest {
         fake.addCalendar("/user/a/", "A", color = "not-a-color")
         assertFalse(sync().hasProblems)
         assertEquals("#802F6B", calendars.get("a")!!.remoteColor)
+    }
+
+    @Test
+    fun `同一 ctag 同步日历色并保留本地覆盖与各自的快照颜色`() = runBlocking {
+        val work = "/user/work/"
+        val home = "/user/home/"
+        fake.freezeCtag = true
+        val workResources = fake.addCalendar(work, "工作", color = "red").resources
+        fake.addCalendar(home, "家庭", color = "DarkSlateGrey")
+        for (path in listOf(work, home)) {
+            fake.putResource(path, "meeting.ics", ics("shared-uid", "同名日程"))
+        }
+
+        assertFalse(sync().hasProblems)
+        val imported = requireNotNull(calendars.getByRemoteUrl(work))
+        val homeId = requireNotNull(calendars.getByRemoteUrl(home)).id
+        assertEquals("#FF0000", imported.remoteColor)
+        assertNull(imported.localColor)
+        assertNotNull(imported.ctag)
+        calendars.updateLocalFlags(imported.id, isVisible = true, isLocalReadonly = false, localColor = "#8E4EC6")
+
+        for (color in listOf("#18A45C80", null, "unknown-color")) {
+            fake.addCalendar(work, "工作", color = color).resources.putAll(workResources)
+            assertFalse(sync().hasProblems)
+            val stored = requireNotNull(calendars.get(imported.id))
+            assertEquals(imported.ctag, stored.ctag)
+            assertEquals("#18A45C", stored.remoteColor)
+            assertEquals("#8E4EC6", stored.localColor)
+            assertEquals("#8E4EC6", stored.effectiveColor)
+        }
+
+        val restored = requireNotNull(
+            calendars.updateLocalFlags(imported.id, isVisible = true, isLocalReadonly = false, localColor = null),
+        )
+        assertNull(restored.localColor)
+        assertEquals("#18A45C", restored.effectiveColor)
+
+        val read = DefaultSeriesRepository(db).query(snapshotWindow("2026-01-05", "2026-01-12", ZONE), ZONE, snapshotBudget)
+        val rows = WidgetAgendaProjector.projectAll(Instant.parse("2026-01-05T00:00:00Z"), ZONE, read).rows
+        assertEquals(2, rows.size)
+        assertEquals(
+            mapOf(imported.id to "#18A45C", homeId to "#2F4F4F"),
+            rows.associate { it.occurrence.id.seriesKey.calendarId to it.calendar.effectiveColor },
+        )
     }
 
     @Test

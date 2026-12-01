@@ -107,6 +107,7 @@ class DefaultCalendarDiscoveryTest {
                     davCalendar("/user/calendars/private/", displayName = "私人日程", color = "#7fa7ffff", ctag = "ctag-private", syncToken = "http://example.com/sync/1"),
                     davCalendar("/user/calendars/工作/", displayName = "工作", ctag = "ctag-work"),
                     davCalendar("/user/calendars/shared/", displayName = "共享（只读）", color = "#FF8800", colorNs = "ical", writable = false, syncToken = "http://example.com/sync/1"),
+                    davCalendar("/user/calendars/named/", color = "  ReD  "),
                 ),
             )
         }
@@ -116,10 +117,13 @@ class DefaultCalendarDiscoveryTest {
         assertEquals(DiscoveryResult.Route.WELL_KNOWN_CHAIN, result.route)
         assertEquals("/user/", result.principalUrl)
         assertEquals("/user/calendars/", result.homeSetUrl)
-        assertEquals(listOf("/user/calendars/private/", "/user/calendars/%E5%B7%A5%E4%BD%9C/", "/user/calendars/shared/"), result.calendars.map { it.href })
-        assertEquals(listOf("私人日程", "工作", "共享（只读）"), result.calendars.map { it.displayName })
-        assertEquals(listOf("#7FA7FF", null, "#FF8800"), result.calendars.map { it.color })
-        assertEquals(listOf(true, true, false), result.calendars.map { it.remoteWritable })
+        assertEquals(
+            listOf("/user/calendars/private/", "/user/calendars/%E5%B7%A5%E4%BD%9C/", "/user/calendars/shared/", "/user/calendars/named/"),
+            result.calendars.map { it.href },
+        )
+        assertEquals(listOf("私人日程", "工作", "共享（只读）", "named"), result.calendars.map { it.displayName })
+        assertEquals(listOf("#7FA7FF", null, "#FF8800", "#FF0000"), result.calendars.map { it.color })
+        assertEquals(listOf(true, true, false, true), result.calendars.map { it.remoteWritable })
         assertEquals("ctag-private", result.calendars[0].ctag)
         assertEquals("http://example.com/sync/1", result.calendars[0].syncToken)
         assertEquals("ctag-work", result.calendars[1].ctag)
@@ -231,7 +235,13 @@ class DefaultCalendarDiscoveryTest {
         router.on("PROPFIND", "/user/calendars/work/", depth = 1) {
             mockXml(
                 body = davMultistatus(
-                    davCalendar("/user/calendars/work/", displayName = "工作", color = "#123456", ctag = "ctag-1"),
+                    davCalendar("/user/calendars/work/", displayName = "工作", color = "DarkSlateGrey", colorNs = "ical", ctag = "ctag-1")
+                        .replace(
+                            "<d:href>/user/calendars/work/</d:href>",
+                            """<d:href>/user/calendars/work/</d:href>
+                                <d:propstat><d:prop><c:calendar-color>red</c:calendar-color></d:prop>
+                                <d:status>HTTP/1.1 404 Not Found</d:status></d:propstat>""",
+                        ),
                     davResponse("/user/calendars/work/1.ics", "<d:resourcetype/>", "<d:getcontenttype>text/calendar</d:getcontenttype>"),
                 ),
             )
@@ -245,7 +255,7 @@ class DefaultCalendarDiscoveryTest {
         assertEquals(1, result.calendars.size)
         assertEquals("/user/calendars/work/", result.calendars.single().href)
         assertEquals("工作", result.calendars.single().displayName)
-        assertEquals("#123456", result.calendars.single().color)
+        assertEquals("#2F4F4F", result.calendars.single().color)
         assertEquals("ctag-1", result.calendars.single().ctag)
         assertEquals(
             listOf("/user/calendars/work/.well-known/caldav", "/.well-known/caldav", "/user/calendars/work/"),
@@ -442,7 +452,7 @@ class DefaultCalendarDiscoveryTest {
         assertNull(normalizeCalendarColor("   "))
         assertNull(normalizeCalendarColor("#GGGGGG"))
         assertNull(normalizeCalendarColor("#12345"))
-        assertNull(normalizeCalendarColor("red"))
+        assertEquals("#FF0000", normalizeCalendarColor("red"))
         assertNotNull(normalizeCalendarColor("#123456"))
     }
 }
