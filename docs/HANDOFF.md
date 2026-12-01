@@ -12,7 +12,7 @@
 
 同时，本机以下三个同生态仓库可作为权威参照：
 - ~/home_projects/dshdroid：严格对齐 Gradle (9.8.2)、AGP (9.4.1 + android.builtInKotlin=false / newDsl=false)、Kotlin (2.4.21 + jvmToolchain(21) + JVM_17)、Hilt/KSP、Compose BOM (2025.12.00)、AndroidSqlDatabase/sqlite-jdbc 双后端 SQLite 模式、统一 Release 签名门禁与 emulator-5554 设备隔离纪律。
-- ~/home_projects/miwidget：参考 Jetpack Glance 1.1.1 桌面挂件配置与透明 Dialog 主题 Activity（从挂件直接弹出快捷创建/查看卡片而不拉起主界面全屏页）的实现方式。
+- ~/home_projects/miwidget：参考透明 Dialog 主题 Activity（从挂件直接弹出快捷创建/查看卡片而不拉起主界面全屏页）的实现方式；挂件本体自 0.6.7 起为原生 `RemoteViews` + `RemoteViewsService`（Glance 的列表在 HyperOS 上不渲染），不再参考其 Glance 配置。
 - ~/home_projects/caldesk：仅作为 Radicale CalDAV 协议实测特性参考，务必严格遵守 docs/DESIGN.md §1 中列出的重构约束，绝不复刻 caldesk 在 PUT href、跨日历移动、VALARM/TZID/DURATION 序列化和 412 冲突死锁上的缺陷。
 
 工作要求：

@@ -9,7 +9,7 @@
 | --- | --- |
 | `scripts/release_build.sh <X.Y.Z> [--allow-dirty\|--publish\|--publish-only]` | 发版唯一入口：构建 + 完整验证门禁 + 归档 + tag（+ 可选 Gitea 发布） |
 | `scripts/release_assert_apk.sh <apk> <X.Y.Z> <versionCode> <certSha256> <abi>` | 产物断言：签名可验证、**恰好 1 个签名者**、证书 SHA256 等于钉定值、拒绝 `CN=Android Debug`、拒绝 debuggable、包名/版本号/`INTERNET` 权限、ABI 集合精确等于 `arm64-v8a`（aapt 与 ZIP 目录双向校验，拒绝 0 字节 `.so`） |
-| `scripts/release-blockers.txt` | 发版阻断清单：除注释/空行外任一行都是阻断项，**所有模式**（含 `--allow-dirty`、`--publish-only`）读取并 fail-closed；文件缺失同样退出；**没有绕过开关** |
+| `scripts/release-blockers.txt` | 发版阻断清单：除注释/空行外任一行都是阻断项，**所有模式**（含 `--allow-dirty`、`--publish-only`）读取并 fail-closed；文件缺失、含 NUL 或非 UTF-8 同样退出；**没有绕过开关** |
 | `scripts/release-version-history.txt` | 版本历史基线：每行 `<versionCode> <X.Y.Z>`，由脚本追加 + 提交，禁止手工编辑 |
 | `CHANGELOG.md` | Keep a Changelog；发版前必须有 `## [X.Y.Z]` 小节，脚本据此生成 release notes（缺失即拒绝） |
 | `release/`（gitignored） | 只保留**最新**版本的 `CalWidget-<X.Y.Z>.apk`、`CalWidget-<X.Y.Z>.md`（notes）与 `SHA256SUMS` |
@@ -39,7 +39,8 @@
 2. git 门禁：必须在 `main`；`--publish*` 要求干净树；非 `--allow-dirty` 固定构建输入 `S = HEAD`、`S^{tree}`。
 3. 阻断清单 → 版本唯一性（本地 tag / 远端 tag / `release/` 产物）→ 单调性预检 → CHANGELOG 小节存在。
 4. 构建与门禁：从 `S` 的**独立检出目录**（`git worktree add --detach`，复制 `local.properties`）执行
-   `./gradlew --no-build-cache :core:test :app:testDebugUnitTest :app:assembleRelease :app:lintDebug`，全程 `ANDROID_SERIAL=emulator-5554`；
+   `./gradlew --no-build-cache --rerun-tasks :core:test :app:testDebugUnitTest :app:assembleRelease :app:lintDebug`，随后单独执行
+   `./gradlew --no-build-cache --rerun-tasks -p build-logic test`（included build 不随主门禁调度；`--rerun-tasks` 保证不沿用旧 XML），全程 `ANDROID_SERIAL=emulator-5554`；
    证据落 `log/release-evidence/<UTC 时间戳>-<版本>/`。
 5. 产物即真值：aapt2 读取 `versionName/versionCode` → `release_assert_apk.sh` 全断言 → 记录 SHA256。
 6. 归档：`ln` 原子排他挂牌到 `release/`（目标存在即失败，无半文件），写入 notes，重建 `SHA256SUMS`，清理旧版本产物。
@@ -58,8 +59,10 @@
 | --- | --- |
 | 日常验证发布构建（允许脏树，不归档/不 tag/不发布） | `scripts/release_build.sh 0.2.0 --allow-dirty` |
 | 正式发版（干净树、`main`） | `scripts/release_build.sh 0.2.0` → 检查 `release/` 与 tag → `scripts/release_build.sh 0.2.0 --publish-only` |
-| 一步到位 | `scripts/release_build.sh 0.2.0 --publish` |
+| 一步到位（无需真机验收的常规修复） | `scripts/release_build.sh 0.2.0 --publish` |
+| 需真机验收的版本（如 0.6.7 挂件重写） | `scripts/release_build.sh X.Y.Z --allow-dirty`（活动工作树产出候选，不归档/不 tag/不发布）→ A/B/C 多轮独立复审该候选对应的工作树 → 全部 PASS → 用户真机验收 → 用户明确授权提交 → 提交后 `scripts/release_build.sh X.Y.Z`（构建 + 归档 + tag，不发布）→ **比对归档 APK 与已验收候选的 sha256**，一致才 `--publish-only`。**复审任一路 FAIL 或真机验收不通过，均进入同一返工分支**：工作树修复 → 重建候选并更新哈希 → 对新候选重跑 A/B/C → 全部 PASS 后重新验收 |
 
-- 发版前：把 `[Unreleased]` 整理为 `## [X.Y.Z] - YYYY-MM-DD`；在解除原因的**同一提交**里删除 `release-blockers.txt` 对应阻断行。
+- 发版前：把 `[Unreleased]` 整理为 `## [X.Y.Z] - YYYY-MM-DD`；在解除原因的**同一提交**里删除 `release-blockers.txt` 对应阻断行（阻断行只用于代码缺陷类阻断，解除原因必须是缺陷已修复）。
+- 需真机验收的版本：归档 APK 与候选哈希不一致时，归档包必须在真机重新验收后才 `--publish-only`；归档包验收失败则本版本不发布、不得再对其执行 `--publish-only`（本地 tag / 归档保留为审计记录，不做手工删除或改写；下一版本归档时脚本会清理旧产物），修复后以新版本号重走流程（详见 `docs/TODO.md`）。
 - 配置优先级：环境变量 > `~/.config/calwidget/release.conf`（`CALW_JAVA_HOME`、`CALW_GITEA_HOST`、`CALW_GITEA_REPO`、`CALW_WORK_DIR`）> 内置默认。
 - 回滚已发布版本：不删远端 release/tag；发一个更高版本修复。

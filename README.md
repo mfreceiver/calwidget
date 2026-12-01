@@ -3,8 +3,8 @@
 面向小米 HyperOS 4（Android 14+）的个人自用 CalDAV 日历与桌面挂件应用（`cn.vectory.calwidget`）。
 
 - **同步对端**：直连自建 Radicale（单账户、多日历），本地 SQLite 优先缓存 + 双向同步。
-- **核心能力**：月 / 周 / 列表三视图（全屏紧凑色块网格与纯事件清单，顶栏按钮循环切换，相邻页预加载，含可隐藏农历）、逐日历显隐 / 本地只读 / 本地配色、快捷创建弹窗（内置数字键盘依次输入起止时间，结束时间按默认时长自动预填）与完整创建/编辑模式、2×2 / 2×3 桌面挂件（Glance）、本地链式 `AlarmManager` 日程提醒。
-- **工程定位**：独立个人项目，参考 `dshdroid` 对齐 Android/Gradle/测试环境与工具链，参考 `miwidget` 走原生 Android AppWidget（Glance）+ 透明 Dialog Activity 路线，并针对 `caldesk` 在创建/编辑/写同步中暴露的问题进行了同步协议与序列化层重构。
+- **核心能力**：月 / 周 / 列表三视图（全屏紧凑色块网格与纯事件清单，顶栏按钮循环切换，相邻页预加载，含可隐藏农历）、逐日历显隐 / 本地只读 / 本地配色、快捷创建弹窗（内置数字键盘依次输入起止时间，结束时间按默认时长自动预填）与完整创建/编辑模式、2×2 / 4×2 桌面挂件（原生 AppWidget，7 天内全部展示、挂件内滚动）、本地链式 `AlarmManager` 日程提醒。
+- **工程定位**：独立个人项目，参考 `dshdroid` 对齐 Android/Gradle/测试环境与工具链，参考 `miwidget` 走原生 Android AppWidget（`RemoteViews` + `RemoteViewsService`）+ 透明 Dialog Activity 路线，并针对 `caldesk` 在创建/编辑/写同步中暴露的问题进行了同步协议与序列化层重构。
 
 ## 文档索引
 
@@ -37,7 +37,7 @@
   `EventDetailSheet` 查看模式（只读日历隐藏编辑/删除）与 `ConflictResolutionSheet`（保留本地 / 采用远端 / 另存副本）。
 - `M5`（快捷创建与完整编辑）已完成：快捷创建弹窗方案 A（标题自动聚焦、点时间切内置 0–9 键盘、全天开关、≤3 平铺日历 / >3 下拉、5 档定时 / 3 档全天持续时间、
   跨午夜「次日 HH:mm 结束」、「完整模式」带草稿切换）与完整编辑页（必填标题、跨日历移动、重复规则 v1、未知 RRULE「自定义（保留原规则）」、提醒选项、仅删本次 / 删整个系列）。
-- `M6`（挂件与提醒）已完成：Glance 2×2 / 2×3 议程挂件（未来 7 天全部展示、挂件内滚动、`SizeMode.Responsive`、主题半径）、`WidgetQuickCreateActivity` /
+- `M6`（挂件与提醒）已完成：原生 AppWidget 2×2 / 4×2 议程挂件（未来 7 天全部展示、`ListView` 挂件内滚动、`RemoteViewsService` 供数、xml 深色适配、主题半径）、`WidgetQuickCreateActivity` /
   `WidgetEventDetailActivity` 透明悬浮卡、`WidgetRerenderScheduler`（下一个定时结束 / 次日 00:00 重绘）、`ReminderScheduler` 链式精确闹钟 + 高优先级通知 +
   「10 分钟后再提醒」、开机 / 时间变更重排、`HyperOsPermissionCard`。
 - `M7`（综合验收与 Release 打包）已完成：全量门禁（`:core:test` 357 / `:app:testDebugUnitTest` 51 / lint 0 问题）、R8 release 产物通过

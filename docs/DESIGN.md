@@ -32,7 +32,7 @@
 | **Android SDK** | `compileSdk = 35`、`minSdk = 34`、`targetSdk = 34` | 面向 HyperOS 4（Android 14+），无旧版历史包袱 |
 | **DI & 编译插件** | KSP `2.3.12`、Hilt `2.60.1`、`hilt-navigation-compose 1.2.0` | 与 `dshdroid` 相同 |
 | **Compose & AndroidX** | Compose BOM `2025.12.00`、`material3`、`material-icons-extended`、`foundation`、`navigation-compose 2.8.5`、`activity-compose 1.9.3`、`lifecycle 2.8.7`、`core-ktx 1.15.0`、`appcompat 1.7.0`、`core-splashscreen 1.0.1` | 与 `dshdroid` 相同 |
-| **桌面挂件** | `androidx.glance:glance-appwidget:1.1.1`、`androidx.glance:glance-material:1.1.1` | 对齐 `miwidget` |
+| **桌面挂件** | 原生 `AppWidgetProvider` + `RemoteViews` + `RemoteViewsService`，不引入第三方库（0.6.7 移除 Jetpack Glance） | 见 §8：Glance 的列表在 HyperOS 上不渲染 |
 | **网络 / 序列化 / 调度 / 存储** | `okhttp 4.12.0`、`kotlinx-coroutines 1.9.0`、`kotlinx-serialization-json 1.7.3`、`datastore-preferences 1.1.1`、`work-runtime-ktx 2.10.0`、`security-crypto 1.1.0` | 凭据放 `EncryptedSharedPreferences`，用户偏好放 DataStore |
 | **SQLite 引擎策略** | 生产：`android.database.sqlite.SQLiteOpenHelper`；JVM 单测：`org.xerial:sqlite-jdbc:3.41.2.2` | 借鉴 `dshdroid` `LedgerSql` 抽象：同一套 SQL DDL/DAO 在真机与纯 JVM 单测跑真 SQLite |
 | **测试库** | `junit 4.13.2`、`kotlinx-coroutines-test 1.9.0`、`mockwebserver 4.12.0`、`okhttp-tls 4.12.0`、`androidx-junit 1.3.0`、`espresso-core 3.7.0`、`androidx-test-runner 1.7.0` | `:core` 可 100% 离线模拟 Radicale 与真实 SQLite |
@@ -59,7 +59,7 @@ calwidget/
    ├─ reminder/                 # ReminderAlarmScheduler / ReminderReceiver / SnoozeReceiver / BootAndTimeReceiver
    ├─ lunar/                    # ChineseLunarFormatter (android.icu.util.ChineseCalendar)
    ├─ ui/                       # MainActivity / 月·周·列表三视图 / EventDetailSheet / QuickCreateSheet + 数字键盘 / FullEditor / ConflictSheet / Settings
-   └─ widget/                   # Widget2x2Receiver / Widget4x2Receiver / Glance UI / WidgetQuickCreateActivity / WidgetEventDetailActivity / RerenderScheduler
+   └─ widget/                   # AgendaWidgetProvider（Widget2x2/4x2Receiver）/ AgendaWidgetRenderer / AgendaListService / AgendaRow / WidgetQuickCreateActivity / WidgetEventDetailActivity / RerenderScheduler
 ```
 
 依赖方向硬规则：`:app → :core`，`:core` **严禁**引入任何 `android.*` 或 `androidx.*` 类。
@@ -150,7 +150,7 @@ CREATE TABLE sync_outbox (
 );
 
 CREATE TABLE fired_reminders (
-    reminder_key TEXT PRIMARY KEY,        -- "<eventId>|<occurrenceStartIso>|<triggerMin>"
+    reminder_key TEXT PRIMARY KEY,        -- "<eventId>|<seriesDate 或 seriesStart>|<triggerMin 或 abs>"
     fired_at_ms INTEGER NOT NULL
 );
 
@@ -202,7 +202,7 @@ CREATE UNIQUE INDEX uniq_events_cal_href ON events(calendar_id, remote_href) WHE
 4. **重复规则展开器（`RruleExpander`）**：
    - 支持 RFC 5545 全部常用频率（`YEARLY` / `MONTHLY` / `WEEKLY` / `DAILY` / `HOURLY` / `MINUTELY` 等）与 `INTERVAL`、`COUNT`、`UNTIL`（正确处理 `DATE` 与 `DATE-TIME` 类型匹配，避免丢失最后一次）、`BYDAY`（含第 N 个星期几如 `1MO` / `-1FR`）、`BYMONTHDAY`、`BYMONTH`、`BYYEARDAY`、`BYSETPOS`、`WKST`；
    - 支持合并同 UID 组的 `RDATE`、`EXDATE` 以及同资源或分离资源的 `RECURRENCE-ID` 例外覆盖（以 `RecurrenceId` 替换同原起始时刻的 master 实例，确保视图不重复显示）；
-   - 单 UID 展开设置硬上限（如最大迭代步数 `100_000` 与 CPU 超时保护，参考 `miscreen` CQ-006），防止畸形 `SECONDLY` 规则卡死设备。
+   - 单 UID 展开默认每个「周期起点存在」的周期最多 `100_000` 个，跳时推进按一次跳跃单独限幅，并有 CPU 超时保护；带窗口的有限 `COUNT` 查询可临时放宽总周期预算，仅 `BYDAY` 过滤的规则放宽连续空周期上限。两者都只用于避免畸形规则卡死，不改变正常规则的实例集合。
 
 ---
 
@@ -266,7 +266,7 @@ CREATE UNIQUE INDEX uniq_events_cal_href ON events(calendar_id, remote_href) WHE
   - 月 Pager 沿用既有落页机制：静止在今天所在月时直接选中今天；已有滚动恰好对齐在今天所在月时记下目标交给这次滚动的落页；跨页以 260ms 滑动，Pager 只负责滑动，选中今天与锚点、数据窗口都由落页回调写入。`ApplyPagerJump`（`PagerJump.kt`）把这三个分支提取为月、周共用的实现：静止且已对齐在目标页时若有滚动在进行就把目标记为 landing，否则直接回调 `onSamePage`；跨页动画正常结束时由跳转协程直接上报落页并消费目标，被手势接管（`DragInteraction.Start` 清空 landing）则按普通翻页处理；滑动没能开始或被取消（Pager 被替换）即丢弃目标。落页规则 `settledOn(pageStart, today, landing)`：月——落页正是目标页且网格内有目标日期则选中它，否则保留仍在新网格内的选中日，否则选中新月首日；周——有效 landing 优先，否则保留仍在本周的选中日，否则选中今天，否则周首日；列表没有翻页。周 Pager 另以 `isScrollInProgress` 的落稳监听上报每次滚动结束。`PagerIdentity(mode, weekStart, generation)` 与 `pagerGeneration` 的回调校验不变，切换视图或改周首日后旧 Pager 迟到的回调一律丢弃。
 - **视图切换锚点**：`CalendarUiState.switchedTo(mode)` 在同一次状态更新里写入 `mode` 与 `anchorDate = pageStartFor(mode, selectedDate, weekStart)`（月视图取选中日所在月 1 日，周视图取所在周首日，列表取选中日本身）并加一 `pagerGeneration`；选中日超出目标视图的可定位范围时夹到范围内最近的日期——月视图夹到可翻页月份的网格内（`pageableRange`：可翻页月份 2024-01…2063-12 的全部网格，末页网格能显示到 2064-01），周视图与列表共用同一日期范围（`WeekPaging`，首页可能早至 2023-12-31，末页到 2064-01-30）。切到列表时 `withAgendaWindow(target)` 以选中日为中心重建加载窗口并把它记为定位目标。冷启动的初始月视图（`initialCalendarState`）走同一规则，设置首次到达时若用户尚未操作且状态仍是冷启动原样（`isInitial`）则按真实周首日重建并开启新的一代 Pager（`withSettings`）；修改周首日后若选中日不在按新周首日重排的当前页内，则以选中日重新定位（`withWeekStart`，列表只换代次不改日期）。Pager 以 `key(mode, weekStart, pagerGeneration)` 重建并把 `initialPage` 设为锚点所在页；`rememberSaveable` 恢复的是离开前保存的页码，若与锚点页不一致则在首次组合时判定一次并在首次测量前按锚点校正（`requestScrollToPage`），翻页中途的偏移不恢复。外部跳转 `openDateIn(mode, date)` 切到目标视图并定位到该日期（周视图小月历的整格入口）。
 - **数据窗口与相邻页预加载（`CalendarViewModel.reloadFor`）**：加载窗口随视图与锚点变化——月视图为 `[锚点月 1 日 − 1 月 − 7 天, 锚点月 1 日 + 2 月 + 6 天]`（覆盖上一月、当月、下一月及网格溢出格），周视图为 `[锚点 − 14 天, 锚点 + 21 天]`（快速连滑也有数据），列表为当前 `AgendaWindow`。Pager 预组合的相邻页因此在滑入时已带数据，不再先出现空框架。
-- **日期投影与色块排布（`:core`，`CalendarProjection.kt`）**：`coveredDays(occurrence, zone)` 按设备时区给出实例覆盖的本地日期（全天以权威日期字段为准，恰好零点结束不进入次日）；`dayEntries(items, window, zone)` 让跨日事件在每个覆盖日各出现一条并以 `(day, InstanceKey(eventId, masterStart ?: start))` 去重，组内按 `DAY_ENTRY_ORDER`（全天置顶 → 原始开始时间 → 同起点跨度长优先 → 稳定实例键）排序；`weekBlocks(entries, weekStart, zone)` 把一周内的日程排成 `WeekBlock`——同一实例的连续日合并为一段（`firstCol / endColExclusive` 给出覆盖的列），按 `DAY_ENTRY_ORDER` 输出放置顺序，并以 `continuesBefore / continuesAfter` 标记跨周分段；`fitWeekBlocks(blocks, heights, maxChipArea, gap, overflowHeight)` **逐列紧贴堆叠**：每个色块放在它覆盖的各列当前堆叠底部的最大值处（同一列的色块之间只有 `gap`，不做时间对齐），放不下时从该列下一个色块起整块隐藏并按列计数；先不预留地放一遍，有列溢出时再只给这些列为「+N」预留高度重放一遍（最后一个色块给「+N」让位，全部放得下时不牺牲色块）；`visibleAndHidden(total, capacity)` 为等高格子计算「+N」。全部为纯函数并有 JVM 单测（`CalendarProjectionTest`）。
+- **日期投影与色块排布（`:core`，`CalendarProjection.kt`）**：`coveredDays(occurrence, zone)` 按设备时区给出实例覆盖的本地日期（全天以权威日期字段为准，恰好零点结束不进入次日）；`dayEntries(items, window, zone)` 让跨日事件在每个覆盖日各出现一条并以 `(day, InstanceKey(eventId, seriesStart ?: start, seriesDate))` 去重，组内按 `DAY_ENTRY_ORDER`（全天置顶 → 最终显示开始时间 → 同起点跨度长优先 → 稳定实例键）排序；`weekBlocks(entries, weekStart, zone)` 把一周内的日程排成 `WeekBlock`——同一实例的连续日合并为一段（`firstCol / endColExclusive` 给出覆盖的列），按 `DAY_ENTRY_ORDER` 输出放置顺序，并以 `continuesBefore / continuesAfter` 标记跨周分段；`fitWeekBlocks(blocks, heights, maxChipArea, gap, overflowHeight)` **逐列紧贴堆叠**：每个色块放在它覆盖的各列当前堆叠底部的最大值处（同一列的色块之间只有 `gap`，不做时间对齐），放不下时从该列下一个色块起整块隐藏并按列计数；先不预留地放一遍，有列溢出时再只给这些列为「+N」预留高度重放一遍（最后一个色块给「+N」让位，全部放得下时不牺牲色块）；`visibleAndHidden(total, capacity)` 为等高格子计算「+N」。全部为纯函数并有 JVM 单测（`CalendarProjectionTest`）。
 - **月视图（`MonthView.kt`）**：每页一个 `MonthGrid`（4–6 周），**严格一屏、不滚动**：可用高度 = 页面高度 − 星期表头 24dp − 悬浮按钮留白 72dp。`equalRowHeights`（`:core`）把可用高度**平均**分给各周行（与该周日程多少无关，之和恰为可用高度）。色块与周视图同高（共用 `CalendarChipHeight` = 20dp，文字 `CalTypography.chipMonth` 10sp/13sp 单行省略，无需预测量），列内左右各留 2dp。`fitWeekBlocks` 按**逐列紧贴堆叠**排布：每个色块放在它覆盖的各列当前堆叠底部的最大值处（不做时间对齐，同一列的事件之间只有 2dp 间距）；放不下时从该列下一个色块起隐藏并为「+N」预留位置（先不预留试放一遍，全部放得下就不牺牲色块）。每行是自定义 `Layout`（`MonthWeekRow`）：七个日期格点击区在最底层（`selectable`，点空白处 = 选中并新建），其上是选中日的整格高亮 `SelectedCellHighlight`（直角、与网格格完全对齐：`primary` 描边包住整格、透明度用 `rememberInfiniteTransition` 缓慢呼吸，`primary` 12% 淡底从日期带下缘起铺（`drawBehind`），日期带本身不填充；只画图、不消费点击，不在本周时以零尺寸占位以保持子项顺序），再往上周数、日期带（日号 `CalTypography.dayNumber` + 内联农历 `CalTypography.lunarInline`；相邻月的日号 / 农历以 `onSurface` 62% / `onSurfaceVariant` 80% 弱化，浅色下约 4.7 : 1 / 4.3 : 1，仍明显淡于本月），最上层按像素位置放置色块与「+N」；网格线用 `drawBehind` 画在色块下方，跨列处没有断线，行内容裁到行高内（`clipToBounds`）。星期表头粘在页顶，末尾空白由 `weight(1f)` 吸收像素取整。色块文案 `monthChipText(block)`：**名称优先**——只显示标题（不带时间，全天与定时相同），跨周延续段以「续·」开头；标题在列宽内单行省略，名称长短不影响色块高度。无障碍描述由 `chipDescription` 给出日期、时间、标题与日历名。
 - **周视图（`WeekView.kt`）**：`WeekPager` 以 `WeekPaging.of(weekStart)` 按周翻页；`WeekView` 为两列四行等高网格（0.5dp 分割线），每格 `WeekDayCell` 以 `visibleAndHidden(条目数, floor((格高 − 日期头 + 间距) / (色块高 + 间距)))` 决定显示的通栏单行色块（12sp/16sp，高 20dp）与「+N」，点「+N」经 `openDateIn(LIST, date)` 进入列表。末格 `MiniMonth` **占满整格**（不为右下角悬浮按钮让位，按钮浮在其上），与顶栏同月（本周周四），日期目标列宽不足 20dp 时整格作为「打开本月」入口，否则逐日可点并经 `onJump` 翻到该周。
 - **列表视图（`AgendaList.kt`）**：`agendaGroups` 按日分组，组头 `AgendaHeading` 只写「M月D日 · 周X」+ 农历，不加「今天 / 昨天 / 明天」等文字标注——今天的组头用主色文字加 `primary` 10% 底条区分；`agendaItems` 组装组头、行、定位提示（目标日没有日程时的一行「当日暂无日程」，整个窗口为空且没有目标时才是空态）与两端「查看更早 / 更晚」入口，条目带稳定键。加载窗口 `AgendaWindow`（`:core`）：首窗 `[目标 − 14, 目标 + 15]`，向一侧扩展 28 天、总长不超过 85 天（超出从远端裁掉）。定位（`AgendaJumpRequest`）：进入列表静默落位，主动「今」记住出发时实际可见的日期范围、窗口和方向。准备期间保留出发页，实载窗口匹配且数据版本有效时直接复用，否则查询目标窗口。提交前核对请求身份、Pager 代次、数据版本和可见日历，再一次发布阅读日期、目标、实载窗口与条目。同一个清单图层以 `min(视口高度 × 0.12, 48dp)` 为位移上限，先以 100 ms 淡出并移出，完全透明时按目标日期组头或提示的稳定键定位，待目标与视口相交，再以 180 ms 从对应一侧滑入并恢复不透明。方向未知时只淡变，系统关闭动画时直接按键定位。纵向拖动超过触摸阈值时接管清单；提交前仍在原页，提交后在目标页。定位期间暂缓自动扩窗、手动扩窗与阅读日期回报，按请求身份清理后从实际视口重新回报。滚到距首尾 5 项以内时经 `extendAgenda` 扩展并重新加载；加载完成时 `agendaProbed` 核对新增区间，没有日程则标记该方向已探明（`agendaStartReached / agendaEndReached`），停止自动扩展。可见首日经 `onAgendaVisibleDay` 回报为选中日（定位完成前不回报），FAB 与视图切换以它为准。前插依赖 LazyColumn 按键保持位置。
@@ -309,40 +309,58 @@ CREATE UNIQUE INDEX uniq_events_cal_href ON events(calendar_id, remote_href) WHE
 
 ---
 
-## 8. Jetpack Glance 桌面挂件（2×2 & 4×2）
+## 8. 桌面挂件（2×2 & 4×2）：原生 AppWidget + RemoteViews + RemoteViewsService
+
+> 0.6.7 起挂件不再用 Jetpack Glance。原因：Glance 1.1.1 的 `LazyColumn` 在 API > 31 固定走平台
+> `RemoteCollectionItems` 适配器（`GlanceRemoteViewsServiceKt.setRemoteAdapter` 按 `SDK_INT` 分支，无法关闭），
+> HyperOS 4 桌面不渲染这条路——表头正常、列表整块空白（Pixel 桌面正常，故模拟器上测不出来）。
+> `setRemoteAdapter(viewId, Intent)` + `RemoteViewsService` 是自 Android 3.0 起各桌面都支持的集合链路，
+> 也是小米《小部件适配常见问题》文档明确支持的形态。依赖白名单随之移除 `androidx.glance:*`。
 
 ### 8.1 AppWidgetProvider 配置
 - `Widget2x2Receiver`（`res/xml/calwidget_2x2_info.xml`）：
   - `targetCellWidth="2"`, `targetCellHeight="2"`, `minWidth="110dp"`, `minHeight="110dp"`, `minResizeWidth="110dp"`, `minResizeHeight="110dp"`, `resizeMode="horizontal|vertical"`, `updatePeriodMillis="0"`, `widgetCategory="home_screen"`
 - `Widget4x2Receiver`（`res/xml/calwidget_4x2_info.xml`）：
   - `targetCellWidth="4"`, `targetCellHeight="2"`, `minWidth="250dp"`, `minHeight="110dp"`, `minResizeWidth="180dp"`, `minResizeHeight="110dp"`, `resizeMode="horizontal|vertical"`, `updatePeriodMillis="0"`, `widgetCategory="home_screen"`
+- 两者共用 `initialLayout = widget_loading`（占位）与各自手写假行的 `previewLayout`（`widget_preview_small` / `widget_preview_wide`；集合视图在预览里没有数据，必须手写）。
+- `AgendaListService`（`RemoteViewsService`）在 manifest 中 `exported="true"` + `android.permission.BIND_REMOTEVIEWS`，只允许系统绑定。
 
 ### 8.2 数据投影（`WidgetAgendaProjector`）与版式
 - 输入：当前 `Instant` + 所有 `isVisible == true` 日历的事件（绝对共用主应用显隐设置）。
 - 窗口：`[today 00:00, today + 7 days 00:00)`（最多未来 7 天）。
-- 过滤：排除 `end <= now` 的已结束事件（定时与全天均按各自精确边界判定）。
+- 过滤：排除 `end <= now` 的已结束事件（定时与全天均按各自精确边界判定）。零宽窗口在普通日期为空；整天被跳过的民用日只保留从该不存在日期开始的实例，跨该日的实例不算当天发生。
 - 排序：按发生日期升序 → 全天置顶 → 定时按开始时间升序。
+- 展开：`DefaultRecurrenceExpander` 按 RFC 5545 §3.3.10 跳过夏令时跳时里不存在的墙上时间（不计入 `COUNT`），否则 `02:30` 与 `03:30` 会解析成同一时刻、产生两行相同起点的实例；DTSTART 本身落在跳时里仍按 java.time 前移。
 - **纯净底色与双规格行排布**：
-  - 挂件卡片固定采用 `DayNight(day = #FFFFFF, night = #151A24)` 净白 / 深灰蓝底色（`widget_loading.xml` 占位同步），关闭系统壁纸取色染色；
-  - `WidgetRow` 拆出 `dayOffsetDays: Int`、`timeText: String` 与 `dateText: String`（由 `WidgetAgendaProjector.wideDateLabel` 生成：`今天`、`明天` 或具体日期 `M月d日`）；
-  - **2×2（`Variant.SMALL`）**：色点 + 单行标题 + 可选 `+N` 偏移角标 + `timeText`（`HH:mm` / `全天` / `进行中`）；
-  - **4×2（`Variant.WIDE`）**：色点 + 单行标题 + **完整日期胶囊 `dateText`**（今天突出着色，明天与后续 `M月d日` 用柔和胶囊，最多覆盖 7 天）+ `timeText`；
-  - **表头**（两种规格共用）：标题固定为「近期日程」（`WidgetAgendaProjector.TITLE`，挂件显示的是今天起 7 天，不标某一天的日期），右侧是 26dp 点击区的无底色加号（24sp 粗体主色，不用圆圈底色）。
-  - **行距**：列表中每一行固定 `ROW_HEIGHT = 21dp`（13sp 单行标题 + 上下各约 2dp 余量），表头下间距 `HEADER_GAP = 4dp`，上下内边距 `VERTICAL_PAD = 10dp`；此前 26dp 行距 + 6dp 间距在 HyperOS 桌面 4 格宽 × 2 格高的尺寸下显得过疏。
-- **全部展示与滚动规则**：
-  - 窗口内全部未结束实例投影为行（`WidgetAgendaLoader.MAX_ROWS = 200` 仅作 RemoteViews 包体护栏），不再按尺寸档位截断、没有 `+K`；
-  - 列表区用 `androidx.glance.appwidget.lazy.LazyColumn`（`@ExperimentalGlanceApi`），Glance 翻译为 `ListView`（库内 `glance_list.xml`：无分隔线、透明 selector）；`GlanceModifier.fillMaxWidth().defaultWeight()` 占满表头以下剩余高度，放不下时由启动器的 ListView 原生上下滚动；API 31+ 走 `RemoteCollectionItems` + `setRemoteAdapter`（`GlanceRemoteViewsService` 仅 < 31 使用，已由库 manifest 合并）；
-  - 行 id = `rowItemId(eventId, occurrenceStart)`（事件 id 哈希高 31 位 + 开始分钟低 32 位，恒非负），`RemoteCollectionItems` 以 `setHasStableIds(true)` 声明，刷新后同一实例 id 不变；
-  - 行点击经 `setPendingIntentTemplate`（Glance 给的是空模板）+ `setOnClickFillInIntent`（完整详情 Intent，含 `eventId` / `occurrenceStart` extras）。`Intent.fillIn` 不合并 flags，所以列表行拉起的详情卡不带 `NEW_TASK / CLEAR_TOP`；`WidgetEventDetailActivity` 已是 `taskAffinity=""` + `excludeFromRecents`，照常以独立任务弹出；
-  - `SizeMode.Responsive` 保留，`LocalSize` 只决定左右内边距（≥ 220dp 取 14dp，否则 12dp）。
-- **交互映射（`actionStartActivity`）**：
+  - 挂件卡片固定净白 / 深灰蓝底色（`@drawable/widget_background`：`@color/widget_background` + `system_app_widget_background_radius` 圆角，根布局 `clipToOutline`），关闭系统壁纸取色染色；
+  - **颜色全部在 xml 里**（`values/colors.xml` 与 `values-night/colors.xml`），代码只按日历颜色给色点着色。小米挂件切换深色时宿主直接用缓存的 RemoteViews 重建、不回调应用，所以不能在代码里设深色相关的颜色（进行中的时间、今天胶囊都做成两套 xml 控件按可见性二选一）；
+  - `WidgetRow` 拆出 `dayOffsetDays: Int`、`timeText: String` 与 `dateText: String`（由 `WidgetAgendaProjector.wideDateLabel` 生成：`今天`、`明天` 或具体日期 `M月d日`），`AgendaVariant.display(row)` 折算成纯 Kotlin 的 `AgendaRowDisplay`（标题、时间、色点 ARGB、进行中、角标、胶囊）——这是唯一可在 JVM 单测的展示逻辑；
+  - **2×2（`AgendaVariant.SMALL`）**：色点 + 单行标题 + 可选 `+N` 偏移角标 + `timeText`（`HH:mm` / `全天` / `进行中`）；
+  - **4×2（`AgendaVariant.WIDE`）**：色点 + 单行标题 + **完整日期胶囊 `dateText`**（今天突出着色，明天与后续 `M月d日` 用柔和胶囊，最多覆盖 7 天）+ `timeText`；
+  - **表头**（两种规格共用，`widget_agenda_header.xml`）：标题固定为「近期日程」（`WidgetAgendaProjector.TITLE`），右侧是 26dp 点击区的无底色加号（24sp 粗体主色），有冲突时标题右显示 8dp 红点；
+  - **行距**：每一行固定 21dp（13sp 单行标题 + 上下各约 2dp 余量），表头下间距 4dp，内边距横向 14dp / 纵向 10dp。
+- **全部展示与滚动**：
+  - 窗口内全部未结束实例投影为行（`WidgetAgendaProjector.projectAll`，不截断——`RemoteViewsService` 逐行供数，没有包体理由设上限；`project(items, maxItems)` 保留给需要固定条数的调用方），没有 `+K`；
+  - 框架布局 `widget_agenda.xml`：表头 + `ListView`（`agenda_list`，`layout_height=0dp` + `weight=1` 占满表头以下剩余高度；`divider=@null`、透明 selector）+ 空态 `TextView`（`widget_message`）。放不下时由启动器的 `ListView` 原生上下滚动；
+  - **已配置账户时始终绑定列表，空态由适配器的实际行数驱动**：`setEmptyView(agenda_list, widget_message)`，外框不再自行判断有没有日程，也不再碰列表 / 文案的可见性（只有一个写入者），外框与列表不会因为来自不同快照而只剩表头；**未配置账户用独立布局 `widget_agenda_no_account.xml`**（没有 `ListView`），宿主整棵重新 inflate，旧适配器与空态关联不会残留、旧回调不能再改写显隐；
+  - **RemoteViews 只允许 `@RemoteView` 控件**：布局里只用 `LinearLayout / FrameLayout / TextView / ImageView / ListView`，`View` 与 `Space` 都不是 `@RemoteView`，用了宿主会报 `Can't load widget`；尺寸（行高 / 表头高 / 间距 / 内边距）抽在 `values/dimens.xml`，运行时布局、加载占位与选择器预览共用，预览只手写示例行；
+  - 行 id = 事件 id + `KIND_TIMED` + 原始系列起点（`seriesStart`）**毫秒**（定时实例）或事件 id + `KIND_ALL_DAY` + 原始民用日期（`seriesDate`）epochDay（全天实例）的 64 位 FNV-1a 并清除符号位（`rowItemId`；`AbsListView` 只在 `firstId` 非负时恢复滚动位置），两个 id 域分离，是实例内容的**纯函数**：与同批有哪些行、排在第几位无关，同一实例在任何一次刷新里 id 都不变，`hasStableIds()` 恒为 true（`AbsListView` 在 `setAdapter()` 时缓存这个标志，运行中改口无效）。不用 31 位的 `String.hashCode`（`Aa` / `BB` 这类碰撞真实存在），也不按分钟截断（`:core` 支持 `FREQ=SECONDLY`）；全天实例不能用起点毫秒区分——整日跳时时相邻日期会落在同一瞬间；改期例外也不能用最终起点区分——同一系列的两个实例可被改到同一时刻，身份必须保留原始系列起点/日期（如 `Pacific/Apia` 2011-12-29 起 `FREQ=DAILY;COUNT=3` 的 12-30 与 12-31），必须用民用日期。`getLoadingView` 返回与行等高的空白占位（部分桌面在返回 null 时空指针）；`getViewAt` 对越界的旧位置返回**同一行布局**的空白行（全部可选控件 GONE、点击 fill-in 传 null 直接清除响应），不抛异常也不引入第二种行布局（宿主按 getViewAt 返回的布局分配视图类型，超出 `getViewTypeCount` 的行会被拒绝）；宿主会原地重应用 RemoteViews，所以空白行与正常行都把每个控件的可见性写全；
+  - 行点击经 `setPendingIntentTemplate`（模板 = `WidgetEventDetailActivity` 显式组件 + `NEW_TASK | CLEAR_TOP`，`FLAG_MUTABLE`，Activity 为 `singleTop` 并在 `onNewIntent` 重读目标）+ `setOnClickFillInIntent`（只补 `eventId`、原始系列身份 `seriesStart`/`seriesDate`、最终显示目标 `targetStart`/`targetDate`；组件与 flags 来自模板），详情页按民用日期锁定全天实例；
+  - **兼容决策**：`setRemoteAdapter(viewId, Intent)` + `RemoteViewsService` 是自 Android 3.0 起的集合挂件链路，小米《小部件适配常见问题》明确支持。但 Android 15/16 的 `remote_adapter_conversion` 开启时，系统会自己绑定服务、把行打包成 `RemoteCollectionItems`（在 Parcel 达到预算时停止收集）——这既可能复现 HyperOS 不渲染 `RemoteCollectionItems` 的空白，也可能按包体截断「全部展示」，外框提交甚至可能在异步回调里晚于紧随其后的 `notifyAppWidgetViewDataChanged`。本项目在后台线程调用 `updateAppWidget` / `notifyAppWidgetViewDataChanged`，AOSP 15/16 在这条路径上会等转换完成再返回，但宿主应用视图始终是异步的。公开 API 没有关闭它的开关；目标固件是否启用、HyperOS 能否渲染，只能以真机验证为准（docs/TODO.md 的真机验收流程）。
+- **交互映射**：
   - `+` 按钮 → `WidgetQuickCreateActivity`
-  - 单条事件行 → `WidgetEventDetailActivity`（传入 `eventId` 与 `occurrenceStartEpochMs`，默认进只读查看模式）
-  - 头部日期/空白区 → `MainActivity`
+  - 单条事件行 → `WidgetEventDetailActivity`（传入 `eventId`、原始系列身份 `seriesStart`/`seriesDate`，以及最终显示目标 `targetStart`/`targetDate`；最终目标用于定位改期/跨类型实例，原始身份用于区分最终时刻相同的实例，默认进只读查看模式）
+  - 表头 → `MainActivity`；空态文案：无账户 → `MainActivity`，无日程 → `WidgetQuickCreateActivity`（不带日期，由 Activity 在点击时取「今天」；「+」同理，不在 PendingIntent 里烘焙日期）。表头标题来自共用布局的 `@string/widget_title`（与 `WidgetAgendaProjector.TITLE` 同文）
+- **渲染管线（单一入口、串行、共享行缓存）**：
+  - `WidgetUpdater.render`（`onUpdate` 入口）与 `refreshAll`（应用内 / 广播入口）都经 `publishAndRender`：**持 `Mutex` 串行**地 `WidgetAgendaLoader.load`（同一个 `Instant` 推导 `today`，跨午夜不错位；账户状态先于投影判定，已配置账户而投影失败返回 null）→ 发布行到 `WidgetAgendaLoader.RowCache` → 逐实例 `updateAppWidget(AgendaWidgetRenderer.build(...))` + `notifyAppWidgetViewDataChanged(agenda_list)`（适配器 Intent 不变时桌面复用连接，必须显式通知重新取数）。这里只保证**应用侧**按此顺序调用；宿主应用外框与列表取数是两个异步动作，工厂可能读到比该次外框更新的行缓存，外框不依赖这份缓存的新旧（空态由 `setEmptyView` 随行数切换，空态与「+」的点击在点击时解析「今天」）；
+  - 任何一步失败都只记日志、不向外抛（`launch` 根上的未捕获异常会让进程退出），两种规格互不影响；
+  - `AgendaWidgetProvider.onUpdate` 用 `goAsync()` 把渲染放到协程（投影要读 SQLite，不占主线程）；定时重绘、开机 / 时间变化 / 应用更新等广播路径同样在 `goAsync()` 的生命周期内等 `refreshAll` 完成，避免进程在提交前被回收，且**闹钟续约先于渲染、各自隔离失败**（刷新抛错不能让已消费的闹钟无人续约）；按 Receiver 各自枚举实例并用对应规格渲染，两种规格共用同一份行 XML；
+  - `AgendaListFactory.onDataSetChanged` 在桌面的后台线程同步取 `RowCache` 里最近发布的行（避免重复投影），进程重建后没有缓存才经 `loadAgenda` 自行投影（同一投影函数，不读凭据）；取数失败只记日志并降级为空列表。一次 `onDataSetChanged` 发布一份不可变快照供 `getCount / getItemId / getViewAt` 读取；
+  - **已接受的残余风险**：广播路径的 `goAsync()` 预算（前台广播约 10 秒，实际取决于广播类型）覆盖等待 `Mutex`、SQLite 投影与重复规则展开、以及平台可能的适配器转换；续约先于渲染已把断链风险降到最低，但极端慢 IO / 多实例串行仍可能超时，本轮未复现，列入真机验收观察项；
+  - 投影失败（`WidgetAgendaLoader.load` 返回 null）时**不发布行缓存、不覆盖外框**——一次瞬时失败不该把挂件清空后一直命中空值；逐实例隔离提交失败；定时重绘的续约不依赖数据库（查库 / 展开失败也注册次日 0 点的兜底闹钟），闹钟注册失败会记日志。
 - **刷新调度**：
-  - `WidgetUpdater.update` **按 Receiver 各自枚举实例**（`AppWidgetManager.getAppWidgetIds`）并用对应规格的实例逐个 `update`，不用 `updateAll`——Glance 1.1.1 的 `updateAll` 以挂件类的 canonical name 匹配 Receiver，2×2 / 4×2 共用 `AgendaWidget` 会被互相匹配，两个协程竞争后任一挂件都可能被对方的行布局覆盖（已在模拟器上复现并验证修复）；
-  - `HourlySyncWorker`（`PeriodicWorkRequestBuilder<HourlySyncWorker>(1, TimeUnit.HOURS)`，约束 `NetworkType.CONNECTED`）每小时后台同步后刷新全部 Glance 实例；
-  - `WidgetRerenderScheduler` 计算未来 7 天列表中**最早的定时事件结束时间**与**次日 00:00:01**，以 `AlarmManager.setExactAndAllowWhileIdle` 预约一次本地重绘广播，到期仅重投影本地 SQLite 并更新挂件，不触发网络。
+  - `HourlySyncWorker`（`PeriodicWorkRequestBuilder<HourlySyncWorker>(1, TimeUnit.HOURS)`，约束 `NetworkType.CONNECTED`）每小时后台同步后刷新全部挂件实例；
+  - `WidgetRerenderScheduler` 计算未来 7 天列表中**最早的定时事件结束时间**与**次日 00:00**，以 `AlarmManager.setAndAllowWhileIdle` 预约一次本地重绘广播（最早 1 秒后），到期仅重投影本地 SQLite 并更新挂件，不触发网络。注意这是非精确闹钟：REQUIREMENTS §5.3 写的「准点」在省电限制下可能有分钟级延迟，属于既有需求差异。
 
 ---
 
@@ -375,7 +393,7 @@ CREATE UNIQUE INDEX uniq_events_cal_href ON events(calendar_id, remote_href) WHE
 | **M3：App 存储/同步壳与账户/日历设置** | `AndroidSqlDatabase`、`CredentialStore`、`SettingsDataStore`、`HourlySyncWorker`、账户连接与发现页、逐日历管理页（显隐/只读/12+ 调色板）、新建默认值页（固定 5 档时长 + 定时/全天分开提醒） | `:app:testDebugUnitTest :app:assembleDebug :app:lintDebug` 通过 |
 | **M4：主应用四视图、查看模式与冲突中心** | 单日 / 三天 / 周时间轴视图（重叠分列 + 跨日切割 + 空白格点击）、月视图（网格 + 下方列表）、`ChineseLunarFormatter`（可隐藏）、`EventDetailSheet`（先看后改，只读隐藏编辑/删除）、`ConflictResolutionSheet` | `:core:test :app:testDebugUnitTest :app:assembleDebug :app:lintDebug` 通过 + `emulator-5554` 冒烟截图检查 |
 | **M5：快捷创建弹窗与完整创建/编辑页** | 快捷创建弹窗（方案 A：名称焦点→点时间切内置 0–9 数字键盘、全天开关、≤3 平铺日历 / >3 下拉、5 档定时 / 3 档全天持续时间、跨午夜提示、带草稿切完整模式）+ `FullEventEditor`（任意跨日/多日、跨日历移动、重复规则 v1、`EXDATE`/整系列删除） | `:core:test :app:testDebugUnitTest :app:assembleDebug :app:lintDebug` 通过 + `emulator-5554` 交互验证 |
-| **M6：2×2 & 2×3 Glance 挂件与链式提醒** | `CalWidget2x2Receiver`、`CalWidget2x3Receiver`、7 天去过去投影 + `+K`、`WidgetQuickCreateActivity` & `WidgetEventDetailActivity`（透明 Dialog）、`WidgetRerenderScheduler`、`ReminderAlarmScheduler` + 通知/Snooze/重启重排、`HyperOsPermissionCard` | `:core:test :app:testDebugUnitTest :app:assembleDebug :app:lintDebug` 通过 + `emulator-5554` 添加 2×2 / 2×3 挂件验证点击拉起弹窗、时间点隐藏与提醒触发 |
+| **M6：2×2 & 4×2 挂件与链式提醒** | `Widget2x2Receiver`、`Widget4x2Receiver`、7 天全部展示的滚动列表（`RemoteViewsService` 供数）、`WidgetQuickCreateActivity` & `WidgetEventDetailActivity`（透明 Dialog）、`WidgetRerenderScheduler`、`ReminderAlarmScheduler` + 通知/Snooze/重启重排、`HyperOsPermissionCard` | `:core:test :app:testDebugUnitTest :app:assembleDebug :app:lintDebug` 通过 + `emulator-5554` 添加 2×2 / 4×2 挂件验证点击拉起弹窗、时间点隐藏与提醒触发 |
 | **M7：综合验收与 Release 打包** | 全量回归测试、`assembleRelease` R8 + 资源裁剪与统一密钥签名验证、真机 HyperOS 4 + 真实 Radicale 联动验证清单 | 单元测试/lint/Debug 与 Release 产物（`aapt2` 验证包名 `cn.vectory.calwidget`、仅 `arm64-v8a`）全部通过 |
 
 ## 11. 实现决策记录（M0–M7 落地）
@@ -390,7 +408,7 @@ CREATE UNIQUE INDEX uniq_events_cal_href ON events(calendar_id, remote_href) WHE
 6. **`android:allowBackup=false`**：CalDAV 凭据仅存于 `EncryptedSharedPreferences`，禁止随备份迁移。
 7. **挂件 / Worker / Receiver 通过 `AppGraph` 服务定位获取依赖**（不引入 `androidx.hilt:hilt-work`，未在依赖白名单内）；`AppGraph.widgetRerender` 在 CRUD / 日历显隐与配色变更 / 同步完成后统一触发挂件重绘与提醒重排。
 8. **WorkManager 不负责挂件重绘**：重绘由 `WidgetRerenderScheduler`（下一个定时结束 + 次日 00:00 的 `AlarmManager`）与前台操作触发；WorkManager 仅承担每小时同步。
-9. **通知 id 以「事件 + 实例开始时间」为键**：同一实例的准时提醒与稍后提醒共用一条通知，稍后提醒时立即清除旧通知。
+9. **通知 / 稍后提醒 id 以「事件 + 实例身份」为键**：定时实例用原始系列起点毫秒（`seriesStart`），全天实例用原始民用日期（`seriesDate` epochDay）；跳时日里起点毫秒相同的 30 / 31 日、以及被改到同一最终时刻的两个实例都不会互相覆盖，稍后提醒的 `PendingIntent` data 也带同一日期；通知以 `tag + id` 区分，避免低 22 位哈希碰撞。`EXDATE` 值类型取决于原始系列身份（定时写绝对时刻，全天写日期；回拨歧义写 UTC）。全天单次删除写显式 `EXDATE;VALUE=DATE`（取该实例的民用日期），同一实例的准时提醒与稍后提醒共用一条通知，稍后提醒时立即清除旧通知。
 10. **日历颜色字符串约定**：存储统一为 `#RRGGBB`（不透明）或 `#AARRGGBB`（Android 顺序）。CalDAV `calendar-color`（RFC 7986 的 `#RRGGBB` / `#RRGGBBAA`、无 `#`、3 / 4 位缩写）在发现链路经 `CalendarColor.fromCalDav` 归一化为大写 `#RRGGBB`——远端 alpha 一律丢弃（日历颜色不透明）；发现导入（`CalendarImport`）与同步引擎阶段 A 入库前再经过它一次（幂等），远端缺失或给出无法解析的颜色时保留已有颜色。所有读取（月 / 周网格、列表、编辑器、提醒通知、桌面挂件、设置页 `ColorPalette`）只用 `CalendarColor.parseArgb`；`CalendarColors` 是它的 Compose 薄封装。
 11. **月视图等高与名称优先、快捷创建起止时间输入**：月视图各周行**平分**可用高度——空间位置稳定比「忙的周多分空间」更重要（日程多的周由「+N」折算，用户点一下即到列表）；色块只显示名称、不带时间（月网格里识别事件靠名称，时间到周 / 列表再看），且为**单行、与周视图色块同高（20dp）、10sp**——固定两行的高度在短标题下仍是「远大于文字的矩形」，真机反馈以周视图色块高度为准，字号取与 9sp 农历同级的 10sp，名称在列宽内单行省略。选中日的强调从日号下划线改为整格填充 + 呼吸描边（下划线在密集网格里几乎看不见）。月 / 周视图的数据窗口扩大到相邻月 / 相邻周，Pager 预组合的相邻页滑入时即有数据，消除「先出框架再出日程」。快捷创建的时间输入改为同时管起止：开始输满 4 位后按「默认持续时长」预填结束并跳到结束时间，退格可退回开始；开始被删成不完整时自动预填的结束随之显示「待补全」（预填以「开始合法」为前提，保留旧值会显示一个与当前开始不对应的结束时间），「亲手输过」以结束缓冲是否非空判定（待补全态虽是编辑态但缓冲为空）。时长不再单独选择，原时长控件改为提醒并与全天对调（开始 / 全天 / 提醒）。日历改为时间行右端的下拉并限制在行宽 45% 以内——两倍字号下长日历名曾把时间行整个占满。起止之间用细线箭头图标而非文字「→」；定时提醒文案只写提前量（「提醒 15 分钟」），提醒必然早于开始，「提前」是冗余的。
 12. **紧凑字阶集中与对比度基线**：日历网格的十余个私有 `TextStyle` 收拢为 `CalTypography`，并统一了一处不一致（月视图农历行高 11sp、周视图 12sp → 12sp）。颜色体系经审计覆盖完整（两套 ColorScheme、语义色深浅分支、挂件 day/night 色对），对比度按 WCAG 公式实测记录在 §7.1；相邻月日期的弱化透明度由 38% / 50% 提到 62% / 80%（浅色下从 2.3 : 1 提到 4.7 / 4.3 : 1，仍明显淡于本月）。色块文字沿用 3.0 阈值——用户已认可白字在彩色块上的观感，深字仅留给浅底色。时间控件改为定宽掩码（`maskText`）替代「待补全」文字，输入过程中宽度与行高都不变；选中日改为直角矩形 + 日期带整条主色填充（圆角与单一下划线在密集网格里强调不足）；列表组头去掉「今天 / 昨天 / 明天」文字改用样式区分。

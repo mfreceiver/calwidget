@@ -148,7 +148,7 @@
 ## 5. 桌面挂件（2×2 与 4×2）
 
 ### 5.1 规格与技术路线
-- 基于原生 Android AppWidget + Jetpack Glance 1.1.1 实现，注册 **2 个独立挂件**：
+- 基于原生 Android AppWidget（`AppWidgetProvider` + `RemoteViews` + `RemoteViewsService`，不用 Jetpack Glance——其列表在 HyperOS 上不渲染，见 DESIGN §8）实现，注册 **2 个独立挂件**：
   - **2×2 紧凑日程挂件**：`targetCellWidth = 2`, `targetCellHeight = 2`
   - **4×2 宽卡日程挂件**：`targetCellWidth = 4`, `targetCellHeight = 2`
 - 统一使用纯净白色浅色卡片底色（`#FFFFFF`，深色模式 `#151A24`），不跟随桌面壁纸着色（确保高对比可读），圆角贴合 HyperOS 桌面体系（`system_app_widget_background_radius`）。
@@ -174,7 +174,8 @@
 ### 5.3 点击交互与刷新机制
 - **点击 `+` 按钮**：直接弹出透明 Dialog Activity 承载的**快捷创建弹窗**，不拉起主应用全屏界面。
 - **点击单条事件**：直接弹出透明 Dialog Activity 承载的**事件只读查看模式**（用户需要改时再点其中的「编辑」进完整编辑页）。
-- **点击标题栏或空态区域**：打开主应用日历界面（列表态下表头下方的空白属于列表区，不响应点击）。
+- **点击标题栏**：打开主应用日历界面（列表态下表头下方的空白属于列表区，不响应点击）。
+- **点击空态**：未配置账户 → 打开主应用去配置账户；未来 7 天无日程 → 以「今天」预填打开快捷创建弹窗。
 - **刷新策略**：
   - 后台网络同步：WorkManager 每 **1 小时**执行一次周期同步（联网约束）。
   - 主动即时刷新：打开主应用时、完成创建/编辑/删除/切换日历显隐或配色后，立即刷新挂件并触发同步。
