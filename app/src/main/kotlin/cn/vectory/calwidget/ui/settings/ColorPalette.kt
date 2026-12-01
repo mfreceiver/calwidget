@@ -34,13 +34,7 @@ object ColorPalette {
      * 解析存储格式 `#RRGGBB` 或 `#AARRGGBB`（`#` 可省略，大小写不敏感）为 `0xAARRGGBB`；无法解析返回 null。
      * 规则与月 / 周网格、提醒通知一致（[CalendarColor.parseArgb]）。
      */
-    fun parseColor(text: String?): Long? {
-        if (text == null) return null
-        val hex = text.trim().removePrefix("#")
-        if (hex.length != 6 && hex.length != 8) return null
-        if (hex.any { it.digitToIntOrNull(16) == null }) return null
-        return CalendarColor.parseArgb(hex)
-    }
+    fun parseColor(text: String?): Long? = CalendarColor.parseStoredArgbOrNull(text)
 
     /** `0xAARRGGBB` → `#RRGGBB`（大写）。 */
     fun formatHex(argb: Long): String = CalendarColor.formatHex(argb)

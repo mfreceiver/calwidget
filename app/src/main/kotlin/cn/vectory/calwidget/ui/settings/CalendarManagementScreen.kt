@@ -52,6 +52,7 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import cn.vectory.calwidget.core.caldav.DiscoveryOutcome
+import cn.vectory.calwidget.core.model.CalendarColor
 import cn.vectory.calwidget.ui.theme.CalWidgetColors
 
 /**
@@ -135,7 +136,7 @@ fun CalendarManagementScreen(
     val paletteCalendar = state.calendars.firstOrNull { it.id == paletteFor }
     if (paletteCalendar != null) {
         ColorPaletteDialog(
-            current = paletteCalendar.localColor ?: paletteCalendar.remoteColor,
+            current = CalendarColor.effectiveHex(paletteCalendar.localColor, paletteCalendar.remoteColor),
             hasLocalOverride = paletteCalendar.localColor != null,
             onPick = { hex ->
                 viewModel.setLocalColor(paletteCalendar.id, hex)
@@ -158,7 +159,7 @@ private fun CalendarRow(
     onLocalReadonly: (Boolean) -> Unit,
     onPickColor: () -> Unit,
 ) {
-    val color = calendarColor(calendar.localColor ?: calendar.remoteColor)
+    val color = calendarColor(CalendarColor.effectiveHex(calendar.localColor, calendar.remoteColor))
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -248,13 +249,13 @@ private const val PALETTE_COLUMNS = 5
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ColorPaletteDialog(
-    current: String?,
+    current: String,
     hasLocalOverride: Boolean,
     onPick: (String) -> Unit,
     onReset: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val currentArgb = ColorPalette.parseColor(current) ?: ColorPalette.parseColor(ColorPalette.DEFAULT_HEX)
+    val currentArgb = CalendarColor.parseArgb(current)
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = CalWidgetColors.cardContainer,

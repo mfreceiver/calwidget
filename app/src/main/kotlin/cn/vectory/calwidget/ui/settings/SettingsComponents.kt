@@ -64,6 +64,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import cn.vectory.calwidget.ui.common.CalendarColors
 import cn.vectory.calwidget.ui.theme.CalInsetDivider
 import cn.vectory.calwidget.ui.theme.CalSectionCard
 import cn.vectory.calwidget.ui.theme.CalWidgetColors
@@ -275,10 +276,7 @@ internal fun ColorDot(color: Color, modifier: Modifier = Modifier, size: Dp = 16
 }
 
 /** 远端 / 调色板十六进制颜色（"#RRGGBB"）转 Compose 颜色；缺失或不合法时回落到品牌默认色。 */
-fun calendarColor(hex: String?): Color {
-    val argb = ColorPalette.parseColor(hex) ?: ColorPalette.parseColor(ColorPalette.DEFAULT_HEX)
-    return Color(argb!!.toInt())
-}
+fun calendarColor(hex: String?): Color = CalendarColors.parse(hex)
 
 /** 小标签（如「只读」）。 */
 @Composable

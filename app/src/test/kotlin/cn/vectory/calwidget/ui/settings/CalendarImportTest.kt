@@ -44,11 +44,16 @@ class CalendarImportTest {
     fun `远端颜色按存储约定入库`() {
         val now = 1_700_000_000_000L
         assertEquals("#E5484D", CalendarImport.toCalendar(calendar(), 0, now).remoteColor)
+        val named = CalendarImport.toCalendar(calendar(color = "  ReD  "), 0, now)
+        assertEquals("#FF0000", named.remoteColor)
+        assertEquals("#FF0000", named.effectiveColor)
+        assertEquals("#FF0000", named.copy(localColor = "#FFF").effectiveColor)
         // CalDAV 的 #RRGGBBAA（alpha 在末尾）：归一化为不透明的大写 #RRGGBB。
         assertEquals("#2F6BFF", CalendarImport.toCalendar(calendar(color = "#2F6BFF80"), 0, now).remoteColor)
         assertEquals("#802F6B", CalendarImport.toCalendar(calendar(color = "#802F6BFF"), 0, now).remoteColor)
         // 无法解析的颜色不入库（回落到默认色），大小写与 # 不影响。
         assertNull(CalendarImport.toCalendar(calendar(color = "not-a-color"), 0, now).remoteColor)
+        assertEquals(Calendar.DEFAULT_COLOR, CalendarImport.toCalendar(calendar(color = null), 0, now).effectiveColor)
         assertEquals("#2F6BFF", CalendarImport.toCalendar(calendar(color = "2f6bff"), 0, now).remoteColor)
     }
 

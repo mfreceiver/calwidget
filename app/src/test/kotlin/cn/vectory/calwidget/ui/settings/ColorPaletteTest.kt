@@ -1,5 +1,7 @@
 package cn.vectory.calwidget.ui.settings
 
+import androidx.compose.ui.graphics.toArgb
+import cn.vectory.calwidget.core.model.CalendarColor
 import cn.vectory.calwidget.ui.common.CalendarColors
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -28,6 +30,23 @@ class ColorPaletteTest {
         assertNull(ColorPalette.parseColor("#FFF"))
         assertNull(ColorPalette.parseColor("#GG0000"))
         assertNull(ColorPalette.parseColor("blue"))
+        assertNull(ColorPalette.parseColor("+12345"))
+        assertNull(ColorPalette.parseColor("１２３４５６"))
+    }
+
+    @Test
+    fun `设置色块调色板和主日历共享同一有效色`() {
+        val samples = listOf(
+            Triple("#8018A45C", "#FF0000", 0x8018A45CL),
+            Triple("无效", "#18A45C", 0xFF18A45CL),
+            Triple(null, "无效", 0xFF2F6BFFL),
+        )
+        for ((local, remote, expected) in samples) {
+            val current = CalendarColor.effectiveHex(local, remote)
+            assertEquals(expected, ColorPalette.parseColor(current))
+            assertEquals(expected.toInt(), calendarColor(current).toArgb())
+            assertEquals(expected.toInt(), CalendarColors.parse(current).toArgb())
+        }
     }
 
     @Test
