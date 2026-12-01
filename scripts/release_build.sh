@@ -48,6 +48,7 @@ cd "$REPO_ROOT"
 RELEASE_DIR="$REPO_ROOT/release"
 OUT_APK="$REPO_ROOT/app/build/outputs/apk/release/app-release.apk"
 BLOCKERS_FILE="$REPO_ROOT/scripts/release-blockers.txt"
+GATE_SCRIPT="$REPO_ROOT/scripts/verify_release_gate.py"
 HISTORY_FILE="$REPO_ROOT/scripts/release-version-history.txt"
 ASSERT_SCRIPT="$REPO_ROOT/scripts/release_assert_apk.sh"
 CHANGELOG_FILE="$REPO_ROOT/CHANGELOG.md"
@@ -58,6 +59,7 @@ PINNED_CERT_SHA256="a29cedb9af4ff4bbb80704cf60f476539281a3aeb30d3aa2adbcd660a83b
 EXPECTED_KEY_ALIAS="release"
 PASS_PREFIX="android/release-shared"
 GATE_TASKS=(:core:test :app:testDebugUnitTest :app:assembleRelease :app:lintDebug)
+GATE_FLAGS=(--no-configuration-cache --no-build-cache --rerun-tasks --console=plain)
 
 # ─── 可配置项（环境变量 > ~/.config/calwidget/release.conf > 内置默认）──────────────────────────
 RELEASE_CONF=${CALW_RELEASE_CONF:-$HOME/.config/calwidget/release.conf}
@@ -226,12 +228,7 @@ pass "分支 main${GIT_STATUS:+（脏树，--allow-dirty）}"
 
 # ═══ 5. 发版阻断清单（fail-closed；所有模式生效；无绕过开关）═══════════════════════════════════
 log "发版阻断清单检查"
-[[ -f "$BLOCKERS_FILE" ]] || fail "发版阻断清单缺失: $BLOCKERS_FILE（fail-closed；不要用删文件的方式放行）"
-BLOCKERS=$(grep -vE '^\s*(#|$)' "$BLOCKERS_FILE" || true)
-if [[ -n "$BLOCKERS" ]]; then
-  echo "──── 存在发版阻断项 ────" >&2; echo "$BLOCKERS" >&2; echo "───────────────────────" >&2
-  fail "存在发版阻断项，拒绝继续（无绕过开关；原因解除后在同一提交里删除对应清单行）"
-fi
+python3 "$GATE_SCRIPT" blockers "$BLOCKERS_FILE" || fail "发版阻断清单未通过（fail-closed）"
 pass "无阻断项"
 
 # ═══ 6. 版本唯一性 + 单调性（fail-closed，含远端查询失败）══════════════════════════════════════
@@ -301,11 +298,18 @@ if (( ! PUBLISH_ONLY )); then   # --publish-only 不构建、不归档：只校�
 # ═══ 8. 构建 + 完整验证门禁 ═══════════════════════════════════════════════════
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 EVIDENCE_DIR="$EVIDENCE_ROOT/$STAMP-$VERSION_NAME"
-mkdir -p "$EVIDENCE_DIR"
+mkdir -p "$EVIDENCE_ROOT"
+mkdir "$EVIDENCE_DIR" || fail "无法创建本次独立证据目录: $EVIDENCE_DIR"
 BUILD_LOG="$EVIDENCE_DIR/gradle.log"
+INCLUDED_LOG="$EVIDENCE_DIR/gradle-build-logic.log"
 if (( ALLOW_DIRTY )); then
   log "构建（--allow-dirty：活动工作树）: ${GATE_TASKS[*]}"
   BUILD_ROOT="$REPO_ROOT"
+  INPUT_BASE=()
+  WORKTREE_BASE=$(git rev-parse -q --verify HEAD || true)
+  [[ -z "$WORKTREE_BASE" ]] || INPUT_BASE=(--base "$WORKTREE_BASE")
+  python3 "$GATE_SCRIPT" inputs --root "$BUILD_ROOT" "${INPUT_BASE[@]}" \
+    --manifest "$EVIDENCE_DIR/build-inputs.jsonl" || fail "无法记录活动工作树的构建输入"
 else
   ensure_work_dir
   CHECKOUT_DIR="$WORK_DIR/checkout"
@@ -314,31 +318,42 @@ else
   [[ -f "$REPO_ROOT/local.properties" ]] && cp -- "$REPO_ROOT/local.properties" "$CHECKOUT_DIR/local.properties"
   BUILD_ROOT="$CHECKOUT_DIR"
 fi
-log "一次调度 Gradle（--no-build-cache）: ${GATE_TASKS[*]}"
+log "验证发版门禁脚本"
+PYTHONDONTWRITEBYTECODE=1 python3 "$BUILD_ROOT/scripts/verify_release_gate.py" self-test "$BUILD_ROOT/scripts" \
+  > "$EVIDENCE_DIR/gate-self-test.log" 2>&1 || fail "发版门禁自测失败（$EVIDENCE_DIR/gate-self-test.log）"
+# 构建前移除固定输出，杜绝沿用上一次的报告和 APK。
+log "清空 core / app / build-logic 测试、lint 和 release APK 输出"
+python3 "$BUILD_ROOT/scripts/verify_release_gate.py" clean-outputs "$BUILD_ROOT" \
+  || fail "无法清空旧构建输出"
+log "一次调度 Gradle（${GATE_FLAGS[*]}）: ${GATE_TASKS[*]}"
 set +e
-( cd "$BUILD_ROOT" && ./gradlew --no-build-cache --console=plain "${GATE_TASKS[@]}" ) > "$BUILD_LOG" 2>&1
+( cd "$BUILD_ROOT" && ./gradlew "${GATE_FLAGS[@]}" "${GATE_TASKS[@]}" ) > "$BUILD_LOG" 2>&1
 RC=$?
 set -e
+printf '%s\n' "$RC" > "$EVIDENCE_DIR/gradle.exit"
 if (( RC != 0 )); then
   grep -E 'BUILD|FAILED|^e: |FAILURE|What went wrong|tests completed' "$BUILD_LOG" | tail -30 >&2 || true
   fail "验证门禁/构建失败（rc=$RC，完整日志 $BUILD_LOG）"
 fi
-grep -q 'BUILD SUCCESSFUL' "$BUILD_LOG" || fail "构建日志缺少 BUILD SUCCESSFUL（$BUILD_LOG）"
-# 证据摘要：测试计数（XML）+ 产物 SHA256
-python3 - "$BUILD_ROOT" "$EVIDENCE_DIR/summary.txt" <<'PYEOF' || fail "证据汇总失败"
-import glob, re, sys
-root, out = sys.argv[1], sys.argv[2]
-t = f = e = s = 0
-for x in glob.glob(f"{root}/*/build/test-results/**/*.xml", recursive=True):
-    m = re.search(r'<testsuite [^>]*tests="(\d+)" skipped="(\d+)" failures="(\d+)" errors="(\d+)"', open(x, encoding="utf-8", errors="replace").read())
-    if m:
-        a, b, c, d = map(int, m.groups()); t += a; s += b; f += c; e += d
-with open(out, "w", encoding="utf-8") as fh:
-    fh.write(f"tests={t} skipped={s} failures={f} errors={e}\n")
-    for x in sorted(glob.glob(f"{root}/app/build/reports/lint-results-debug.xml")):
-        data = open(x, encoding="utf-8", errors="replace").read()
-        fh.write(f"lint: errors={len(re.findall(r'severity=\"Error\"', data))} warnings={len(re.findall(r'severity=\"Warning\"', data))}\n")
-PYEOF
+# 单独调度 included build，保留各自的本次执行证据。
+log "构建逻辑测试（独立 included build，${GATE_FLAGS[*]}）: ./gradlew -p build-logic test"
+set +e
+( cd "$BUILD_ROOT" && ./gradlew "${GATE_FLAGS[@]}" -p build-logic test ) > "$INCLUDED_LOG" 2>&1
+RC=$?
+set -e
+printf '%s\n' "$RC" > "$EVIDENCE_DIR/gradle-build-logic.exit"
+if (( RC != 0 )); then
+  grep -E 'BUILD|FAILED|^e: |FAILURE|What went wrong|tests completed' "$INCLUDED_LOG" | tail -30 >&2 || true
+  fail "build-logic 测试失败（rc=$RC，完整日志 $INCLUDED_LOG）"
+fi
+python3 "$BUILD_ROOT/scripts/verify_release_gate.py" reports --root "$BUILD_ROOT" \
+  --main-log "$BUILD_LOG" --included-log "$INCLUDED_LOG" --summary "$EVIDENCE_DIR/summary.txt" \
+  || fail "验证报告未通过（$EVIDENCE_DIR）"
+if (( ALLOW_DIRTY )); then
+  printf 'source: working-tree base=%s inputs=build-inputs.jsonl\n' "${WORKTREE_BASE:-unborn}" >> "$EVIDENCE_DIR/summary.txt"
+else
+  printf 'source: commit=%s tree=%s\n' "$S_COMMIT" "$S_TREE" >> "$EVIDENCE_DIR/summary.txt"
+fi
 pass "门禁通过（$(cat "$EVIDENCE_DIR/summary.txt" | tr '\n' ' ')证据: $EVIDENCE_DIR）"
 
 # ═══ 9. 产物即真值：从 manifest 读取版本，全断言 ═════════════════════════════════════════════
@@ -347,12 +362,14 @@ if (( ALLOW_DIRTY )); then OUT_APK="$REPO_ROOT/app/build/outputs/apk/release/app
 APK_VER=$(apk_field versionName "$OUT_APK"); APK_CODE=$(apk_field versionCode "$OUT_APK")
 [[ "$APK_VER" == "$VERSION_NAME" ]] || fail "产物 versionName '$APK_VER' ≠ 请求 '$VERSION_NAME'（fallback 产物不可发出）"
 [[ "$APK_CODE" =~ ^[0-9]+$ ]] || fail "无法读取产物 versionCode"
+[[ "$APK_VER/$APK_CODE" != "0.1.0/100" ]] || fail "fallback 产物不可发出"
 if (( APK_CODE <= BEST_CODE )); then
   (( REARCHIVE )) && [[ "$APK_CODE" == "$BEST_CODE" ]] || fail "产物 versionCode $APK_CODE 不大于基线最高 $BEST_CODE（回退）"
 fi
 APK_SHA=$(sha256_of "$OUT_APK")
 log "产物: versionName=$APK_VER versionCode=$APK_CODE sha256=$APK_SHA"
 "$ASSERT_SCRIPT" "$OUT_APK" "$VERSION_NAME" "$APK_CODE" "$PINNED_CERT_SHA256" "arm64-v8a" || fail "APK 断言未通过"
+printf 'apk: versionName=%s versionCode=%s sha256=%s\n' "$APK_VER" "$APK_CODE" "$APK_SHA" >> "$EVIDENCE_DIR/summary.txt"
 
 if (( ALLOW_DIRTY )); then
   echo
@@ -423,7 +440,7 @@ version-code: $APK_CODE
 apk-sha256: $APK_SHA
 keystore-cert-sha256: $PINNED_CERT_SHA256
 abi: arm64-v8a
-gate: ${GATE_TASKS[*]} (--no-build-cache)
+gate: ${GATE_TASKS[*]} + build-logic:test (${GATE_FLAGS[*]})
 evidence: log/release-evidence/$(basename "$EVIDENCE_DIR") (gitignored, local only)
 EOF
 )
@@ -465,11 +482,32 @@ if (( PUBLISH_ONLY )); then
   [[ "$(git rev-parse "$TX_TAG_COMMIT~1")" == "$PROV_COMMIT" ]] || fail "基线 commit 父提交 ≠ tag 记录的 S"
   APK_SHA=$(git cat-file -p "$TX_TAG_OBJ" | sed -nE 's/^apk-sha256: ([0-9a-f]{64})$/\1/p')
   APK_CODE=$(git cat-file -p "$TX_TAG_OBJ" | sed -nE 's/^version-code: ([0-9]+)$/\1/p')
+  TAG_VERSION=$(git cat-file -p "$TX_TAG_OBJ" | sed -nE 's/^version-name: ([0-9]+\.[0-9]+\.[0-9]+)$/\1/p')
+  [[ "$TAG_VERSION" == "$VERSION_NAME" && "$APK_CODE" =~ ^[0-9]+$ ]] || fail "tag 记录的版本名或 versionCode 无效"
   [[ -f "$RELEASE_DIR/$APK_NAME" ]] || fail "归档缺失: release/$APK_NAME"
+  [[ "$VERSION_NAME/$APK_CODE" != "0.1.0/100" ]] || fail "fallback 产物不可发出"
   [[ "$(sha256_of "$RELEASE_DIR/$APK_NAME")" == "$APK_SHA" ]] || fail "归档 APK 字节与 tag 记录不一致"
   ( cd "$RELEASE_DIR" && sha256sum -c --quiet SHA256SUMS ) || fail "SHA256SUMS 复核失败"
-  pass "tag/归档/来源记录一致"
+  "$ASSERT_SCRIPT" "$RELEASE_DIR/$APK_NAME" "$TAG_VERSION" "$APK_CODE" "$PINNED_CERT_SHA256" "arm64-v8a" \
+    || fail "归档 APK 与 tag 版本不一致或 APK 断言失败"
+  ensure_work_dir
+  git show "$TX_TAG_COMMIT:scripts/release-version-history.txt" > "$WORK_DIR/tagged-history.txt" \
+    || fail "无法从 tag 提交 $TX_TAG_COMMIT 读取版本历史"
+  git show "$TX_COMMIT:scripts/release-version-history.txt" > "$WORK_DIR/pending-history.txt" \
+    || fail "无法从待推送提交 $TX_COMMIT 读取版本历史"
+  python3 "$GATE_SCRIPT" history --tagged "$WORK_DIR/tagged-history.txt" \
+    --pending "$WORK_DIR/pending-history.txt" --version-name "$TAG_VERSION" --version-code "$APK_CODE" \
+    || fail "待推送提交 $TX_COMMIT 的版本历史未通过"
+  pass "tag/归档/来源记录与待推送版本历史一致"
 fi
+# 两种发布模式均复核最终待推提交的阻断清单。
+ensure_work_dir
+FINAL_BLOCKERS_FILE="$WORK_DIR/release-blockers.txt"
+git show "$TX_COMMIT:scripts/release-blockers.txt" > "$FINAL_BLOCKERS_FILE" \
+  || fail "无法从待推送提交 $TX_COMMIT 读取 scripts/release-blockers.txt（fail-closed）"
+python3 "$GATE_SCRIPT" blockers "$FINAL_BLOCKERS_FILE" \
+  || fail "待推送提交 $TX_COMMIT 的阻断清单未通过（fail-closed）"
+pass "待推送提交 $TX_COMMIT 无阻断项"
 log "发布: push main($TX_COMMIT) + tag $TAG_NAME（固定 OID）"
 timeout 120 git push origin "$TX_COMMIT:refs/heads/main" || fail "git push origin main 失败"
 timeout 120 git push origin "$TX_TAG_OBJ:refs/tags/$TAG_NAME" || fail "git push origin $TAG_NAME（固定 tag 对象）失败"
