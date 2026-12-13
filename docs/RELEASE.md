@@ -66,3 +66,13 @@
 - 需真机验收的版本：归档 APK 与候选哈希不一致时，归档包必须在真机重新验收后才 `--publish-only`；归档包验收失败则本版本不发布、不得再对其执行 `--publish-only`（本地 tag / 归档保留为审计记录，不做手工删除或改写；下一版本归档时脚本会清理旧产物），修复后以新版本号重走流程（详见 `docs/TODO.md`）。
 - 配置优先级：环境变量 > `~/.config/calwidget/release.conf`（`CALW_JAVA_HOME`、`CALW_GITEA_HOST`、`CALW_GITEA_REPO`、`CALW_WORK_DIR`）> 内置默认。
 - 回滚已发布版本：不删远端 release/tag；发一个更高版本修复。
+
+## 提交信息规范
+
+提交信息规范属于发版流程的一部分。格式固定为 `<type>(<scope>): <subject>`。
+
+- `type` 必填，只允许：`feat`（新功能）、`fix`（产生 diff 并直接修复问题）、`to`（只产生 diff、暂不自动修复，最终修复用 `fix`）、`docs`（文档）、`style`（不影响代码运行的格式变动）、`refactor`（非新增功能、非修 bug 的代码重构）、`perf`（性能/体验优化）、`test`（增加测试）、`chore`（构建过程或辅助工具变动）、`revert`（回滚到上一版本）、`merge`（代码合并）、`sync`（同步主线或分支的 Bug）。
+- `scope` 可选，说明影响范围；影响不止一个范围时用 `*`。
+- `subject` 必填，简短描述不超过 50 个字符，使用中文。
+
+提交前建议用 `commit-msg` 钩子校验标题，避免不合规信息进入历史。

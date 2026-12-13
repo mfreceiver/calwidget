@@ -51,3 +51,7 @@
 - **待办管理**：短期逐条待办可写入 `docs/TODO.md`，完成后立即删除条目，不保留历史流水账。
 - **不做 Git 提交**：除非用户明确要求，不要执行 `git commit` 或 `git push`；每个里程碑完成后应输出测试/构建命令结果及 `git status --porcelain`。
 - **验证基线**：纯 JVM 逻辑优先落在 `:core`，所有里程碑交付前必须保证 `./gradlew :core:test :app:testDebugUnitTest :app:assembleDebug :app:lintDebug` 通过且不降级既有测试覆盖。
+
+## 提交信息
+
+提交信息规范属于发版流程，见 [docs/RELEASE.md](docs/RELEASE.md)。
