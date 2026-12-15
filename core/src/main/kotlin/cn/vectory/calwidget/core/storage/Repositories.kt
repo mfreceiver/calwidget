@@ -96,7 +96,25 @@ class CalendarRepository(
         }
     }
 
-    /** 同步引擎写入远端元数据；本地覆盖项（可见/本地只读/本地颜色）保持不变。 */
+    /** 发现阶段仅刷新集合名称、远端颜色与远端只读标记；绝不触碰 `ctag` 与 `sync_token`，避免覆盖并发还原刚清空的拉取游标。 */
+    fun updateDiscoveredMeta(
+        id: String,
+        displayName: String,
+        remoteColor: String?,
+        remoteReadonly: Boolean,
+    ): Calendar? {
+        val now = clock()
+        return db.transaction { tx ->
+            tx.exec(
+                """UPDATE calendars SET display_name = ?, remote_color = ?, remote_readonly = ?, updated_at_ms = ?
+                   WHERE id = ?""",
+                displayName, remoteColor, remoteReadonly, now, id,
+            )
+            tx.selectCalendarById(id)
+        }
+    }
+
+    /** 同步引擎写入远端元数据；本地覆盖项（可见/本地只读/本地颜色）保持不变。传入 [keepCursorResetIf] 时在同一事务内原子判定游标是否已被并发重置。 */
     fun updateRemoteMeta(
         id: String,
         displayName: String,
@@ -105,15 +123,24 @@ class CalendarRepository(
         supportsSyncToken: Boolean,
         ctag: String?,
         syncToken: String?,
+        keepCursorResetIf: ((SqlTx) -> Boolean)? = null,
     ): Calendar? {
         val now = clock()
         return db.transaction { tx ->
+            val reset = keepCursorResetIf?.invoke(tx) == true
             tx.exec(
                 """UPDATE calendars SET display_name = ?, remote_color = ?, remote_readonly = ?, supports_sync_token = ?, ctag = ?,
                         sync_token = ?, updated_at_ms = ? WHERE id = ?""",
-                displayName, remoteColor, remoteReadonly, supportsSyncToken, ctag, syncToken, now, id,
+                displayName, remoteColor, remoteReadonly, supportsSyncToken,
+                if (reset) null else ctag, if (reset) null else syncToken, now, id,
             )
             tx.selectCalendarById(id)
+        }
+    }
+
+    fun clearCalendarCursor(id: String) {
+        db.transaction { tx ->
+            tx.exec("UPDATE calendars SET ctag = NULL, sync_token = NULL, updated_at_ms = ? WHERE id = ?", clock(), id)
         }
     }
 

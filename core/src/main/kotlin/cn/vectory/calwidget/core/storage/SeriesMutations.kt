@@ -111,7 +111,7 @@ internal class SeriesMutations(
                     else -> false
                 }
                 if (!versionKnown) return@transaction MutationResult.RefreshRequired
-                val submitted = tx.selectPutSubmission(event.id)
+                val submitted = tx.selectPutSubmissionRecord(event.id)
                 val target = queued?.targetHref
                 if (submitted != null && target != null) {
                     val origin = tx.query("SELECT server_url FROM accounts WHERE id = ?", calendar.accountId) { it.string(0) }.single()

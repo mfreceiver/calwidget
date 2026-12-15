@@ -40,4 +40,12 @@ internal object SyncDavReader {
     }
 
     fun readEtag(xml: String): String? = DavXml.parseMultistatus(xml).responses.firstNotNullOfOrNull { it.prop("getetag")?.text() }
+
+    /** `PROPFIND` 响应里同一条成功资源的 `getetag` 与 `calendar-data`：标签与正文出自同一次响应才算一对；响应不合法或没有成功条目时返回 null。 */
+    fun readEtagWithBody(xml: String): Pair<String?, String?>? {
+        val parsed = DavXml.parseMultistatus(xml)
+        if (!parsed.valid) return null
+        val self = parsed.responses.firstOrNull { it.status == null || it.status in 200..299 } ?: return null
+        return self.prop("getetag")?.text()?.takeIf { it.isNotBlank() } to self.prop("calendar-data")?.element?.textContent
+    }
 }

@@ -17,6 +17,14 @@ data class EventDraft(
     val location: String? = null,
     val recurrence: RruleEdit = RruleEdit.None,
     val reminders: List<ReminderSpec> = emptyList(),
+    /**
+     * 「保持原提醒」意图（仅编辑既有 VEVENT 时有意义，新建事件忽略）：
+     * 为 `true` 时 [cn.vectory.calwidget.core.ical.IcsEditor.update] 跳过 DISPLAY VALARM 的草稿重写，
+     * 原封不动保留目标 VEVENT 中的全部既有 VALARM 块——多条提醒、VALARM 之间的顺序、相同触发器（如双 `-PT15M`）、
+     * `UID`、`X-WR-ALARMUID`、`ACKNOWLEDGED`、`X-APPLE-DEFAULT-ALARM` 等客户端私有属性以及未修改行的物理折行全部逐字节保留；
+     * 此时 [reminders] 不参与写入。缺省 `false` 保持既有语义：DISPLAY 提醒按 [reminders] 整体替换。
+     */
+    val preserveOriginalAlarms: Boolean = false,
 ) {
     init {
         require(timing.isValid) { "结束必须晚于开始: $timing" }

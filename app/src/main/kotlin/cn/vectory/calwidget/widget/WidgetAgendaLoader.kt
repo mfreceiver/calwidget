@@ -59,7 +59,7 @@ internal object WidgetAgendaLoader {
             agenda = if (noAccount) WidgetAgendaSnapshot(emptyList(), Completeness.Complete) else agendaAt(now, zone) ?: return@withContext null,
             now = now,
             zone = zone,
-            hasConflicts = runCatching { AppGraph.events.listConflicts().isNotEmpty() }.getOrDefault(false),
+            hasConflicts = runCatching { AppGraph.events.listRecoveryItems().isNotEmpty() }.getOrDefault(false),
             noAccount = noAccount,
             openMainIntent = Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),
             quickCreateIntent = quickCreateIntent(ctx, null, null),

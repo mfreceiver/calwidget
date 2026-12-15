@@ -89,14 +89,16 @@ class OkHttpCalDavClient(
         ifNoneMatchAny: Boolean,
     ): DavResponse {
         val headers = LinkedHashMap<String, String>()
-        if (ifMatchEtag != null) EtagNormalizer.ifMatchHeader(ifMatchEtag)?.let { headers["If-Match"] = it }
+        // 传入了 ETag 就必须带 If-Match：弱 ETag 不得被升级成强标签，也不能因为没有可用值而退化成无条件写入
+        if (ifMatchEtag != null) headers["If-Match"] = requireNotNull(EtagNormalizer.ifMatchHeader(ifMatchEtag)) { "弱 ETag 不能用于 If-Match" }
         if (ifNoneMatchAny) headers["If-None-Match"] = "*"
         return execute("PUT", url, davCalendarRequestBody(body, contentType), headers)
     }
 
     override suspend fun delete(url: String, ifMatchEtag: String?): DavResponse {
         val headers = LinkedHashMap<String, String>()
-        if (ifMatchEtag != null) EtagNormalizer.ifMatchHeader(ifMatchEtag)?.let { headers["If-Match"] = it }
+        // 传入了 ETag 就必须带 If-Match：弱 ETag 不得被升级成强标签，也不能因为没有可用值而退化成无条件写入
+        if (ifMatchEtag != null) headers["If-Match"] = requireNotNull(EtagNormalizer.ifMatchHeader(ifMatchEtag)) { "弱 ETag 不能用于 If-Match" }
         return execute("DELETE", url, body = null, headers = headers)
     }
 

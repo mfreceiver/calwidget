@@ -459,7 +459,7 @@ class CalendarViewModel internal constructor(
             withContext(Dispatchers.IO) {
                 val pending = outbox.listAll().size
                 ensureActive()
-                val conflicts = events.listConflicts()
+                val conflicts = events.listRecoveryItems()
                 ensureActive()
                 SyncCounts(pending, conflicts.size, conflicts.firstOrNull()?.id, credentialStore.isAvailable)
             }

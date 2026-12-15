@@ -21,16 +21,20 @@ import java.time.ZoneId
  * - 提醒：仅映射「相对 DTSTART 的 DISPLAY 提醒」；定时事件只接受 DTSTART 之前的触发（[ReminderSpec.BeforeStart]，分钟数向零截断），
  *   全天事件按设备时区换算为 [ReminderSpec.AllDayAt]。相对 DTEND、绝对时间或非 DISPLAY 的 VALARM 不进入草稿（仍保留在 icalendar_data 中，
  *   但调用方若用 [IcsEditor.update] 重写需注意它们会随草稿重写而丢失，见 [IcsEditor.replaceDisplayAlarms]）。
+ * - [preserveOriginalAlarms] 为 `true`（跨日历移动等「内容不变」的场景）时草稿携带 [EventDraft.preserveOriginalAlarms]，
+ *   [IcsEditor.update] 不用上面映射出的 [reminders] 重写提醒，而是原样保留全部既有 VALARM（双同刻提醒、未知属性与折行都不会被捏平/丢弃）。
  */
-fun draftOf(event: Event, icsEditor: IcsEditor, systemZone: ZoneId = ZoneId.systemDefault()): EventDraft {
+fun draftOf(
+    event: Event, icsEditor: IcsEditor, systemZone: ZoneId = ZoneId.systemDefault(), preserveOriginalAlarms: Boolean = false,
+): EventDraft {
     val resource = icsEditor.parse(event.icalendarData, systemZone)
     val parsed = resource.mainEvent(event.uid)
         ?: throw IllegalArgumentException("事件 ${event.id} 的 icalendar_data 不含 VEVENT")
-    return draftOfParsed(parsed, event.summary, systemZone, ResourceZoneResolver(resource.vtimezones))
+    return draftOfParsed(parsed, event.summary, systemZone, ResourceZoneResolver(resource.vtimezones), preserveOriginalAlarms)
 }
 
 private fun draftOfParsed(
-    v: ParsedVEvent, fallbackSummary: String, systemZone: ZoneId, zones: ResourceZoneResolver,
+    v: ParsedVEvent, fallbackSummary: String, systemZone: ZoneId, zones: ResourceZoneResolver, preserveOriginalAlarms: Boolean = false,
 ): EventDraft {
     val timing = when (val span = v.componentSpan(systemZone, zones::resolve)) {
         is DateRange -> EventTiming.AllDay(span.start, span.endExcl)
@@ -46,6 +50,7 @@ private fun draftOfParsed(
         location = v.location?.takeIf { it.isNotEmpty() },
         recurrence = recurrence,
         reminders = reminders,
+        preserveOriginalAlarms = preserveOriginalAlarms,
     )
 }
 

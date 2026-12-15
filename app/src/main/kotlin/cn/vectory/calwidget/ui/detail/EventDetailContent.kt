@@ -304,10 +304,25 @@ private fun ErrorSection(state: EventDetailUiState, actions: EventDetailActions,
                 OutlinedButton(enabled = state.writable, onClick = viewModel::restoreDeletedFromRemote, colors = outlinedColors, border = outlinedBorder, modifier = Modifier.fillMaxWidth()) {
                     Text("放弃删除，恢复事件")
                 }
+            } else if (state.canRetryDeleteError) {
+                Button(enabled = state.writable, onClick = viewModel::retryError, colors = primaryColors, modifier = Modifier.fillMaxWidth()) {
+                    Text("重试删除")
+                }
             }
         } else {
             if (state.editableWithError) {
                 Button(onClick = { actions.onEdit(event.id) }, colors = primaryColors, modifier = Modifier.fillMaxWidth()) { Text("编辑后重试") }
+            }
+            if (state.canRetryError) {
+                if (state.editableWithError) {
+                    OutlinedButton(onClick = viewModel::retryError, colors = outlinedColors, border = outlinedBorder, modifier = Modifier.fillMaxWidth()) {
+                        Text("清除错误并重试")
+                    }
+                } else {
+                    Button(onClick = viewModel::retryError, colors = primaryColors, modifier = Modifier.fillMaxWidth()) {
+                        Text("清除错误并重试")
+                    }
+                }
             }
             if (state.canRestoreRemote) {
                 OutlinedButton(enabled = state.writable, onClick = viewModel::restoreRemote, colors = outlinedColors, border = outlinedBorder, modifier = Modifier.fillMaxWidth()) {

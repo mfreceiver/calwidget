@@ -28,6 +28,13 @@ object HrefNormalizer {
     fun decoded(path: String): String =
         runCatching { URLDecoder.decode(path.replace("+", "%2B"), "UTF-8") }.getOrDefault(path)
 
+    /** 把目录路径与单段文件名按 RFC 3986 编码拼接，避免 UID 含空格、`?`、`#`、`/` 等字符时被拆段或丢弃。 */
+    fun canonicalizeSegmentPath(serverUrl: String, folderPath: String, fileName: String): String? {
+        val base = cleanBase(serverUrl) ?: return null
+        val folder = if (folderPath.endsWith("/")) folderPath else "$folderPath/"
+        return base.newBuilder().encodedPath(folder).addPathSegment(fileName).build().encodedPath
+    }
+
     /** 把规范化路径拼成完整请求 URL。 */
     fun toUrl(serverUrl: String, canonicalPath: String): String? {
         val base = cleanBase(serverUrl) ?: return null

@@ -11,13 +11,21 @@
 | 文档 | 说明 |
 | --- | --- |
 | [AGENTS.md](AGENTS.md) | 项目级工程纪律、环境对齐与设备安全硬约束 |
-| [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md) | 完整产品需求规格说明（PRD） |
-| [docs/DESIGN.md](docs/DESIGN.md) | 系统架构、`caldesk` 写同步重构方案、数据模型与里程碑计划 |
+| [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md) | 完整产品需求规格说明（PRD），产品需求事实源 |
+| [docs/DESIGN.md](docs/DESIGN.md) | 系统设计基线：`caldesk` 写同步重构方案、数据模型、里程碑计划与 §12 核心不变量 ↔ 测试映射索引 |
+| [docs/ARCHITECTURE-0.7.md](docs/ARCHITECTURE-0.7.md) | 0.7.0 现行实现基线：实例身份（`OccurrenceId` / `OccurrenceIdCodec`）、重复展开与预算、资源级时区、v2 存储与写事务 / Outbox 顺序、提醒身份与 Snooze（§F 固定套件 F1–F9） |
+| [docs/DESIGN-0.7.2.md](docs/DESIGN-0.7.2.md) | 0.7.2 设计与验收：日历颜色来源（`CalendarColor`）、挂件日期 / 时间两栏（`AgendaRowDisplay`）、年视图日期选择器（`YearPicker`）及文件归属 |
+| [docs/TODO.md](docs/TODO.md) | 短期待办（完成即删，不保留流水账） |
 | [docs/HANDOFF.md](docs/HANDOFF.md) | 新会话接力执行提示词 |
 | [docs/RELEASE.md](docs/RELEASE.md) | 发版流程（`scripts/release_build.sh` 唯一入口、阻断清单、版本历史基线） |
-| [CHANGELOG.md](CHANGELOG.md) | 变更日志（发版 notes 来源） |
+| [CHANGELOG.md](CHANGELOG.md) | 变更日志（发版 notes 来源）；已发布版本与现行能力的唯一索引 |
 
 ## 当前状态
+
+- **当前已发布基线为 `0.7.2`**（2026-12-02）。已发布版本与变更以 [CHANGELOG.md](CHANGELOG.md) 为准；0.7 / 0.7.2 的演进设计与现行能力索引见 [docs/ARCHITECTURE-0.7.md](docs/ARCHITECTURE-0.7.md)、[docs/DESIGN-0.7.2.md](docs/DESIGN-0.7.2.md)，未完成项见 [docs/TODO.md](docs/TODO.md)。
+- README 不再维护第二份功能流水账：下方 `M0–M7` 与 `v0.1.0` 仅是**初版首发（2026-11）的历史里程碑记录**，其中的类名、视图数量与测试数目均已过期（例如 `DefaultRecurrenceExpander` 已删除、单日 / 三天视图已在 0.5.0 移除），不得作为现行实现依据；现行核心不变量与对应测试见 [docs/DESIGN.md](docs/DESIGN.md) §12。
+
+### 历史里程碑记录（初版首发，仅作存档）
 
 - 需求梳理、架构设计与开发方案已定稿；仓库已初始化并关联远端 `https://github.com/mfreceiver/calwidget.git`。
 - `M0`（Gradle 工程骨架）已完成：Gradle 9.8.2 / AGP 9.4.1 / Kotlin 2.4.21 / Hilt 2.60.1，`build-logic` 约定插件 `calw-jvm-library`，`:core`（纯 JVM）+ `:app`（Compose 占位壳、release 签名 fail-loud 门禁），冒烟 APK 静态核验通过（`cn.vectory.calwidget.debug`，x86_64）。
@@ -44,4 +52,4 @@
   `scripts/release_assert_apk.sh`（包名 `cn.vectory.calwidget`、仅 `arm64-v8a`、统一共享密钥签名）、`emulator-5554` + 本机 Radicale 实测：发现日历、首同步、
   编辑 PUT 走原 href、快捷创建 PUT、403 后全量对账、挂件渲染与点击、提醒通知与稍后提醒。
 - `v0.1.0` 已发布（2026-11-28）：`scripts/release_build.sh 0.1.0` 独立检出构建 + 全量门禁 + `release_assert_apk.sh` 断言 → `release/CalWidget-0.1.0.apk`（`arm64-v8a`，统一共享密钥签名）→ annotated tag `v0.1.0` → `--publish-only` 推送并创建 Gitea release（仅上传 APK，已对账）。
-- 下一步：按 [docs/TODO.md](docs/TODO.md) 在 HyperOS 4 真机上验收 v0.1.0 并处理遗留项。
+- 以上记录截至 `v0.1.0`。后续版本的变更与现行能力请以上方「文档索引」中的 [CHANGELOG.md](CHANGELOG.md)、[docs/ARCHITECTURE-0.7.md](docs/ARCHITECTURE-0.7.md)、[docs/DESIGN-0.7.2.md](docs/DESIGN-0.7.2.md) 为准，未完成项见 [docs/TODO.md](docs/TODO.md)。

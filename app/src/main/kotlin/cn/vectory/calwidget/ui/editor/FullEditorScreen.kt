@@ -479,7 +479,11 @@ private fun RepeatRow(state: FullEditorUiState, vm: FullEditorViewModel, onPickU
 @Composable
 private fun ReminderRow(state: FullEditorUiState, vm: FullEditorViewModel) {
     var expanded by remember { mutableStateOf(false) }
-    val summary = if (state.allDay) {
+    // 「保留原提醒」：既有 VALARM 原样写回；此时任何单项都不代表实际提醒，下拉框不显示勾选，用户点选任意项即切到明确选择
+    val keepOriginal = state.keepsOriginalReminders
+    val summary = if (keepOriginal) {
+        "保留原提醒（${state.originalAlarmCount} 个）"
+    } else if (state.allDay) {
         ReminderChoices.allDayLabel(state.allDayReminder)
     } else if (state.customReminderSelected) {
         state.customMinutesText.toIntOrNull()?.let { "自定义（$it 分钟）" } ?: "自定义"
@@ -506,7 +510,7 @@ private fun ReminderRow(state: FullEditorUiState, vm: FullEditorViewModel) {
     ) {
         if (state.allDay) {
             ReminderChoices.ALL_DAY.forEach { choice ->
-                val isSelected = state.allDayReminder == choice.spec
+                val isSelected = !keepOriginal && state.allDayReminder == choice.spec
                 DropdownMenuItem(
                     text = { Text(choice.label) },
                     trailingIcon = if (isSelected) {
@@ -522,14 +526,19 @@ private fun ReminderRow(state: FullEditorUiState, vm: FullEditorViewModel) {
             if (currentAllDay != null && ReminderChoices.ALL_DAY.none { it.spec == currentAllDay }) {
                 DropdownMenuItem(
                     text = { Text(ReminderChoices.allDayLabel(currentAllDay)) },
-                    trailingIcon = { Icon(Icons.Outlined.Check, contentDescription = null, modifier = Modifier.size(18.dp)) },
-                    onClick = { expanded = false },
+                    trailingIcon = if (!keepOriginal) {
+                        { Icon(Icons.Outlined.Check, contentDescription = null, modifier = Modifier.size(18.dp)) }
+                    } else null,
+                    onClick = {
+                        vm.onAllDayReminder(currentAllDay)
+                        expanded = false
+                    },
                 )
             }
         } else {
             DropdownMenuItem(
                 text = { Text("不提醒") },
-                trailingIcon = if (!state.customReminderSelected && state.reminderMinutes == null) {
+                trailingIcon = if (!keepOriginal && !state.customReminderSelected && state.reminderMinutes == null) {
                     { Icon(Icons.Outlined.Check, contentDescription = null, modifier = Modifier.size(18.dp)) }
                 } else null,
                 onClick = {
@@ -538,7 +547,7 @@ private fun ReminderRow(state: FullEditorUiState, vm: FullEditorViewModel) {
                 },
             )
             ReminderOptions.TIMED_CHOICES_MINUTES.forEach { m ->
-                val isSelected = !state.customReminderSelected && state.reminderMinutes == m
+                val isSelected = !keepOriginal && !state.customReminderSelected && state.reminderMinutes == m
                 DropdownMenuItem(
                     text = { Text(if (m == 0) "准时" else "提前 $m 分钟") },
                     trailingIcon = if (isSelected) {
@@ -552,7 +561,7 @@ private fun ReminderRow(state: FullEditorUiState, vm: FullEditorViewModel) {
             }
             DropdownMenuItem(
                 text = { Text("自定义…") },
-                trailingIcon = if (state.customReminderSelected) {
+                trailingIcon = if (!keepOriginal && state.customReminderSelected) {
                     { Icon(Icons.Outlined.Check, contentDescription = null, modifier = Modifier.size(18.dp)) }
                 } else null,
                 onClick = {
@@ -562,7 +571,7 @@ private fun ReminderRow(state: FullEditorUiState, vm: FullEditorViewModel) {
             )
         }
     }
-    AnimatedVisibility(!state.allDay && state.customReminderSelected) {
+    AnimatedVisibility(!keepOriginal && !state.allDay && state.customReminderSelected) {
         Box(Modifier.fillMaxWidth().padding(start = 56.dp, end = 16.dp, bottom = 12.dp)) {
             OutlinedTextField(
                 value = state.customMinutesText,

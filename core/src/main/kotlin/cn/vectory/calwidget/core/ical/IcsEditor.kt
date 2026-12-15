@@ -41,8 +41,48 @@ interface IcsEditor {
     /** 显式解释时区。旧实现可继续沿用单参数入口。 */
     fun parse(ics: String, systemZone: ZoneId): ParsedCalendar = parse(ics)
 
+    /** 判断 [ics] 中是否真实存在与 ([uid], [recurrenceId]) 精确匹配的 VEVENT 槽位（不回退分离例外或文件名）。 */
+    fun containsEventSlot(ics: String, uid: String, recurrenceId: String?, systemZone: ZoneId): Boolean {
+        val parsed = parse(ics, systemZone)
+        return if (recurrenceId == null) {
+            parsed.events.any { it.uid == uid && it.recurrenceId == null }
+        } else {
+            IcsDocument.parse(ics).findComponents("VEVENT").any { comp ->
+                comp.prop("UID")?.value?.trim() == uid &&
+                    comp.prop("RECURRENCE-ID")?.value?.trim() == recurrenceId
+            }
+        }
+    }
+
     /** 从原文派生 events 表索引列（按 [uid] 定位主 VEVENT，缺省取主 VEVENT）。 */
     fun index(ics: String, uid: String?, systemZone: ZoneId): EventIndex
+
+    /** 两段 ICS 中 [uid] 的全部 VEVENT（主事件与例外实例）是否语义相同；任一方无法解析视为不同。 */
+    fun sameContent(icsA: String, icsB: String, uid: String, systemZone: ZoneId): Boolean =
+        IcsSemantic.equal(icsA, icsB, uid, systemZone)
+
+    /**
+     * 本地原文 [icsA] 中 ([uid], [recurrenceId]) 的 VEVENT 在 [icsB] 里是否有指向同一个实例的 VEVENT：主事件按 UID；分离例外先在
+     * [icsA] 按字面值定位并解析出**实际槽位**，再在 [icsB] 里认这个槽位（字面值相同的组件优先，其次取解析后槽位相同的例外；
+     * `RECURRENCE-ID` 字面相同而 `TZID` / 日期 / 浮动时间类型不同的是另一个实例，见 [RecurrenceSlots]）。
+     * 任一方无法解析、找不到组件或时区无法确定时视为不同。
+     */
+    fun sameRecurrenceSlot(icsA: String, icsB: String, uid: String, recurrenceId: String?, systemZone: ZoneId): Boolean =
+        RecurrenceSlots.same(icsA, icsB, uid, recurrenceId, systemZone)
+
+    /**
+     * [sameRecurrenceSlot] 的三态形式：两段原文里带 `RECURRENCE-ID` 的例外是否同一个实例。[SlotVerdict.Unknown] 表示无法定论，
+     * 调用方按各自的保守动作处理；主事件（`recurrenceId == null`）恒为 [SlotVerdict.Same]。
+     */
+    fun slotVerdict(icsA: String, icsB: String, uid: String, recurrenceId: String?, systemZone: ZoneId): SlotVerdict =
+        RecurrenceSlots.compare(icsA, icsB, uid, recurrenceId, systemZone)
+
+    /**
+     * [sameRecurrenceSlot] 无法定论：任一方解析失败、时区无法严格确定（未知的 `TZID` 只有季节性声明或没有声明）。
+     * 此时既不能把另一段原文当成本事件的副本，也不能把它当成另一个实例——调用方按各自的保守动作处理。
+     */
+    fun slotUncertain(icsA: String, icsB: String, uid: String, recurrenceId: String?, systemZone: ZoneId): Boolean =
+        RecurrenceSlots.compare(icsA, icsB, uid, recurrenceId, systemZone) == SlotVerdict.Unknown
 
     /** 新建规范 VCALENDAR（PRODID `-//CalWidget//Android Calendar//ZH`），定时事件写 UTC `Z`（floating 除外）。 */
     fun create(draft: EventDraft, uid: String, now: Instant): String
@@ -54,6 +94,11 @@ interface IcsEditor {
      * 外科编辑：按 [uid] 定位主 VEVENT，只改语义发生变化的属性行；RRULE 按 [EventDraft.recurrence] 处理；
      * 写 DTEND 必删 DURATION；DISPLAY VALARM 整体替换为 [EventDraft.reminders]，其它 VALARM 原样保留；
      * 递增 SEQUENCE、刷新 DTSTAMP/LAST-MODIFIED；保留 CREATED 与一切未知行/参数。
+     *
+     * [EventDraft.preserveOriginalAlarms] 为 `true` 时跳过 DISPLAY VALARM 的替换：目标 VEVENT 内全部既有 VALARM 块
+     * （多条、顺序、相同触发器、`UID` / `X-WR-ALARMUID` / `ACKNOWLEDGED` / `X-APPLE-DEFAULT-ALARM` 等私有属性、
+     * 未修改行的物理折行）逐字节保留，[EventDraft.reminders] 不参与写入；SUMMARY / DESCRIPTION / LOCATION /
+     * DTSTART / DTEND / RRULE 与修订戳仍按上述规范外科更新，且不得触碰任何 VALARM 子组件。
      */
     fun update(ics: String, uid: String?, draft: EventDraft, now: Instant, systemZone: ZoneId): String
 

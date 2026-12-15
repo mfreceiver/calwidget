@@ -12,7 +12,7 @@ class Migration(val from: Int, val to: Int, val apply: (SqlTx) -> Unit)
  * 生产端 `AndroidSqlDatabase` 与测试端 `JdbcSqlDatabase` 共用同一份 DDL 与迁移链，禁止在 app 模块另写 SQL 建表。
  */
 object Schema {
-    const val VERSION = 2
+    const val VERSION = 5
 
     /** v1 全部 DDL（docs/DESIGN.md §4.1 逐字拷贝；执行时按 `;` 拆成单条语句，因为 SQLite 的 exec 一次只跑一条）。 */
     val V1_DDL: String = """
@@ -139,6 +139,33 @@ object Schema {
                     due_at_ms INTEGER NOT NULL
                 )""",
             )
+        },
+        Migration(2, 3) { tx ->
+            tx.exec(
+                """CREATE TABLE sync_recreate_baselines (
+                    event_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+                    href TEXT NOT NULL,
+                    icalendar_data TEXT NOT NULL,
+                    PRIMARY KEY (event_id, href, icalendar_data)
+                )""",
+            )
+            // 远端快照（conflict_remote_ics）来源的 href：「还原远端版本」前核对快照属于行当前绑定的路径
+            tx.exec("ALTER TABLE events ADD COLUMN conflict_remote_href TEXT")
+        },
+        Migration(3, 4) { tx ->
+            // 服务器在同一规范路径上用多种等价写法各报一份资源的日历 + 路径：此后这些路径上的行只按字面路径匹配，互不合并
+            tx.exec(
+                """CREATE TABLE sync_shared_paths (
+                    calendar_id TEXT NOT NULL REFERENCES calendars(id) ON DELETE CASCADE,
+                    path_key TEXT NOT NULL,
+                    PRIMARY KEY (calendar_id, path_key)
+                )""",
+            )
+        },
+        Migration(4, 5) { tx ->
+            // 被服务器明确拒绝（412 / 404 / 永久 4xx）的提交不构成「本行确实把这份正文写到了这条路径」的证据：
+            // 只保留为「步骤 1 失败残留」的标记，下轮重发同一 href + 正文时按新的一次尝试对待
+            tx.exec("ALTER TABLE sync_put_submissions ADD COLUMN rejected INTEGER NOT NULL DEFAULT 0")
         },
     )
 

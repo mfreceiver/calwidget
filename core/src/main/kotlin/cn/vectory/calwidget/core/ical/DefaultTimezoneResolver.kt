@@ -222,6 +222,70 @@ class DefaultTimezoneResolver : TimezoneResolver {
             }
         }
 
+        /**
+         * 声明是否为单一固定偏移：VTIMEZONE 闭合且结构完整（[completeZoneDeclaration]），没有观测期带 RRULE / RDATE，
+         * 且每一处 TZOFFSETFROM / TZOFFSETTO 都是同一个偏移。季节性（或残缺）的声明拿不到确定的偏移，返回 null——
+         * 只取其中一个观测期的偏移会把带时区的时间算错。
+         */
+        internal fun fixedOffsetDeclaration(vtimezoneIcs: String?): ZoneId? {
+            val declaration = completeZoneDeclaration(vtimezoneIcs) ?: return null
+            if (declaration.recurring) return null
+            val offset = (declaration.from + declaration.to).distinct().singleOrNull() ?: return null
+            return ZoneId.ofOffset("GMT", offset)
+        }
+
+        /** 结构完整的 VTIMEZONE 声明：每个观测期的 `TZOFFSETFROM` / `TZOFFSETTO`；[recurring] 表示有观测期带 RRULE / RDATE。 */
+        private class CompleteDeclaration(val from: List<ZoneOffset>, val to: List<ZoneOffset>, val recurring: Boolean)
+
+        /**
+         * 资源内嵌 VTIMEZONE 声明的结构是否完整（RFC 5545 §3.6.5）：恰有一个闭合的 VTIMEZONE，至少一个闭合的 STANDARD / DAYLIGHT 观测期，
+         * 每个观测期恰有一个 DATE-TIME 形式的 `DTSTART`、一个 `TZOFFSETFROM` 与一个 `TZOFFSETTO`（偏移值可解析），VTIMEZONE 自身不带偏移属性。
+         * 残缺的声明（只剩一个 `TZOFFSETTO`、缺 `DTSTART` 或 `TZOFFSETFROM`）证明不了任何偏移——它没有确定的规则，
+         * 不同实现会给同一个墙钟补出不同的时刻；两份相同的残缺声明也证明不了两处写法指向同一实例。
+         * 结构完整不等于单一固定偏移（季节性声明也完整），后者见 [fixedOffsetDeclaration]。展示用的宽松解释见 [resolveDeclaration]。
+         */
+        internal fun hasCompleteZoneDeclaration(vtimezoneIcs: String?): Boolean = completeZoneDeclaration(vtimezoneIcs) != null
+
+        private fun completeZoneDeclaration(vtimezoneIcs: String?): CompleteDeclaration? {
+            if (vtimezoneIcs.isNullOrBlank()) return null
+            val doc = try {
+                IcsDocument.parse(vtimezoneIcs)
+            } catch (e: RuntimeException) {
+                return null
+            }
+            val zone = doc.findComponents("VTIMEZONE").singleOrNull()
+                ?: doc.root.children.singleOrNull()?.takeIf { IcsText.nameEquals(it.name, "VTIMEZONE") }
+                ?: return null
+            if (!zone.hasMatchingEnd()) return null
+            if (zone.props("TZOFFSETFROM").isNotEmpty() || zone.props("TZOFFSETTO").isNotEmpty()) return null
+            val children = zone.children
+            if (children.isEmpty()) return null
+            val from = mutableListOf<ZoneOffset>()
+            val to = mutableListOf<ZoneOffset>()
+            var recurring = false
+            for (child in children) {
+                if (!child.hasMatchingEnd() || !(IcsText.nameEquals(child.name, "STANDARD") || IcsText.nameEquals(child.name, "DAYLIGHT"))) return null
+                // 观测期的 DTSTART 必须是本地形式的 DATE-TIME
+                val starts = child.props("DTSTART")
+                if (starts.size != 1 || starts.single().let(DefaultIcsEditor::parseDateTime)?.isDateOnly != false) return null
+                if (child.props("RRULE").isNotEmpty() || child.props("RDATE").isNotEmpty()) recurring = true
+                from += singleOffset(child, "TZOFFSETFROM") ?: return null
+                to += singleOffset(child, "TZOFFSETTO") ?: return null
+            }
+            return CompleteDeclaration(from, to, recurring)
+        }
+
+        /** 恰好一个、且可解析的偏移属性。 */
+        private fun singleOffset(node: IcsNode, name: String): ZoneOffset? {
+            val props = node.props(name)
+            if (props.size != 1) return null
+            return try {
+                ZoneOffset.of(props.single().value.trim())
+            } catch (e: DateTimeException) {
+                null
+            }
+        }
+
         private fun IcsNode.hasMatchingEnd(): Boolean = hasEnd && IcsText.nameEquals(name, lines[end].value)
 
         /** 是否为 UTC（固定 0 偏移，含 `Etc/UTC`、`GMT`、`Z`、`UCT` 等）。 */

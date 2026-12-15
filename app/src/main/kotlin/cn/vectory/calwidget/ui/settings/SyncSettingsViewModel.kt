@@ -56,7 +56,7 @@ class SyncSettingsViewModel @Inject constructor(
     fun refresh() {
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val conflicts = eventRepository.listConflicts()
+                val conflicts = eventRepository.listRecoveryItems()
                 local.value = SyncUiState(
                     hasAccount = credentialStore.isAvailable,
                     pendingCount = outboxRepository.listAll().size,

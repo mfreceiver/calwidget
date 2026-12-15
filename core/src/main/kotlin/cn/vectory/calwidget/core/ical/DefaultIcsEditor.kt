@@ -15,6 +15,7 @@ import cn.vectory.calwidget.core.series.snapshotList
 import cn.vectory.calwidget.core.series.snapshotMap
 import java.time.Duration
 import java.time.Instant
+import java.time.LocalDateTime
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.ZoneOffset
@@ -129,8 +130,11 @@ class DefaultIcsEditor(
         applyTiming(editor, context, draft.timing, systemZone)
         applyRrule(editor, draft.recurrence, draft.timing is EventTiming.AllDay)
         val allDay = draft.timing is EventTiming.AllDay
-        val (startDate, startInstant, _) = alarmContext(allDay, draft.timing, context.timing.startDate, context.timing.startInstant, systemZone)
-        applyDisplayAlarms(editor, alarmBlocks(draft.reminders, startDate, startInstant, systemZone, draft.summary))
+        if (!draft.preserveOriginalAlarms) {
+            // 「保持原提醒」：既有 VALARM（含私有属性与物理折行）一律不动，草稿里的提醒不参与写入
+            val (startDate, startInstant, _) = alarmContext(allDay, draft.timing, context.timing.startDate, context.timing.startInstant, systemZone)
+            applyDisplayAlarms(editor, alarmBlocks(draft.reminders, startDate, startInstant, systemZone, draft.summary))
+        }
         bumpRevision(editor, now)
         return context.rebuild(editor.body).serialize(preserveFolding = true)
     }
@@ -185,10 +189,11 @@ class DefaultIcsEditor(
             }
         }
         // 合并到同「值类型」的 EXDATE 行：歧义回拨改写 UTC 时必须新建 UTC 行，不能把 UTC 值追加到 TZID 行。
+        // 查重不区分大小写（RFC 5545 DATE-TIME 的 T / Z 字母大小写等价），但只在同一类型（参数 / TZID 一致）的行内比较。
         val type = exdateTypeOf(IcsContentLine.of("EXDATE", value, paramsText)) ?: exdateType(dtStart)
         val editor = ComponentEditor(context.node.bodyLines.toMutableList())
         val sameType = editor.structure().props("EXDATE").filter { exdateTypeOf(it) == type }
-        if (sameType.any { line -> IcsContentLine.splitRespectingQuotes(line.value, ',').any { it.trim() == value } }) {
+        if (sameType.any { line -> IcsContentLine.splitRespectingQuotes(line.value, ',').any { it.trim().equals(value, ignoreCase = true) } }) {
             return ics // 已存在：不改任何字节，也不 bump
         }
         if (sameType.isNotEmpty()) {
@@ -415,12 +420,34 @@ class DefaultIcsEditor(
 
     private fun exdateType(dt: IcsDateTime): String = when {
         dt.isDateOnly -> "DATE"
-        dt.tzid != null -> "TZID:" + dt.tzid.lowercase()
+        // 只有能被 resolveKnown 解析的 TZID（IANA 标准写法 / Windows 旧名 / 偏移）才归一化，与 ResourceZoneResolver 的第一级解析一致；
+        // 解析不出来的（自定义 VTIMEZONE 的 TZID、小写 IANA 名）按原文区分大小写绑定（Fixture/Shift ≠ fixture/shift），
+        // 归一化会让两个不同时区的值被合并进同一 EXDATE 行（一个 TZID 参数）。
+        dt.tzid != null -> if (DefaultTimezoneResolver.builtin.resolveKnown(dt.tzid) != null) "KNOWN:" + dt.tzid.lowercase() else "RAW:" + dt.tzid
         dt.isUtc -> "UTC"
         else -> "FLOATING"
     }
 
-    private fun exdateTypeOf(line: IcsContentLine): String? = parseDateTime(line)?.let(::exdateType)
+    /**
+     * EXDATE 行的值类型；任意成员非法 / 为空、同一行混合多种类型，或行参数与成员值类型不一致（RFC 5545：
+     * `TZID` 不得修饰 UTC / DATE 值，`VALUE=DATE` / `VALUE=DATE-TIME` 必须与实际写法相符）时返回 null：
+     * 这样的损坏行不参与合并，新排除日期绝不会追加到它后面。
+     *
+     * [IcsDateTime] 不保留解析时被丢弃的 `TZID` 参数（`EXDATE;TZID=Asia/Shanghai:20260115T010000Z` 会被读成 UTC 值），
+     * 所以参数合法性必须在这里按原始行检查——否则 UTC 新值会被追加到这条自相矛盾的行里。
+     */
+    private fun exdateTypeOf(line: IcsContentLine): String? {
+        val members = dateListMembers(line)
+        if (members.isEmpty() || members.any { it == null }) return null
+        val hasTzid = line.paramValue("TZID")?.isNotBlank() == true
+        val valueParam = line.paramValue("VALUE")?.uppercase()
+        fun inconsistent(dt: IcsDateTime): Boolean =
+            (hasTzid && (dt.isUtc || dt.isDateOnly)) ||
+                (valueParam == "DATE" && !dt.isDateOnly) ||
+                (valueParam == "DATE-TIME" && dt.isDateOnly)
+        if (members.any { inconsistent(it!!) }) return null
+        return members.map { exdateType(it!!) }.distinct().singleOrNull()
+    }
 
     // ---------------------------------------------------------------- 编辑：各受管属性
 
@@ -481,14 +508,15 @@ class DefaultIcsEditor(
             dtStart.isUtc -> IcsFormat.utc(endInstant)
             else -> IcsFormat.local(endInstant.atZone(zone).toLocalDateTime())
         }
-        val existingDt = existing?.let(::parseDateTime)
-        val sameForm = existingDt != null && when {
+        val existingDt = if (existing != null) parseDateTime(existing) else null
+        if (existing == null || existingDt == null) return IcsContentLine.of("DTEND", value, dtStartLine.paramsText)
+        val sameForm = when {
             dtStart.isDateOnly -> existingDt.isDateOnly
             dtStart.tzid != null -> !existingDt.isDateOnly && existingDt.tzid != null && existingDt.tzid.equals(dtStart.tzid, ignoreCase = true)
             dtStart.isUtc -> existingDt.isUtc
             else -> !existingDt.isDateOnly && !existingDt.isUtc && existingDt.tzid == null
         }
-        return if (sameForm && existing != null) existing.withValue(value) else IcsContentLine.of("DTEND", value, dtStartLine.paramsText)
+        return if (sameForm) existing.withValue(value) else IcsContentLine.of("DTEND", value, dtStartLine.paramsText)
     }
 
     private fun applyRrule(editor: ComponentEditor, edit: RruleEdit, allDay: Boolean) {
@@ -733,3 +761,144 @@ private fun ComponentEditor.setTextProp(name: String, value: String) {
     if (existing == null) insert(IcsContentLine.of(name, escaped), TEXT_ANCHORS) else replace(existing, existing.withValue(escaped))
 }
 
+/**
+ * 事件槽位身份：本地原文 [icsA] 里「UID = [uid]、`RECURRENCE-ID` 原始值 = [recurrenceId]（null = 主事件）」的 VEVENT，
+ * 在另一段原文 [icsB] 里是否有指向同一个实例的 VEVENT。
+ *
+ * 分离例外的槽位不能只看 `RECURRENCE-ID` 的字面值：`RECURRENCE-ID;TZID=America/New_York:20261003T120000` 与
+ * `RECURRENCE-ID;TZID=Asia/Shanghai:20261003T120000` 字面相同却相差十几个小时，是两个不同实例；反过来同一个实例也可以换一种写法
+ * （东京 `20261102T003000` 与 `20261101T153000Z`）。做法：先在 [icsA] 按字面值定位组件并解析出实际槽位，再在 [icsB] 里认这个槽位——
+ * 字面值相同的组件优先，其次取同 UID 的例外里解析后槽位相同的那一个。
+ *
+ * 槽位按系列展开时的规则解释，纯日期 / 浮动墙钟 / 绝对时刻三者互不等价。时区按严格口径绑定（`ResourceZoneResolver.bind`）：带时区的
+ * `RECURRENCE-ID` 只在时区能确定时落成绝对时刻（资源内声明为单一固定偏移，或没有声明且时区库已知），否则保留「TZID + 墙钟 + 它绑定的
+ * 声明」；浮动的 `RECURRENCE-ID` 只在主事件带时区且该时区能确定时沿用主事件开始的时区，没有主事件上下文时保留浮动类型。
+ *
+ * 结论是三态（[SlotVerdict]）：时区无法确定、任一方解析失败时是 [SlotVerdict.Unknown]——既不能当成本事件的副本，也不能当成另一个实例，
+ * 由调用方按各自的保守动作处理（不放行覆盖 / 删除 / 还原，也不把远端副本当作异物去救援或重建）。
+ */
+internal object RecurrenceSlots {
+
+    fun compare(icsA: String, icsB: String, uid: String, recurrenceId: String?, systemZone: ZoneId): SlotVerdict = try {
+        val a = Resource(icsA, uid, recurrenceId) ?: return SlotVerdict.Unknown
+        val b = Resource(icsB, uid, recurrenceId) ?: return SlotVerdict.Unknown
+        if (recurrenceId == null) return SlotVerdict.Same
+        // 同一个 RECURRENCE-ID 字面对应多个 VEVENT：哪一个是这个实例无法确定（资源畸形），不下结论
+        if (a.ambiguousLiteral || b.ambiguousLiteral) return SlotVerdict.Unknown
+        val local = a.literal ?: return SlotVerdict.Different
+        val slot = a.slotOf(local) ?: return SlotVerdict.Unknown
+        // 字面值相同的组件优先：它解析出别的槽位时就是另一个实例，不再在其它例外里找
+        b.literal?.let { literal ->
+            val verdict = b.slotOf(literal)?.let { verdictOf(slot, it) } ?: SlotVerdict.Unknown
+            if (verdict != SlotVerdict.Unknown) return verdict
+        }
+        // 另一段原文换了一种写法：同 UID 的例外里解析后槽位相同的恰好一个，且没有任何一个无法判定；
+        // 槽位相同的多于一个同样是「哪一个是这个实例无法确定」
+        val verdicts = b.exceptions.map { node -> b.slotOf(node)?.let { verdictOf(slot, it) } ?: SlotVerdict.Unknown }
+        return when {
+            verdicts.any { it == SlotVerdict.Unknown } -> SlotVerdict.Unknown
+            verdicts.count { it == SlotVerdict.Same } == 1 -> SlotVerdict.Same
+            verdicts.count { it == SlotVerdict.Same } > 1 -> SlotVerdict.Unknown
+            else -> SlotVerdict.Different
+        }
+    } catch (e: Exception) {
+        SlotVerdict.Unknown
+    }
+
+    fun same(icsA: String, icsB: String, uid: String, recurrenceId: String?, systemZone: ZoneId): Boolean =
+        compare(icsA, icsB, uid, recurrenceId, systemZone) == SlotVerdict.Same
+
+    private fun byValue(equal: Boolean): SlotVerdict = if (equal) SlotVerdict.Same else SlotVerdict.Different
+
+    /** 比较两个已解析的槽位：种类不同且不可能指向同一实例 ⇒ [SlotVerdict.Different]；时区未知的一方可能落在任何时刻 ⇒ [SlotVerdict.Unknown]。 */
+    private fun verdictOf(a: InstanceSlot, b: InstanceSlot): SlotVerdict = when (a) {
+        is InstanceSlot.CivilDate -> if (b is InstanceSlot.CivilDate) byValue(a.date == b.date) else SlotVerdict.Different
+        is InstanceSlot.FloatingWall -> if (b is InstanceSlot.FloatingWall) byValue(a.wall == b.wall) else SlotVerdict.Different
+        is InstanceSlot.Instant -> when (b) {
+            is InstanceSlot.Instant -> byValue(a.at == b.at)
+            is InstanceSlot.Bound -> SlotVerdict.Unknown
+            else -> SlotVerdict.Different
+        }
+        is InstanceSlot.Bound -> when (b) {
+            is InstanceSlot.Bound -> when {
+                // 窄正例：同一 TZID 绑定到同一份结构完整的声明（[DefaultTimezoneResolver.hasCompleteZoneDeclaration]），且墙钟相同
+                // ⇒ 两份表达式指定同一槽位，无须算出 UTC。没有声明（只是字面相同的未知 TZID）、声明不同、声明残缺，都证明不了是同一时刻：
+                // 残缺的声明没有确定的规则，不同实现会把同一个墙钟解释到不同的时刻。
+                a.tzid == b.tzid && a.declaration != null && a.declaration == b.declaration &&
+                    DefaultTimezoneResolver.hasCompleteZoneDeclaration(a.declaration) -> byValue(a.wall == b.wall)
+                else -> SlotVerdict.Unknown
+            }
+            is InstanceSlot.Instant -> SlotVerdict.Unknown
+            else -> SlotVerdict.Different
+        }
+    }
+
+    private fun ridOf(node: IcsNode): String? = node.prop("RECURRENCE-ID")?.value?.trim()?.takeIf(String::isNotEmpty)
+
+    /** 一段原文里该 UID 的主事件、字面值匹配的例外与全部例外；时区取 `VCALENDAR` 内的声明（散装原文退回根容器）。 */
+    private class Resource(ics: String, uid: String, recurrenceId: String?) {
+        val editor = DefaultIcsEditor()
+        val zones: ResourceZoneResolver
+        val master: IcsNode?
+        val exceptions: List<IcsNode>
+        val literal: IcsNode?
+
+        /** 带这一 `RECURRENCE-ID` 字面的例外多于一个：字面无法唯一指到一个组件。 */
+        val ambiguousLiteral: Boolean
+
+        init {
+            val doc = IcsDocument.parse(ics)
+            val calendar = doc.findComponents("VCALENDAR").singleOrNull() ?: doc.root
+            zones = ResourceZoneResolver(editor.collectVtimezones(calendar))
+            val events = doc.findComponents("VEVENT").filter { (editor.uidOf(it) ?: it.prop("UID")?.value?.trim()) == uid }
+            master = events.firstOrNull { ridOf(it) == null }
+            exceptions = events.filter { ridOf(it) != null }
+            val literalMatches = if (recurrenceId == null) emptyList() else exceptions.filter { ridOf(it) == recurrenceId }
+            ambiguousLiteral = literalMatches.size > 1
+            literal = if (recurrenceId == null) master else literalMatches.singleOrNull()
+        }
+
+        /** 该例外指向的实际槽位；`RECURRENCE-ID` 本身无法解析时返回 null（无法判定）。 */
+        fun slotOf(node: IcsNode): InstanceSlot? {
+            val rid = node.prop("RECURRENCE-ID")?.let(DefaultIcsEditor::parseDateTime) ?: return null
+            if (rid.isDateOnly) return InstanceSlot.CivilDate(rid.localDate)
+            if (rid.isUtc) return InstanceSlot.Instant(rid.localDateTime.toInstant(ZoneOffset.UTC))
+            val tzid = rid.tzid
+            if (tzid != null) return atZone(tzid, rid.localDateTime)
+            // 浮动的 RECURRENCE-ID：主事件带时区时按主事件开始的时区解释，否则保留浮动墙钟
+            val context = master?.prop("DTSTART")?.let(DefaultIcsEditor::parseDateTime) ?: return InstanceSlot.FloatingWall(rid.localDateTime)
+            val contextTzid = context.tzid
+            return when {
+                context.isUtc -> InstanceSlot.Instant(rid.localDateTime.toInstant(ZoneOffset.UTC))
+                contextTzid != null -> atZone(contextTzid, rid.localDateTime)
+                else -> InstanceSlot.FloatingWall(rid.localDateTime)
+            }
+        }
+
+        /** 带时区的墙钟落成绝对时刻；时区无法严格确定时保留 TZID、墙钟与它绑定的声明（可能落在任何时刻）。 */
+        private fun atZone(tzid: String, wall: LocalDateTime): InstanceSlot = when (val binding = zones.bind(tzid)) {
+            is ResourceZoneResolver.ZoneBinding.Known -> InstanceSlot.Instant(wall.atZone(binding.zone).toInstant())
+            ResourceZoneResolver.ZoneBinding.Unknown -> InstanceSlot.Bound(tzid, wall, zones.declaration(tzid))
+        }
+    }
+}
+
+/** 槽位身份的三态结论。 */
+sealed interface SlotVerdict {
+    data object Same : SlotVerdict
+
+    data object Different : SlotVerdict
+
+    data object Unknown : SlotVerdict
+}
+
+/** 解析后的实际槽位；[Bound] 是时区无法严格确定时的占位（TZID + 墙钟 + 它绑定的声明）。 */
+internal sealed interface InstanceSlot {
+    data class CivilDate(val date: LocalDate) : InstanceSlot
+
+    data class Instant(val at: java.time.Instant) : InstanceSlot
+
+    data class FloatingWall(val wall: LocalDateTime) : InstanceSlot
+
+    data class Bound(val tzid: String, val wall: LocalDateTime, val declaration: String?) : InstanceSlot
+}

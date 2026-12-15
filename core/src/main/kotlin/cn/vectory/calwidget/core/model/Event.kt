@@ -37,8 +37,25 @@ data class Event(
     val createdAtMs: Long,
     val updatedAtMs: Long,
     val hasRdate: Boolean = false,
+    /** 远端快照（[conflictRemoteIcs]）来源的远端路径；旧版引擎写下的快照为 null。 */
+    val conflictRemoteHref: String? = null,
 ) {
     val isRecurringMaster: Boolean get() = rrule != null && recurrenceId == null
     val isDetachedException: Boolean get() = recurrenceId != null
     val isDirty: Boolean get() = syncStatus != SyncStatus.CLEAN
+
+    companion object {
+        /**
+         * 不对应任何行的占位事件：只供对一段原文做排期推演时充当组件引用的占位（如逐实例核对结束时刻），
+         * 不写入数据库，也不参与展示、提醒与同步。
+         */
+        internal val PLACEHOLDER = Event(
+            id = "", calendarId = "", uid = "", remoteHref = null, etag = null, icalendarData = "", summary = "", description = null,
+            location = null, isAllDay = false, startEpochMs = 0L, endEpochMs = 0L, allDayStartDate = null, allDayEndDateExcl = null,
+            timezoneId = null, isFloating = false, rrule = null, recurrenceId = null, reminderMinutes = null,
+            syncStatus = SyncStatus.CLEAN,
+            conflictRemoteIcs = null, conflictRemoteEtag = null, conflictRemoteDeleted = false, lastError = null, deletedAtMs = null,
+            createdAtMs = 0L, updatedAtMs = 0L,
+        )
+    }
 }
