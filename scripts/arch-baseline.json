@@ -1,0 +1,278 @@
+{
+  "_comment": "架构守卫棘轮基线，由 scripts/verify_arch_guard.py 读取。layer_order 为分层顺序（低 -> 高），只允许高层依赖低层；edges 是历史遗留的逆向边/环内边及其引用数上限；cycles 是历史遗留的强连通分量；app_graph / ignored_catch / run_catching 是逐文件的出现次数上限；run_catching_cancellation_guarded 是 :app 中重抛 CancellationException 的 runCatching 链的下限。只允许收紧：用 --write-baseline 在通过门禁的源码树上重新生成，禁止手工放宽。",
+  "layer_order": [
+    "core.model",
+    "core.ical.syntax",
+    "core.ical",
+    "core.ical.edit",
+    "core.series",
+    "core.domain",
+    "core.reminder",
+    "core.storage",
+    "core.read",
+    "core.dav",
+    "core.caldav",
+    "core.sync",
+    "app.data",
+    "app.di",
+    "app.reminder",
+    "app.widget",
+    "app.ui",
+    "app.root"
+  ],
+  "edges": [
+    {
+      "from": "app.data",
+      "to": "app.di",
+      "count": 1
+    },
+    {
+      "from": "app.di",
+      "to": "app.data",
+      "count": 8
+    },
+    {
+      "from": "app.reminder",
+      "to": "app.ui",
+      "count": 2
+    },
+    {
+      "from": "app.reminder",
+      "to": "app.widget",
+      "count": 3
+    },
+    {
+      "from": "app.root",
+      "to": "app.reminder",
+      "count": 1
+    },
+    {
+      "from": "app.root",
+      "to": "app.ui",
+      "count": 6
+    },
+    {
+      "from": "app.root",
+      "to": "app.widget",
+      "count": 2
+    },
+    {
+      "from": "app.ui",
+      "to": "app.reminder",
+      "count": 2
+    },
+    {
+      "from": "app.ui",
+      "to": "app.root",
+      "count": 1
+    },
+    {
+      "from": "app.ui",
+      "to": "app.widget",
+      "count": 1
+    },
+    {
+      "from": "app.widget",
+      "to": "app.root",
+      "count": 1
+    },
+    {
+      "from": "app.widget",
+      "to": "app.ui",
+      "count": 13
+    },
+    {
+      "from": "core.caldav",
+      "to": "core.model",
+      "count": 1
+    },
+    {
+      "from": "core.caldav",
+      "to": "core.sync",
+      "count": 1
+    },
+    {
+      "from": "core.domain",
+      "to": "core.model",
+      "count": 1
+    },
+    {
+      "from": "core.domain",
+      "to": "core.series",
+      "count": 20
+    },
+    {
+      "from": "core.domain",
+      "to": "core.storage",
+      "count": 5
+    },
+    {
+      "from": "core.ical",
+      "to": "core.model",
+      "count": 7
+    },
+    {
+      "from": "core.ical",
+      "to": "core.series",
+      "count": 13
+    },
+    {
+      "from": "core.model",
+      "to": "core.domain",
+      "count": 2
+    },
+    {
+      "from": "core.series",
+      "to": "core.ical",
+      "count": 26
+    },
+    {
+      "from": "core.series",
+      "to": "core.model",
+      "count": 4
+    },
+    {
+      "from": "core.storage",
+      "to": "core.caldav",
+      "count": 2
+    },
+    {
+      "from": "core.storage",
+      "to": "core.domain",
+      "count": 5
+    },
+    {
+      "from": "core.storage",
+      "to": "core.ical",
+      "count": 9
+    },
+    {
+      "from": "core.storage",
+      "to": "core.model",
+      "count": 37
+    },
+    {
+      "from": "core.storage",
+      "to": "core.series",
+      "count": 91
+    },
+    {
+      "from": "core.storage",
+      "to": "core.sync",
+      "count": 3
+    },
+    {
+      "from": "core.sync",
+      "to": "core.caldav",
+      "count": 14
+    },
+    {
+      "from": "core.sync",
+      "to": "core.ical",
+      "count": 4
+    },
+    {
+      "from": "core.sync",
+      "to": "core.model",
+      "count": 7
+    },
+    {
+      "from": "core.sync",
+      "to": "core.series",
+      "count": 3
+    },
+    {
+      "from": "core.sync",
+      "to": "core.storage",
+      "count": 6
+    }
+  ],
+  "cycles": [
+    [
+      "app.data",
+      "app.di"
+    ],
+    [
+      "app.reminder",
+      "app.root",
+      "app.ui",
+      "app.widget"
+    ],
+    [
+      "core.caldav",
+      "core.domain",
+      "core.ical",
+      "core.model",
+      "core.series",
+      "core.storage",
+      "core.sync"
+    ]
+  ],
+  "app_graph": {
+    "files": {
+      "app/src/main/kotlin/cn/vectory/calwidget/CalWidgetApplication.kt": 2,
+      "app/src/main/kotlin/cn/vectory/calwidget/MainActivity.kt": 2,
+      "app/src/main/kotlin/cn/vectory/calwidget/data/sync/HourlySyncWorker.kt": 2,
+      "app/src/main/kotlin/cn/vectory/calwidget/di/AppModule.kt": 2,
+      "app/src/main/kotlin/cn/vectory/calwidget/reminder/BootAndTimeReceiver.kt": 1,
+      "app/src/main/kotlin/cn/vectory/calwidget/reminder/ReminderReceiver.kt": 1,
+      "app/src/main/kotlin/cn/vectory/calwidget/reminder/ReminderScheduler.kt": 7,
+      "app/src/main/kotlin/cn/vectory/calwidget/ui/calendar/CalendarViewModel.kt": 2,
+      "app/src/main/kotlin/cn/vectory/calwidget/ui/detail/EventDetailViewModel.kt": 3,
+      "app/src/main/kotlin/cn/vectory/calwidget/ui/editor/FullEditorViewModel.kt": 4,
+      "app/src/main/kotlin/cn/vectory/calwidget/ui/quickcreate/QuickCreateHost.kt": 3,
+      "app/src/main/kotlin/cn/vectory/calwidget/ui/quickcreate/QuickCreateViewModel.kt": 2,
+      "app/src/main/kotlin/cn/vectory/calwidget/ui/settings/AccountSettingsViewModel.kt": 3,
+      "app/src/main/kotlin/cn/vectory/calwidget/ui/settings/CalendarManagementViewModel.kt": 2,
+      "app/src/main/kotlin/cn/vectory/calwidget/ui/settings/SyncSettingsViewModel.kt": 1,
+      "app/src/main/kotlin/cn/vectory/calwidget/widget/WidgetAgendaLoader.kt": 3
+    }
+  },
+  "ignored_catch": {
+    "core": {},
+    "app": {
+      "app/src/main/kotlin/cn/vectory/calwidget/data/sync/HourlySyncWorker.kt": 1,
+      "app/src/main/kotlin/cn/vectory/calwidget/di/AppGraph.kt": 3,
+      "app/src/main/kotlin/cn/vectory/calwidget/ui/calendar/AgendaJump.kt": 1,
+      "app/src/main/kotlin/cn/vectory/calwidget/ui/calendar/CalendarViewModel.kt": 1,
+      "app/src/main/kotlin/cn/vectory/calwidget/ui/detail/EventDetailViewModel.kt": 2,
+      "app/src/main/kotlin/cn/vectory/calwidget/ui/editor/FullEditorViewModel.kt": 1,
+      "app/src/main/kotlin/cn/vectory/calwidget/ui/quickcreate/QuickCreateViewModel.kt": 1,
+      "app/src/main/kotlin/cn/vectory/calwidget/ui/settings/AccountSettingsViewModel.kt": 1,
+      "app/src/main/kotlin/cn/vectory/calwidget/ui/settings/CalendarManagementViewModel.kt": 1,
+      "app/src/main/kotlin/cn/vectory/calwidget/ui/settings/SyncSettingsViewModel.kt": 1
+    }
+  },
+  "run_catching": {
+    "core": {
+      "core/src/main/kotlin/cn/vectory/calwidget/core/caldav/DavXml.kt": 7,
+      "core/src/main/kotlin/cn/vectory/calwidget/core/caldav/HrefNormalizer.kt": 1,
+      "core/src/main/kotlin/cn/vectory/calwidget/core/ical/DefaultIcsEditor.kt": 2,
+      "core/src/main/kotlin/cn/vectory/calwidget/core/ical/IcsSemantic.kt": 2,
+      "core/src/main/kotlin/cn/vectory/calwidget/core/ical/Rrule.kt": 1,
+      "core/src/main/kotlin/cn/vectory/calwidget/core/ical/RruleSummaryFormatter.kt": 1,
+      "core/src/main/kotlin/cn/vectory/calwidget/core/model/EventDraft.kt": 1,
+      "core/src/main/kotlin/cn/vectory/calwidget/core/series/BudgetGuard.kt": 2,
+      "core/src/main/kotlin/cn/vectory/calwidget/core/series/ComponentSpec.kt": 1
+    },
+    "app": {
+      "app/src/main/kotlin/cn/vectory/calwidget/MainActivity.kt": 1,
+      "app/src/main/kotlin/cn/vectory/calwidget/data/settings/SettingsRepository.kt": 1,
+      "app/src/main/kotlin/cn/vectory/calwidget/reminder/BootAndTimeReceiver.kt": 2,
+      "app/src/main/kotlin/cn/vectory/calwidget/reminder/ReminderDelivery.kt": 1,
+      "app/src/main/kotlin/cn/vectory/calwidget/reminder/ReminderScheduler.kt": 2,
+      "app/src/main/kotlin/cn/vectory/calwidget/ui/common/HyperOsPermissionCard.kt": 2,
+      "app/src/main/kotlin/cn/vectory/calwidget/ui/detail/EventDetailViewModel.kt": 2,
+      "app/src/main/kotlin/cn/vectory/calwidget/ui/editor/DraftHandoff.kt": 1,
+      "app/src/main/kotlin/cn/vectory/calwidget/ui/editor/FullEditorFormState.kt": 1,
+      "app/src/main/kotlin/cn/vectory/calwidget/ui/editor/FullEditorViewModel.kt": 4,
+      "app/src/main/kotlin/cn/vectory/calwidget/ui/quickcreate/QuickCreateViewModel.kt": 2,
+      "app/src/main/kotlin/cn/vectory/calwidget/widget/AgendaListService.kt": 1,
+      "app/src/main/kotlin/cn/vectory/calwidget/widget/WidgetAgendaLoader.kt": 3,
+      "app/src/main/kotlin/cn/vectory/calwidget/widget/WidgetReceivers.kt": 4
+    }
+  },
+  "run_catching_cancellation_guarded": {
+    "app": 1
+  }
+}
