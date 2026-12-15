@@ -2,6 +2,7 @@ package cn.vectory.calwidget.core.storage
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -13,6 +14,8 @@ class SchemaMigrationTest {
     private val expectedObjects = setOf(
         "accounts", "calendars", "events", "sync_outbox", "fired_reminders", "series_removal_guards", "sync_put_submissions",
         "idx_events_range", "idx_events_recurring", "idx_events_href", "idx_events_uid", "idx_outbox_due", "uniq_events_cal_href", "idx_events_rdate", "snoozes",
+        "sync_recreate_baselines",
+        "sync_shared_paths",
     )
 
     private fun objects(db: SqlDatabase): Set<String> =
@@ -46,13 +49,13 @@ class SchemaMigrationTest {
         JdbcSqlDatabase(":memory:").use { db ->
             assertEquals(0, db.userVersion())
             SchemaMigrator.migrate(db)
-            assertEquals(2, db.userVersion())
+            assertEquals(Schema.VERSION, db.userVersion())
             assertEquals(Schema.VERSION, db.userVersion())
             assertEquals(expectedObjects, objects(db))
             // 逐表列定义存在（抽样校验关键列）
             val eventCols = db.query("PRAGMA table_info(events)") { it.string(1) }
             assertTrue(eventCols.containsAll(listOf("conflict_remote_ics", "conflict_remote_deleted", "deleted_at_ms", "recurrence_id")))
-            assertEquals(28, eventCols.size)
+            assertEquals(29, eventCols.size)
             assertTrue("has_rdate" in eventCols)
             assertEquals(listOf("alarm_key", "calendar_id", "expected_at_s", "due_at_ms"),
                 db.query("PRAGMA table_info(snoozes)") { it.string(1) })
@@ -74,9 +77,9 @@ class SchemaMigrationTest {
                 db.transaction { tx -> tx.exec("INSERT INTO fired_reminders (reminder_key, fired_at_ms) VALUES ('k', 1)") }
             }
             JdbcSqlDatabase(file.absolutePath).use { db ->
-                assertEquals(2, db.userVersion())
+                assertEquals(Schema.VERSION, db.userVersion())
                 SchemaMigrator.migrate(db)
-                assertEquals(2, db.userVersion())
+                assertEquals(Schema.VERSION, db.userVersion())
                 assertEquals(expectedObjects, objects(db))
                 assertEquals(listOf("k"), db.query("SELECT reminder_key FROM fired_reminders") { it.string(0) })
             }
@@ -88,12 +91,12 @@ class SchemaMigrationTest {
     @Test
     fun userVersionAboveSupportedThrows() {
         JdbcSqlDatabase(":memory:").use { db ->
-            db.transaction { tx -> tx.exec("PRAGMA user_version = 3") }
+            db.transaction { tx -> tx.exec("PRAGMA user_version = ${Schema.VERSION + 1}") }
             try {
                 SchemaMigrator.migrate(db)
                 fail("expected IllegalStateException")
             } catch (e: IllegalStateException) {
-                assertEquals("数据库版本 3 高于应用支持的 2", e.message)
+                assertEquals("数据库版本 ${Schema.VERSION + 1} 高于应用支持的 ${Schema.VERSION}", e.message)
             }
         }
     }
@@ -130,7 +133,7 @@ class SchemaMigrationTest {
     @Test
     fun openInMemorySchemaHelperAppliesMigrations() {
         openInMemorySchema().use { db ->
-            assertEquals(2, db.userVersion())
+            assertEquals(Schema.VERSION, db.userVersion())
             assertEquals(expectedObjects, objects(db))
         }
     }
@@ -168,7 +171,7 @@ class SchemaMigrationTest {
             val file = folder.newFile("resume.db")
             JdbcSqlDatabase(file.absolutePath).use { db ->
                 seedV1(db)
-                val v2 = Schema.MIGRATIONS.last()
+                val v2 = Schema.MIGRATIONS.first { it.from == 1 }
                 val failing = Migration(1, 2) { tx ->
                     v2.apply(tx)
                     tx.exec("PRAGMA user_version = 2")
@@ -184,11 +187,79 @@ class SchemaMigrationTest {
                 assertFalse("idx_events_rdate" in objects(db))
                 assertEquals(listOf("folded"), db.query("SELECT event_id FROM sync_outbox") { it.string(0) })
                 SchemaMigrator.migrate(db)
-                assertEquals(2, db.userVersion())
+                assertEquals(Schema.VERSION, db.userVersion())
                 assertEquals(listOf(0L), db.query("SELECT has_rdate FROM events WHERE id = 'plain'") { it.long(0) })
             }
         } finally {
             folder.delete()
+        }
+    }
+
+    @Test
+    fun migration2To3AddsRecreateBaselinesWithCascade() {
+        JdbcSqlDatabase(":memory:").use { db ->
+            seedV1(db)
+            SchemaMigrator.migrate(db, Schema.MIGRATIONS.take(2))
+            assertEquals(2, db.userVersion())
+            assertFalse("sync_recreate_baselines" in objects(db))
+            SchemaMigrator.migrate(db)
+            assertEquals(Schema.VERSION, db.userVersion())
+            // 远端快照来源 href 追加在 events 末尾（行映射按下标读取），旧版引擎写下的快照一律为 NULL
+            val eventColumns = db.query("PRAGMA table_info(events)") { it.string(1) }
+            assertEquals("conflict_remote_href", eventColumns.last())
+            assertEquals("has_rdate", eventColumns[eventColumns.size - 2])
+            assertNull(db.query("SELECT conflict_remote_href FROM events LIMIT 1") { it.stringOrNull(0) }.single())
+            assertEquals(
+                listOf("event_id", "href", "icalendar_data"),
+                db.query("PRAGMA table_info(sync_recreate_baselines)") { it.string(1) },
+            )
+            assertEquals(
+                listOf("events->id/CASCADE"),
+                db.query("PRAGMA foreign_key_list(sync_recreate_baselines)") { it.string(2) + "->" + it.string(4) + "/" + it.string(6) },
+            )
+            db.transaction { tx ->
+                tx.exec("INSERT INTO sync_recreate_baselines VALUES ('plain', '/user/a/x.ics', 'BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n')")
+                // 同一行可有多份基线（按 href + 正文去重）：既往提交被更新一轮提交替换后逐份留存
+                tx.exec("INSERT OR IGNORE INTO sync_recreate_baselines VALUES ('plain', '/user/a/x.ics', 'BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n')")
+                assertEquals(1, tx.query("SELECT COUNT(*) FROM sync_recreate_baselines") { it.long(0) }.single())
+                tx.exec("INSERT OR IGNORE INTO sync_recreate_baselines VALUES ('plain', '/user/a/y.ics', 'BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n')")
+                tx.exec("INSERT OR IGNORE INTO sync_recreate_baselines VALUES ('plain', '/user/a/x.ics', 'BEGIN:VCALENDAR\r\nSUMMARY:b\r\nEND:VCALENDAR\r\n')")
+                assertEquals(
+                    listOf("/user/a/x.ics", "/user/a/y.ics", "/user/a/x.ics"),
+                    tx.query("SELECT href FROM sync_recreate_baselines ORDER BY rowid") { it.string(0) },
+                )
+                assertEquals(listOf("plain"), tx.query("SELECT DISTINCT event_id FROM sync_recreate_baselines") { it.string(0) })
+                tx.exec("DELETE FROM events WHERE id = 'plain'")
+                assertTrue(tx.query("SELECT event_id FROM sync_recreate_baselines") { it.string(0) }.isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun migration3To4AddsSharedPathsWithCascade() {
+        JdbcSqlDatabase(":memory:").use { db ->
+            seedV1(db)
+            SchemaMigrator.migrate(db, Schema.MIGRATIONS.take(3))
+            assertEquals(3, db.userVersion())
+            assertFalse("sync_shared_paths" in objects(db))
+            SchemaMigrator.migrate(db)
+            assertEquals(Schema.VERSION, db.userVersion())
+            // 服务器在同一规范路径上用多种等价写法各报一份资源的日历 + 路径：此后这些路径上的行只按字面路径匹配
+            assertEquals(
+                listOf("calendar_id", "path_key"),
+                db.query("PRAGMA table_info(sync_shared_paths)") { it.string(1) },
+            )
+            assertEquals(
+                listOf("calendars->id/CASCADE"),
+                db.query("PRAGMA foreign_key_list(sync_shared_paths)") { it.string(2) + "->" + it.string(4) + "/" + it.string(6) },
+            )
+            db.transaction { tx ->
+                tx.exec("INSERT OR IGNORE INTO sync_shared_paths VALUES ('" + CAL_A + "', '/user/a/review.ics')")
+                tx.exec("INSERT OR IGNORE INTO sync_shared_paths VALUES ('" + CAL_A + "', '/user/a/review.ics')")
+                assertEquals(1, tx.query("SELECT COUNT(*) FROM sync_shared_paths") { it.long(0) }.single())
+                tx.exec("DELETE FROM calendars WHERE id = '" + CAL_A + "'")
+                assertTrue(tx.query("SELECT calendar_id FROM sync_shared_paths") { it.string(0) }.isEmpty())
+            }
         }
     }
 

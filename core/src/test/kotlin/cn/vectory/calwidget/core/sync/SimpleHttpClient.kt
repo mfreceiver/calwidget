@@ -54,14 +54,14 @@ class SimpleHttpClient(
 
     override suspend fun put(url: String, body: String, contentType: String, ifMatchEtag: String?, ifNoneMatchAny: Boolean): DavResponse {
         val builder = build(url, "PUT", body.toRequestBody(contentType.toMediaType())).newBuilder()
-        ifMatchEtag?.let { EtagNormalizer.ifMatchHeader(it)?.let { h -> builder.header("If-Match", h) } }
+        ifMatchEtag?.let { builder.header("If-Match", checkNotNull(EtagNormalizer.ifMatchHeader(it)) { "弱 ETag 不能用于 If-Match" }) }
         if (ifNoneMatchAny) builder.header("If-None-Match", "*")
         return execute(builder.build(), follow = false)
     }
 
     override suspend fun delete(url: String, ifMatchEtag: String?): DavResponse {
         val builder = build(url, "DELETE", null).newBuilder()
-        ifMatchEtag?.let { EtagNormalizer.ifMatchHeader(it)?.let { h -> builder.header("If-Match", h) } }
+        ifMatchEtag?.let { builder.header("If-Match", checkNotNull(EtagNormalizer.ifMatchHeader(it)) { "弱 ETag 不能用于 If-Match" }) }
         return execute(builder.build(), follow = false)
     }
 

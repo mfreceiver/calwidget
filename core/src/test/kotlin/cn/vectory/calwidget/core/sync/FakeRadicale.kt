@@ -47,6 +47,9 @@ class FakeRadicale {
     /** PUT 成功时不返回 ETag，模拟必须 PROPFIND Depth 0 回查的服务器。 */
     var omitEtagOnPut = false
 
+    /** [true] 时 GET 的响应不带 `ETag`（客户端需改用 PROPFIND 回查）。 */
+    var omitEtagOnGet = false
+
     /** 是否在集合元数据里宣告 `sync-token`。 */
     var advertiseSyncToken = true
 
@@ -219,9 +222,9 @@ class FakeRadicale {
 
     private fun get(path: String): MockResponse {
         val res = resourceAt(path) ?: return if (calendars[path] != null) MockResponse().setResponseCode(200) else MockResponse().setResponseCode(404)
-        return MockResponse().setResponseCode(200)
-            .setHeader("ETag", "\"${res.etag}\"")
-            .setHeader("Content-Type", "text/calendar; charset=utf-8")
+        val response = MockResponse().setResponseCode(200)
+        if (!omitEtagOnGet) response.setHeader("ETag", "\"${res.etag}\"")
+        return response.setHeader("Content-Type", "text/calendar; charset=utf-8")
             .setBody(res.ics)
     }
 

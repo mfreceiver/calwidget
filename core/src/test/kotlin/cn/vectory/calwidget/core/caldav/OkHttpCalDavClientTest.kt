@@ -121,7 +121,8 @@ class OkHttpCalDavClientTest {
         server.enqueue(MockResponse().setResponseCode(204))
         server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", "/cal/real.ics"))
 
-        val response = runBlocking { client.delete(url("/cal/a.ics"), ifMatchEtag = "W/\"old\"") }
+        // 弱 ETag 不能用于 If-Match：重放只保留强标签（Round 28 起客户端对弱标签直接拒绝，见下方断言）
+        val response = runBlocking { client.delete(url("/cal/a.ics"), ifMatchEtag = "\"old\"") }
         assertEquals(204, response.code)
         val first = server.takeRequest(5, TimeUnit.SECONDS)!!
         val second = server.takeRequest(5, TimeUnit.SECONDS)!!
@@ -137,6 +138,13 @@ class OkHttpCalDavClientTest {
         }
         assertTrue(e.message!!.startsWith("DELETE 不允许跟随 HTTP 302"))
         assertEquals("DELETE", server.takeRequest(5, TimeUnit.SECONDS)!!.method)
+        assertEquals(3, server.requestCount)
+        // 传入弱 ETag 时宁可拒绝，也不退化成无条件 DELETE 或把弱标签升级成强标签（请求根本不发出）
+        val weak = assertThrows(IllegalArgumentException::class.java) {
+            runBlocking { client.delete(url("/cal/a.ics"), ifMatchEtag = "W/\"old\"") }
+        }
+        assertTrue(weak.message!!.contains("弱 ETag"))
+        assertNull(server.takeRequest(200, TimeUnit.MILLISECONDS))
         assertEquals(3, server.requestCount)
     }
 

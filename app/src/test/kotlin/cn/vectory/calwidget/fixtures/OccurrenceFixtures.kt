@@ -73,7 +73,7 @@ internal class OccurrenceStore : AutoCloseable {
     val fired = FiredReminderRepository(db)
     private var nextId = 0
     private var nextEtag = 0
-    private val events = EventRepository(db, DefaultIcsEditor(), ZoneOffset.UTC, ids = { "row-${++nextId}" })
+    val events = EventRepository(db, DefaultIcsEditor(), ZoneOffset.UTC, ids = { "row-${++nextId}" })
 
     init {
         AccountRepository(db).upsert(Account(Account.SINGLE_ACCOUNT_ID, "https://example.test", "user", null, null, null, 0L, 0L))

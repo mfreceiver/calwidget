@@ -148,4 +148,63 @@ class IcsSemanticTest {
         val changedException = withException.replace("DTSTART:20260106T100000Z", "DTSTART:20260106T120000Z")
         assertFalse(IcsSemantic.equal(withException, changedException, "abc@calwidget"))
     }
+
+    // ---------------------------------------------------------------------------------------------
+    // 整份比较的保守性：只有已确认等价的表示才归一化，其余差异一律判不同（删除授权依赖于此）
+    // ---------------------------------------------------------------------------------------------
+
+    @Test
+    fun `DTEND 上的扩展参数参与比较`() {
+        val annotated = base.replace("DTEND:20260105T110000Z", "DTEND;X-BACKUP-ANNOTATION=1:20260105T110000Z")
+        assertFalse(IcsSemantic.equal(base, annotated, "abc@calwidget"))
+        assertFalse(IcsSemantic.equal(annotated, base, "abc@calwidget"))
+        // 属性顺序与未消费参数的书写顺序不影响相等
+        assertTrue(
+            IcsSemantic.equal(
+                base.replace("DTEND:20260105T110000Z", "DTEND;X-B=2;X-A=1:20260105T110000Z"),
+                base.replace("DTEND:20260105T110000Z", "DTEND;X-A=1;X-B=2:20260105T110000Z"),
+                "abc@calwidget",
+            ),
+        )
+    }
+
+    @Test
+    fun `文本值的尾随空白参与比较`() {
+        val trailing = base.replace("DESCRIPTION:第一行\\n第二行", "DESCRIPTION:第一行\\n第二行 ")
+        assertFalse(IcsSemantic.equal(base, trailing, "abc@calwidget"))
+        assertFalse(IcsSemantic.equal(trailing, base, "abc@calwidget"))
+    }
+
+    @Test
+    fun `带逗号的引号参数值与两个参数值不等`() {
+        val quoted = base.replace("DTSTART:20260105T100000Z", "DTSTART;X-ATT=\"Alice, Bob\":20260105T100000Z")
+        val split = base.replace("DTSTART:20260105T100000Z", "DTSTART;X-ATT=Alice,Bob:20260105T100000Z")
+        assertFalse(IcsSemantic.equal(quoted, split, "abc@calwidget"))
+        // 仅引号有无的差异（不含特殊字符的值）是等价书写
+        assertTrue(IcsSemantic.equal(base.replace("DTSTART:20260105T100000Z", "DTSTART;X-ATT=\"Alice\":20260105T100000Z"), base.replace("DTSTART:20260105T100000Z", "DTSTART;X-ATT=Alice:20260105T100000Z"), "abc@calwidget"))
+        assertFalse(IcsSemantic.equal(quoted, base.replace("DTSTART:20260105T100000Z", "DTSTART;X-ATT=\"Alice,  Bob\":20260105T100000Z"), "abc@calwidget"))
+    }
+
+    @Test
+    fun `时间属性的 TZID 参数不丢失`() {
+        val zoned = base.replace("DTSTART:20260105T100000Z", "DTSTART;TZID=Asia/Shanghai:20260105T180000")
+        val zonedOtherTz = base.replace("DTSTART:20260105T100000Z", "DTSTART;TZID=Asia/Tokyo:20260105T190000")
+        assertFalse(IcsSemantic.equal(zoned, zonedOtherTz, "abc@calwidget"))
+        assertFalse(IcsSemantic.equal(zoned, base, "abc@calwidget"))
+        assertTrue(IcsSemantic.equal(zoned, zoned.replace("\r\n", "\n"), "abc@calwidget"))
+    }
+
+    @Test
+    fun `RELATED LANGUAGE FMTTYPE 参数值忽略大小写`() {
+        val related = base.replace("TRIGGER:-PT15M", "TRIGGER;RELATED=END:-PT15M")
+        assertTrue(IcsSemantic.equal(related, base.replace("TRIGGER:-PT15M", "TRIGGER;related=end:-PT15M"), "abc@calwidget"))
+        assertFalse(IcsSemantic.equal(related, base, "abc@calwidget"))
+        val desc = base.replace("DESCRIPTION:提醒", "DESCRIPTION;LANGUAGE=zh-CN:提醒")
+        assertTrue(IcsSemantic.equal(desc, base.replace("DESCRIPTION:提醒", "DESCRIPTION;language=ZH-cn:提醒"), "abc@calwidget"))
+        val attach = base.replace("DESCRIPTION:提醒", "DESCRIPTION:提醒\r\nATTACH;FMTTYPE=text/plain:notes.txt")
+        assertTrue(IcsSemantic.equal(attach, base.replace("DESCRIPTION:提醒", "DESCRIPTION:提醒\r\nATTACH;fmttype=TEXT/Plain:notes.txt"), "abc@calwidget"))
+        // URI 类参数（DIR）与未知参数的值保留大小写
+        val attendee = base.replace("DESCRIPTION:提醒", "DESCRIPTION:提醒\r\nATTENDEE;DIR=\"/People/Alice\":mailto:alice@example.com")
+        assertFalse(IcsSemantic.equal(attendee, base.replace("DESCRIPTION:提醒", "DESCRIPTION:提醒\r\nATTENDEE;DIR=\"/People/alice\":mailto:alice@example.com"), "abc@calwidget"))
+    }
 }

@@ -277,8 +277,9 @@ class DefaultSyncEngineTest {
     // ----------------------------------------------------------------------------------------- 场景 ③
 
     @Test
-    fun `PUT 无 ETag 时 PROPFIND 回查`() {
+    fun `PUT 无 ETag 时回查补全 ETag`() {
         runBlocking {
+            // PUT 不带 ETag：先 GET 一次（同一条响应里的正文与标签成对），正文仍是提交的那份才采信这条响应自带的 ETag
             fake.omitEtagOnPut = true
             val work = seedCalendar("work", "/user/work/", "工作")
             val created = events.create(work.id, draft("回查"))
@@ -288,11 +289,27 @@ class DefaultSyncEngineTest {
 
             assertEquals(1, report.pushed)
             val href = "/user/work/${created.uid}.ics"
-            assertTrue(fake.requests("PROPFIND").any { it.path == href && it.getHeader("Depth") == "0" })
+            assertTrue(fake.requests("GET").any { it.path == href })
+            assertTrue(fake.requests("PROPFIND").none { it.path == href && it.getHeader("Depth") == "0" })
             val stored = events.get(created.id)!!
             assertEquals(SyncStatus.CLEAN, stored.syncStatus)
             assertEquals(fake.resource("/user/work/", "${created.uid}.ics")!!.etag, stored.etag)
             assertEquals(href, stored.remoteHref)
+
+            // GET 也不带 ETag：再 PROPFIND Depth 0，同一条成功响应里的 getetag 与 calendar-data 成对采信
+            fake.omitEtagOnGet = true
+            val second = events.create(work.id, draft("回查二"))
+            fake.clearLog()
+            val report2 = sync()
+            assertEquals(1, report2.pushed)
+            val href2 = "/user/work/${second.uid}.ics"
+            assertTrue(fake.requests("PROPFIND").any { it.path == href2 && it.getHeader("Depth") == "0" })
+            val stored2 = events.get(second.id)!!
+            assertEquals(SyncStatus.CLEAN, stored2.syncStatus)
+            assertEquals(fake.resource("/user/work/", "${second.uid}.ics")!!.etag, stored2.etag)
+            assertEquals(href2, stored2.remoteHref)
+            fake.omitEtagOnGet = false
+            fake.omitEtagOnPut = false
         }
     }
 

@@ -656,6 +656,97 @@ class DefaultIcsEditorTest : IcsTestBase() {
         assertEquals(listOf("20260108T090000", "20260115T090000"), editor.parse(twice).events.single().exdates.map { it.raw })
     }
 
+    @Test
+    fun addExdateDedupIgnoresTheCaseOfUtcDesignator() {
+        // RFC 5545 DATE-TIME 的 T / Z 字母大小写等价：既有行写成小写 z / t 时同值成员视为已存在，不得再追加。
+        val input = recurring("DTSTART:20260101T010000Z", "DTEND:20260101T020000Z", "EXDATE:20260108T010000z")
+        assertEquals(input, editor.addExdate(input, "r", jan8, berlin))
+        assertEquals(listOf("EXDATE:20260108T010000z"), logical(input).filter { it.startsWith("EXDATE") })
+        val multi = recurring("DTSTART:20260101T010000Z", "EXDATE:20260115T010000Z,20260108t010000z")
+        assertEquals(multi, editor.addExdate(multi, "r", jan8, berlin))
+        assertEquals("SEQUENCE:0", line(multi, "SEQUENCE"))
+        // 值不同仍然要合并；既有小写成员原文保留
+        val merged = editor.addExdate(multi, "r", Instant.parse("2026-01-22T01:00:00Z"), berlin)
+        assertEquals(listOf("EXDATE:20260115T010000Z,20260108t010000z,20260122T010000Z"), logical(merged).filter { it.startsWith("EXDATE") })
+    }
+
+    @Test
+    fun addExdateNeverAppendsToACorruptExdateLine() {
+        // 首个成员非法的坏行（被截断的时间）整体不参与合并：新排除日期单独成行，坏行原文一字不改。
+        val corrupt = "EXDATE:20260108T0900,20260115T090000"
+        val input = recurring("DTSTART:20260101T010000Z", "DTEND:20260101T020000Z", corrupt)
+        val out = editor.addExdate(input, "r", jan8, berlin)
+        val exdates = logical(out).filter { it.startsWith("EXDATE") }
+        assertEquals(setOf(corrupt, "EXDATE:20260108T010000Z"), exdates.toSet())
+        assertFalse(exdates.any { it.startsWith("$corrupt,") })
+        // 非法成员排在中间同样整行拒绝；合法的同类成员也不会被当成合并目标
+        val middle = "EXDATE:20260115T090000,20260116T0900,20260122T090000"
+        val out2 = editor.addExdate(recurring("DTSTART:20260101T010000Z", middle), "r", jan8, berlin)
+        assertEquals(setOf(middle, "EXDATE:20260108T010000Z"), logical(out2).filter { it.startsWith("EXDATE") }.toSet())
+        // 同一坏行重复调用仍然只新建一行（新行自身参与去重）
+        assertEquals(out, editor.addExdate(out, "r", jan8, berlin))
+    }
+
+    @Test
+    fun addExdateNeverMergesIntoALineWhoseParamsContradictItsValues() {
+        // 行参数与成员值类型自相矛盾的坏行（RFC 5545：TZID 不得修饰 UTC 值；IcsDateTime 解析时会丢掉这个 TZID）：
+        // 不能因为它读起来像 UTC 就当成合并目标，否则新值会被按 TZID 解释而删错实例。坏行原文一字不改，新值单独成行。
+        val contradictory = "EXDATE;TZID=Asia/Shanghai:20260115T010000Z"
+        val input = recurring("DTSTART:20260101T010000Z", "DTEND:20260101T020000Z", contradictory)
+        val out = editor.addExdate(input, "r", jan8, berlin)
+        val exdates = logical(out).filter { it.startsWith("EXDATE") }
+        assertEquals(setOf(contradictory, "EXDATE:20260108T010000Z"), exdates.toSet())
+        assertFalse(exdates.any { it.startsWith("$contradictory,") })
+        // 重复调用仍然只新建一行（新行自身参与去重）
+        assertEquals(out, editor.addExdate(out, "r", jan8, berlin))
+        // 后续 UTC 排除日期只合并进干净的新行，坏行继续不动
+        val twice = editor.addExdate(out, "r", Instant.parse("2026-01-22T01:00:00Z"), berlin)
+        assertEquals(setOf(contradictory, "EXDATE:20260108T010000Z,20260122T010000Z"), logical(twice).filter { it.startsWith("EXDATE") }.toSet())
+        // TZID 修饰 DATE 值同样不合法：全天系列的新 DATE 值不会追加到它后面
+        val dateWithTzid = "EXDATE;TZID=Asia/Shanghai:20260115"
+        val dateOut = editor.addExdate(recurring("DTSTART;VALUE=DATE:20260101", dateWithTzid), "r", jan8, shanghai)
+        assertEquals(setOf(dateWithTzid, "EXDATE;VALUE=DATE:20260108"), logical(dateOut).filter { it.startsWith("EXDATE") }.toSet())
+        // VALUE 参数与实际写法不符（DATE-TIME 却写成日期）本身就是非法成员，同样整行拒绝
+        val mislabeled = "EXDATE;VALUE=DATE-TIME:20260115"
+        val mislabeledOut = editor.addExdate(recurring("DTSTART:20260101T010000Z", mislabeled), "r", jan8, berlin)
+        assertEquals(setOf(mislabeled, "EXDATE:20260108T010000Z"), logical(mislabeledOut).filter { it.startsWith("EXDATE") }.toSet())
+    }
+
+    @Test
+    fun addExdateKeepsCustomTzidsCaseSensitive() {
+        // 自定义 VTIMEZONE 的 TZID 按原文区分大小写绑定（Fixture/Shift ≠ fixture/shift）：
+        // 归一化合并会让新值被另一个时区解释，必须分别成行。
+        val input = ics(
+            "BEGIN:VCALENDAR",
+            "BEGIN:VTIMEZONE", "TZID:Fixture/Shift", "BEGIN:STANDARD", "DTSTART:19700101T000000", "TZOFFSETFROM:+0800", "TZOFFSETTO:+0800", "TZNAME:FIX", "END:STANDARD", "END:VTIMEZONE",
+            "BEGIN:VTIMEZONE", "TZID:fixture/shift", "BEGIN:STANDARD", "DTSTART:19700101T000000", "TZOFFSETFROM:+0900", "TZOFFSETTO:+0900", "TZNAME:fix", "END:STANDARD", "END:VTIMEZONE",
+            "BEGIN:VEVENT", "UID:r", "DTSTAMP:20251201T000000Z", "SEQUENCE:0",
+            "DTSTART;TZID=Fixture/Shift:20260101T090000", "DTEND;TZID=Fixture/Shift:20260101T100000", "RRULE:FREQ=WEEKLY;BYDAY=TH",
+            "EXDATE;TZID=fixture/shift:20260115T090000", "SUMMARY:r", "END:VEVENT", "END:VCALENDAR",
+        )
+        val out = editor.addExdate(input, "r", jan8, berlin)
+        assertEquals(
+            setOf("EXDATE;TZID=fixture/shift:20260115T090000", "EXDATE;TZID=Fixture/Shift:20260108T090000"),
+            logical(out).filter { it.startsWith("EXDATE") }.toSet(),
+        )
+        assertEquals(out, editor.addExdate(out, "r", jan8, berlin))
+        // 同一自定义时区的后续排除日期合并进 Fixture/Shift 行，不碰小写行
+        val twice = editor.addExdate(out, "r", jan15, berlin)
+        assertEquals(
+            setOf("EXDATE;TZID=fixture/shift:20260115T090000", "EXDATE;TZID=Fixture/Shift:20260108T090000,20260115T090000"),
+            logical(twice).filter { it.startsWith("EXDATE") }.toSet(),
+        )
+        // 能被 resolveKnown 解析的 TZID（如 Windows 旧名，不区分大小写）仍归一化合并：小写旧名行与原写法新值合并
+        val legacy = editor.addExdate(recurring("DTSTART;TZID=China Standard Time:20260101T090000", "EXDATE;TZID=china standard time:20260115T090000"), "r", jan8, shanghai)
+        assertEquals(listOf("EXDATE;TZID=china standard time:20260115T090000,20260108T090000"), logical(legacy).filter { it.startsWith("EXDATE") })
+        // resolveKnown 解析不出来的写法（如小写 IANA 名）与自定义 TZID 一样按原文绑定，不得跨写法合并
+        val lowerIana = editor.addExdate(recurring("DTSTART;TZID=Asia/Shanghai:20260101T090000", "EXDATE;TZID=asia/shanghai:20260115T090000"), "r", jan8, shanghai)
+        assertEquals(
+            setOf("EXDATE;TZID=asia/shanghai:20260115T090000", "EXDATE;TZID=Asia/Shanghai:20260108T090000"),
+            logical(lowerIana).filter { it.startsWith("EXDATE") }.toSet(),
+        )
+    }
+
     // ------------------------------------------------------------------ replaceDisplayAlarms
 
     @Test
@@ -673,6 +764,97 @@ class DefaultIcsEditorTest : IcsTestBase() {
         val cleared = editor.replaceDisplayAlarms(input, "e1", emptyList(), allDay = false, now = now, systemZone = shanghai)
         assertFalse(logical(cleared).contains("ACTION:DISPLAY"))
         assertEquals(1, IcsDocument.parse(cleared).findComponents("VEVENT").single().children.size)
+    }
+
+    // ------------------------------------------------------------------ preserveOriginalAlarms
+
+    /** 第二条 DISPLAY 提醒里一条被物理折行的未受管属性行（`X-LONG-ALARM-NOTE:` + 58 个 b / 续行 10 个 b）。 */
+    private val foldedAlarmNote1 = "X-LONG-ALARM-NOTE:" + "b".repeat(58)
+    private val foldedAlarmNote2 = " " + "b".repeat(10)
+
+    /** 双 `-PT15M` DISPLAY 提醒（带 UID / X-WR-ALARMUID / ACKNOWLEDGED / X-APPLE-DEFAULT-ALARM 等客户端私有属性）+ 一条 AUDIO 提醒。 */
+    private fun doubleAlarmIcs(): String = ics(
+        "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Example//Test//ZH", "CALSCALE:GREGORIAN", "METHOD:PUBLISH",
+        "BEGIN:VEVENT", "UID:e1", "CREATED:20251201T000000Z", "DTSTAMP:20251201T000000Z", "LAST-MODIFIED:20251201T000000Z",
+        "DTSTART;TZID=Asia/Shanghai:20260101T090000", "DTEND;TZID=Asia/Shanghai:20260101T100000", "SUMMARY:旧标题", "DESCRIPTION:旧描述",
+        *audioValarm.toTypedArray(),
+        "BEGIN:VALARM", "UID:alarm-a", "X-WR-ALARMUID:alarm-a", "ACKNOWLEDGED:20251220T010000Z", "X-APPLE-DEFAULT-ALARM:TRUE",
+        "ACTION:DISPLAY", "DESCRIPTION:旧标题", "TRIGGER:-PT15M", "END:VALARM",
+        "BEGIN:VALARM", "ACTION:DISPLAY", "DESCRIPTION:旧标题", "TRIGGER:-PT15M", "X-WR-ALARMUID:alarm-b",
+        foldedAlarmNote1, foldedAlarmNote2, "END:VALARM",
+        "END:VEVENT", "END:VCALENDAR",
+    )
+
+    @Test
+    fun updateWithPreserveOriginalAlarmsKeepsEveryValarmByteForByte() {
+        val input = doubleAlarmIcs()
+        assertEquals(3, IcsDocument.parse(input).findComponents("VEVENT").single().children.size)
+        // 草稿同时改了时间、重复规则、描述与地点，并带一条不同的提醒（提醒在「保持原提醒」下被忽略）
+        val draft = timedDraft(
+            input, "e1", summary = "新标题", description = "新描述", location = "新地点", shift = Duration.ofHours(1),
+            reminders = listOf(ReminderSpec.BeforeStart(60)), recurrence = RruleEdit.Preset(RecurrencePreset(Freq.DAILY)),
+        ).copy(preserveOriginalAlarms = true)
+        val out = editor.update(input, "e1", draft, now, shanghai)
+
+        // AUDIO + 两条同刻 -PT15M DISPLAY：顺序、块内每一行（含私有属性与旧 DESCRIPTION）逐字节不变
+        val inputAlarms = (0..2).map { component(input, "VALARM", it) }
+        assertEquals(inputAlarms, (0..2).map { component(out, "VALARM", it) })
+        assertEquals(listOf("VALARM", "VALARM", "VALARM"), IcsDocument.parse(out).findComponents("VEVENT").single().children.map { it.name })
+        val alarms = editor.parse(out).mainEvent("e1")!!.alarms
+        assertEquals(listOf("AUDIO", "DISPLAY", "DISPLAY"), alarms.map { it.action })
+        val minus15 = AlarmTrigger.Relative(Duration.ofMinutes(-15), relatedStart = true)
+        assertEquals(listOf(AlarmTrigger.Relative(Duration.ofMinutes(-30), relatedStart = true), minus15, minus15), alarms.map { it.trigger })
+        assertEquals(2, alarms.count { it.isDisplay && it.description == "旧标题" })
+        assertEquals(listOf("TRIGGER:-PT15M", "TRIGGER:-PT15M"), logical(out).filter { it == "TRIGGER:-PT15M" })
+        // 未受管的 VALARM 行（UID / X-WR-ALARMUID / ACKNOWLEDGED / X-APPLE-DEFAULT-ALARM）各保留一份，未修改行的物理折行形态不变
+        listOf("UID:alarm-a", "X-WR-ALARMUID:alarm-a", "ACKNOWLEDGED:20251220T010000Z", "X-APPLE-DEFAULT-ALARM:TRUE", "X-WR-ALARMUID:alarm-b")
+            .forEach { expected -> assertEquals(expected, 1, logical(out).count { line -> line == expected }) }
+        assertTrue(out.contains("\r\n$foldedAlarmNote1\r\n$foldedAlarmNote2\r\n"))
+        assertEquals(15, editor.index(out, "e1", shanghai).reminderMinutes) // 索引取两条中最早的一条
+
+        // 非 VALARM 字段仍按规范外科更新（applyTiming / applyRrule 不触碰 VALARM 子组件），修订戳推进
+        val vevent = IcsDocument.parse(out).findComponents("VEVENT").single()
+        assertEquals(listOf("SUMMARY:新标题"), vevent.props("SUMMARY").map { it.raw })
+        assertEquals(listOf("DESCRIPTION:新描述"), vevent.props("DESCRIPTION").map { it.raw })
+        assertEquals(listOf("LOCATION:新地点"), vevent.props("LOCATION").map { it.raw })
+        assertEquals(listOf("DTSTART;TZID=Asia/Shanghai:20260101T100000"), logical(out).filter { it.startsWith("DTSTART;TZID") })
+        assertEquals(listOf("DTEND;TZID=Asia/Shanghai:20260101T110000"), logical(out).filter { it.startsWith("DTEND") })
+        assertEquals(listOf("RRULE:FREQ=DAILY"), logical(out).filter { it.startsWith("RRULE") })
+        assertEquals("DTSTAMP:20260201T000000Z", line(out, "DTSTAMP"))
+        assertEquals("LAST-MODIFIED:20260201T000000Z", line(out, "LAST-MODIFIED"))
+        assertEquals("SEQUENCE:1", line(out, "SEQUENCE"))
+        assertEquals(component(input, "VCALENDAR").substringBefore("BEGIN:VEVENT"), component(out, "VCALENDAR").substringBefore("BEGIN:VEVENT"))
+
+        // 缺省 / 显式 false：DISPLAY 提醒按草稿整体替换（私有属性与折行随旧块一起消失），AUDIO 仍逐字节保留
+        val replaced = editor.update(input, "e1", draft.copy(preserveOriginalAlarms = false), now, shanghai)
+        assertEquals(inputAlarms[0], component(replaced, "VALARM", 0))
+        assertEquals(ics("BEGIN:VALARM", "ACTION:DISPLAY", "DESCRIPTION:新标题", "TRIGGER:-PT1H", "END:VALARM"), component(replaced, "VALARM", 1))
+        assertEquals(listOf("VALARM", "VALARM"), IcsDocument.parse(replaced).findComponents("VEVENT").single().children.map { it.name })
+        val replacedLines = logical(replaced)
+        assertFalse(replacedLines.any { it.startsWith("X-WR-ALARMUID") || it.startsWith("ACKNOWLEDGED") || it.startsWith("X-APPLE-DEFAULT-ALARM") || it.startsWith("UID:alarm-") })
+        assertFalse(replacedLines.contains("TRIGGER:-PT15M"))
+        assertFalse(replaced.contains(foldedAlarmNote2))
+        assertEquals(60, editor.index(replaced, "e1", shanghai).reminderMinutes)
+    }
+
+    @Test
+    fun updateWithPreserveOriginalAlarmsSurvivesAllDayConversionAndKeepsEmptyAlarmList() {
+        val input = doubleAlarmIcs()
+        // 定时 → 全天：DTSTART/DTEND 改写，VALARM 一律不动
+        val toAllDay = editor.update(
+            input, "e1", EventDraft("全天标题", EventTiming.AllDay(LocalDate.of(2026, 1, 3), LocalDate.of(2026, 1, 5)), preserveOriginalAlarms = true), now, shanghai,
+        )
+        val allDayEvent = logical(component(toAllDay, "VEVENT"))
+        assertEquals(listOf("DTSTART;VALUE=DATE:20260103"), allDayEvent.filter { it.startsWith("DTSTART") })
+        assertEquals(listOf("DTEND;VALUE=DATE:20260105"), allDayEvent.filter { it.startsWith("DTEND") })
+        assertEquals((0..2).map { component(input, "VALARM", it) }, (0..2).map { component(toAllDay, "VALARM", it) })
+        assertEquals(3, editor.parse(toAllDay).mainEvent("e1")!!.alarms.size)
+
+        // 原本没有 VALARM：保持「无提醒」，不会因草稿 reminders 而新增
+        val bare = ics("BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:e1", "DTSTART;TZID=Asia/Shanghai:20260101T090000", "DTEND;TZID=Asia/Shanghai:20260101T100000", "SUMMARY:旧标题", "END:VEVENT", "END:VCALENDAR")
+        val stillBare = editor.update(bare, "e1", timedDraft(bare, "e1", summary = "新标题", reminders = listOf(ReminderSpec.BeforeStart(15))).copy(preserveOriginalAlarms = true), now, shanghai)
+        assertFalse(logical(stillBare).any { it.startsWith("BEGIN:VALARM") || it.startsWith("TRIGGER") })
+        assertEquals("SUMMARY:新标题", line(stillBare, "SUMMARY"))
     }
 }
 
