@@ -15,7 +15,19 @@ import org.xml.sax.InputSource
  * - 对畸形 XML 绝不抛异常：整体不可解析时返回空结果，可解析的 `response` 尽量保留；
  * - 所有文本均去除首尾空白；`href` 的 URL 解码由调用方交给 [HrefNormalizer] 处理。
  */
-data class DavPropstat(val status: Int, val props: Map<String, DavProp>)
+/**
+ * 一个 `D:propstat`。
+ * @property status `D:status` 的状态码；没有 status 元素时按 200（RFC 4918 要求必有，个别服务端省略，见 [statusDeclared]），有但无法识别的按 0（永不为 2xx）
+ * @property statusDeclared 服务端是否写出了 `D:status` 行。省略时 [status] 仍按 200 参与 REPORT 的宽松读取，
+ *   但严格配对（[DavResponseElement.strictPropText]）不采信：一条没有明示成功的 propstat 证明不了其中的属性就是服务器对这次请求给出的值
+ * @property duplicated 同一个 prop 里出现多次的属性键（小写 local name，不分命名空间）：重复的属性无法确定哪一个有效，严格配对一律拒绝
+ */
+data class DavPropstat(
+    val status: Int,
+    val props: Map<String, DavProp>,
+    val statusDeclared: Boolean = true,
+    val duplicated: Set<String> = emptySet(),
+)
 
 /**
  * `D:multistatus` 中的一个 `D:response`。
@@ -26,11 +38,52 @@ data class DavResponseElement(
     /** 资源整体状态码（`D:status`，如 sync-collection 中被删除条目的 404）；缺失时为 null。 */
     val status: Int?,
     val propstats: List<DavPropstat>,
+    /**
+     * 资源级 `D:status` 元素存在但无法解析（畸形状态行）：它既不是成功也不是失败，
+     * 不得当作「没有资源级状态」放行——配对、存在性判断一律按无效响应处理。
+     */
+    val statusMalformed: Boolean = false,
 ) {
+    /**
+     * 资源整体未被报告为失败（没有资源级状态，或状态为 2xx），却没有任何成功的 propstat
+     * （如只有占位 `getetag` 的 propstat 报 404）：既不证明成员存在，也不是成员级 404。
+     */
+    val propsFailed: Boolean
+        get() = (status == null || status in 200..299) && propstats.none { it.status in 200..299 }
+
     /** 键为小写 local name；同名属性以首个非空者为准。 */
     val props: Map<String, DavProp> = mergeDavProps(propstats)
 
     fun prop(name: String): DavProp? = props[name.lowercase()]
+
+    /**
+     * 成功 propstat 中属性 [name] 的**唯一**非空文本：属性缺失，或多个成功 propstat 对同一属性给出不同文本（冲突）时为 null。
+     * 标签 ↔ 正文的配对只接受这样的属性；[props] 的合并结果（首个非空者为准）会掩盖冲突，不能用于配对。
+     */
+    fun uniquePropText(name: String): String? =
+        propstats.filter { it.status in 200..299 }.mapNotNull { it.props[name.lowercase()]?.text() }.distinct().singleOrNull()
+
+    /**
+     * 标签 ↔ 正文**严格**配对用的属性文本（`PROPFIND Depth 0` 取证，值将被用作条件写入的校验值或落到本行上）。
+     * 与 [uniquePropText] 的区别在于每一处歧义都按「取不到」处理，而不是取一个看起来合理的值：
+     * - 只认显式写出 `D:status` 且为 2xx 的 propstat（[DavPropstat.statusDeclared]）；
+     * - 属性的命名空间必须恰为 [namespace]（`DAV:` 的 `getetag`、CalDAV 的 `calendar-data`）：别的命名空间里同 local name 的属性不是它，
+     *   也不能当成「缺失」后被别的 propstat 里的同名属性补上；
+     * - 同一 propstat 内重复出现的属性（[DavPropstat.duplicated]）无法确定哪一个有效；
+     * - 多个成功 propstat 给出不同文本（冲突）时同样为 null。
+     */
+    fun strictPropText(namespace: String, name: String): String? {
+        val key = name.lowercase()
+        val texts = ArrayList<String>()
+        for (propstat in propstats) {
+            if (propstat.status !in 200..299) continue
+            if (!propstat.statusDeclared || key in propstat.duplicated) return null
+            val prop = propstat.props[key] ?: continue
+            if (prop.namespace != namespace) return null
+            prop.text()?.let(texts::add)
+        }
+        return texts.distinct().singleOrNull()
+    }
 }
 
 class DavMultistatus(
@@ -123,22 +176,34 @@ object DavXml {
     private fun parseResponse(element: Element): DavResponseElement? {
         val href = element.firstChild(null, "href")?.let(::davTextOf)?.trim().orEmpty()
         if (href.isEmpty()) return null
-        val status = element.firstChild(NS_DAV, "status")?.let(::davTextOf)?.let(::statusFromLine)
+        val statusLine = element.firstChild(NS_DAV, "status")?.let(::davTextOf)?.trim()
+        val status = statusFromLine(statusLine)
         val propstats = element.children().filter { it.davMatches(null, "propstat") }.mapNotNull(::parsePropstat)
-        return DavResponseElement(href, status, propstats)
+        // 状态行存在却无法识别：显式标记为畸形，调用方不得把它当作「没有资源级状态」
+        return DavResponseElement(href, status, propstats, statusMalformed = status == null && !statusLine.isNullOrBlank())
     }
 
     private fun parsePropstat(element: Element): DavPropstat? {
-        val status = element.firstChild(NS_DAV, "status")?.let(::davTextOf)?.let(::statusFromLine) ?: 200
+        val statusLine = element.firstChild(NS_DAV, "status")?.let(::davTextOf)?.trim()
+        // 没有 status 元素的 propstat 按 200（RFC 4918 要求必有，个别服务端省略；严格配对不采信，见 [DavPropstat.statusDeclared]）；
+        // 有但无法识别的按 0（永不为 2xx）：其中的属性不参与合并，也不参与配对
+        val declared = !statusLine.isNullOrBlank()
+        val status = statusFromLine(statusLine) ?: if (declared) 0 else 200
         val prop = element.firstChild(null, "prop") ?: return null
         val props = LinkedHashMap<String, DavProp>()
+        val duplicated = HashSet<String>()
         for (child in prop.children()) {
             val key = child.davLocalName().lowercase()
             val candidate = DavProp(child)
             val existing = props[key]
-            if (existing == null || (existing.isEmpty && !candidate.isEmpty)) props[key] = candidate
+            if (existing == null) {
+                props[key] = candidate
+            } else {
+                duplicated += key
+                if (existing.isEmpty && !candidate.isEmpty) props[key] = candidate
+            }
         }
-        return DavPropstat(status, props)
+        return DavPropstat(status, props, statusDeclared = declared, duplicated = duplicated)
     }
 
     /** 先按命名空间感知解析；失败（如前缀未声明）再退化为非命名空间解析；仍失败返回 null。 */

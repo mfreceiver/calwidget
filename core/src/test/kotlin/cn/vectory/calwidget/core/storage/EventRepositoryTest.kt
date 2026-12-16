@@ -1345,7 +1345,7 @@ class EventRepositoryTest {
         assertEquals(URL_A + "series-ex.ics", errored.remoteHref)
         assertEquals("e1", errored.etag)
         assertNull(t.outboxOf(exception.id))
-        assertEquals(submitted.href, t.outbox.putSubmission(exception.id)!!.href)
+        assertEquals(submitted.href, t.outbox.putSubmissionRecord(exception.id)!!.href)
         assertTrue(t.outbox.failedMoveResidues().any { it.id == exception.id })
 
         // 障碍消除后用户点重试：不是 UPDATE（那会把 A 端旧资源遗留），而是恢复为指向已提交目标路径的完整 MOVE
@@ -1478,9 +1478,144 @@ class EventRepositoryTest {
                     assertNull(outbox.get(row.id))
                 }
                 assertTrue(events.listByCalendar(CAL_A).isEmpty())
+                // 全组结算（两个成员的源副本都删、outbox 都清）之后共迁组记录随之删除
+                assertEquals(emptyList<String>(), cohortRows(db))
             }
         } finally {
             fake.shutdown()
+        }
+    }
+
+    private fun cohortRows(db: SqlDatabase): List<String> =
+        db.query("SELECT member_event_id || ':' || settled FROM sync_move_cohorts ORDER BY member_event_id") { it.string(0) }
+
+    private fun changedExceptionIcs(): String =
+        vc(ve("series", ":20260107T130000Z", "DTSTAMP:20260108T000000Z", "DTEND:20260107T140000Z", "RECURRENCE-ID:20260107T100000Z", "SUMMARY:override changed by peer"))
+
+    private class CohortFixture(val fake: FakeRadicale, val db: SqlDatabase, val sync: DefaultSyncEngine, val credentials: CalDavCredentials,
+                                val outbox: OutboxRepository, val events: EventRepository, val master: Event, val exception: Event,
+                                val pathA: String, val pathB: String, val advance: (Long) -> Unit)
+
+    /**
+     * 主事件 + 分离例外共迁 A → B，例外的目标 PUT 先 503 一轮（主事件已处于仅清理态、例外落后一步）；
+     * 随后一轮里例外完成自己的清理并结算（源已删、outbox 已清），主事件的源预检读失败退避、仍在清理态。
+     */
+    private suspend fun coMovedSeriesWithSettledException(): CohortFixture {
+        val fake = FakeRadicale().also { it.start() }
+        val db = openInMemorySchema()
+        try {
+            val pathA = "/user/a/"
+            val pathB = "/user/b/"
+            fake.addCalendar(pathA, "A")
+            fake.addCalendar(pathB, "B")
+            AccountRepository(db).upsert(account().copy(serverUrl = fake.baseUrl))
+            val calendars = CalendarRepository(db)
+            calendars.upsert(calendar(CAL_A, pathA))
+            calendars.upsert(calendar(CAL_B, pathB))
+            var now = instant("2026-01-10T00:00:00Z").toEpochMilli()
+            val outbox = OutboxRepository(db) { now }
+            val events = EventRepository(db, DefaultIcsEditor(), systemZone = utc, clock = { now }, outbox = outbox)
+            val sync = DefaultSyncEngine(SimpleHttpClient(fake.baseUrl), calendars, events, outbox, zoneProvider = { utc }, clock = { now })
+            val credentials = CalDavCredentials(fake.baseUrl, "user", "pass")
+            fake.putResource(pathA, "series.ics", seriesMasterIcs())
+            fake.putResource(pathA, "series-ex.ics", seriesExceptionIcs())
+            assertFalse(sync.sync(credentials).hasProblems)
+            val master = events.listByCalendar(CAL_A).single { it.recurrenceId == null }
+            val exception = events.listByCalendar(CAL_A).single { it.recurrenceId != null }
+            events.move(master.id, CAL_B)
+            fake.beforeProcessing = { req ->
+                if (req.method == "PUT" && req.path == pathB + "series-ex.ics") MockResponse().setResponseCode(503) else null
+            }
+            assertEquals(1, sync.sync(credentials).pushRetrying)
+            assertTrue(outbox.get(master.id)!!.isMoveCleanupOnly)
+            // 下一轮例外完成自己的清理并结算；主事件的源预检这一轮读失败（503 退避），要等再下一轮才复核
+            fake.beforeProcessing = { req ->
+                if (req.method == "GET" && req.path == pathA + "series.ics") MockResponse().setResponseCode(503) else null
+            }
+            now += 31_000
+            val settled = sync.sync(credentials)
+            fake.beforeProcessing = null
+            assertEquals(settled.errors.toString(), 1, settled.pushRetrying)
+            assertEquals("只有例外这一条 outbox 结清", 1, settled.pushed)
+            assertEquals(SyncStatus.CLEAN, events.get(exception.id)!!.syncStatus)
+            assertNull(outbox.get(exception.id))
+            assertNotNull("主事件的源副本仍在", fake.resource(pathA, "series.ics"))
+            assertTrue(outbox.get(master.id)!!.isMoveCleanupOnly)
+            assertEquals(setOf("${exception.id}:1", "${master.id}:0"), cohortRows(db).toSet())
+            return CohortFixture(fake, db, sync, credentials, outbox, events, master, exception, pathA, pathB, advance = { now += it })
+        } catch (e: Exception) {
+            db.close()
+            fake.shutdown()
+            throw e
+        }
+    }
+
+    /**
+     * 同批共迁的例外先结算（源已删、outbox 已清）之后，它在目标日历的副本被他端换版，主事件下一轮才复核到：
+     * 已结算成员必须留在主事件的复核集合里——主事件的源副本不删，并由主事件落下错误（例外的 outbox 已清，没有别的行会为它报错）。
+     */
+    @Test
+    fun settledCohortMemberStillGuardsRemainingSourceCleanup() = runBlocking {
+        val f = coMovedSeriesWithSettledException()
+        try {
+            // 两轮之间他端改掉例外的目标副本
+            f.fake.beforeProcessing = { req ->
+                if (req.method == "PROPFIND" && req.path == "/.well-known/caldav") {
+                    f.fake.putResource(f.pathB, "series-ex.ics", changedExceptionIcs())
+                }
+                null
+            }
+            f.fake.clearLog()
+            f.advance(31_000)
+            val frozen = f.sync.sync(f.credentials)
+            assertEquals(1, frozen.pushConflicts)
+            assertEquals(0, frozen.pushed)
+            assertTrue("主事件的源副本没有发出 DELETE", f.fake.requests("DELETE").isEmpty())
+            assertNotNull("主事件的源副本必须保留", f.fake.resource(f.pathA, "series.ics"))
+            assertEquals(changedExceptionIcs(), f.fake.resource(f.pathB, "series-ex.ics")!!.ics)
+            assertEquals(SyncStatus.CLEAN, f.events.get(f.exception.id)!!.syncStatus)
+            assertNull(f.outbox.get(f.exception.id))
+            val masterRow = f.events.get(f.master.id)!!
+            assertEquals(SyncStatus.ERROR, masterRow.syncStatus)
+            assertEquals("同批迁移的成员在目标日历的副本已变化，本组源副本未删除，请核对两个日历中的副本", masterRow.lastError)
+            // 主行以自己的源副本作可还原快照：还原即回到源日历的远端版本
+            assertEquals(seriesMasterIcs(), masterRow.conflictRemoteIcs)
+            assertEquals(f.pathA + "series.ics", masterRow.conflictRemoteHref)
+            assertNotNull(f.outbox.get(f.master.id))
+            // 成员键随清理态保留：已结算的例外仍在组里、主事件未结算
+            assertEquals(setOf("${f.exception.id}:1", "${f.master.id}:0"), cohortRows(f.db).toSet())
+        } finally {
+            f.db.close()
+            f.fake.shutdown()
+        }
+    }
+
+    /** 同上，但换版发生在主事件复核通过之后、源 `DELETE` 被 412 否定之时：源副本复核后再次整组核对，主事件不再发第二次 `DELETE`。 */
+    @Test
+    fun settledCohortMemberChangeSeenAtSourceRecheckKeepsSourceWithoutSecondDelete() = runBlocking {
+        val f = coMovedSeriesWithSettledException()
+        try {
+            f.fake.beforeProcessing = { req ->
+                if (req.method == "DELETE" && req.path == f.pathA + "series.ics") {
+                    f.fake.putResource(f.pathB, "series-ex.ics", changedExceptionIcs())
+                    MockResponse().setResponseCode(412)
+                } else {
+                    null
+                }
+            }
+            f.fake.clearLog()
+            f.advance(31_000)
+            val report = f.sync.sync(f.credentials)
+            assertEquals(1, report.pushConflicts)
+            assertEquals("同批迁移的兄弟成员的目标副本已变化，源副本未删除", f.events.get(f.master.id)!!.lastError)
+            assertEquals(1, f.fake.requests("DELETE").count { it.path == f.pathA + "series.ics" })
+            assertNotNull("主事件的源副本必须保留", f.fake.resource(f.pathA, "series.ics"))
+            assertEquals(SyncStatus.ERROR, f.events.get(f.master.id)!!.syncStatus)
+            assertNotNull(f.outbox.get(f.master.id))
+            assertEquals(setOf("${f.exception.id}:1", "${f.master.id}:0"), cohortRows(f.db).toSet())
+        } finally {
+            f.db.close()
+            f.fake.shutdown()
         }
     }
 
@@ -1591,7 +1726,7 @@ class EventRepositoryTest {
             assertEquals("$URL_A/series.ics", errored.remoteHref)
             assertNull(t.outboxOf(master.id))
             assertEquals("$URL_B/series.ics", submitted.href)
-            assertEquals(submitted.href, t.outbox.putSubmission(master.id)!!.href)
+            assertEquals(submitted.href, t.outbox.putSubmissionRecord(master.id)!!.href)
             return errored
         }
 
@@ -2034,7 +2169,7 @@ class EventRepositoryTest {
             assertEquals(errored, real.get(master.id))
             assertEquals(movedMaster.icalendarData, real.get(master.id)!!.icalendarData)
             assertNull(t.outboxOf(master.id))
-            assertEquals(submission, t.outbox.putSubmission(master.id))
+            assertEquals(submission, t.outbox.putSubmissionRecord(master.id))
             assertEquals(exceptionCleanup, t.outboxOf(exception.id))
             assertTrue(t.outbox.siblingTargetPutPending(exception.id))
             assertEquals(listOf(exception.id), t.outbox.listAll().map { it.eventId })
@@ -2141,7 +2276,8 @@ class EventRepositoryTest {
                 assertEquals(edited, events.get(event.id))
                 assertEquals(listOf(retained), outbox.listAll())
                 assertTrue(events.listByCalendar(calC).isEmpty())
-                // 再同步：只重试源端 DELETE（不再 PUT 目标），源资源仍被改过 ⇒ 412 ⇒ 回到同一 ERROR 态
+                // 再同步：只重试源端 DELETE（不再 PUT 目标）。源资源仍被改过——预检 GET 已读到换版（不同强标签、正文不是配对登记的那一版），
+                // 终审裁决 §3（条件 DELETE）：禁止发送已知过期的 If-Match，零 DELETE，直接以这次源 GET 落冲突 ⇒ 回到同一 ERROR 态
                 now += 60_000
                 fake.clearLog()
                 val retry = sync.sync(credentials)
@@ -2149,7 +2285,9 @@ class EventRepositoryTest {
                 assertEquals(0, retry.pushErrors)
                 assertEquals(1, retry.pushConflicts)
                 assertTrue(fake.requests("PUT").isEmpty())
-                assertEquals(listOf(pathA + "m.ics"), fake.requests("DELETE").map { it.path.orEmpty() })
+                // Round 30 修复轮 3（终审裁决 §4「预检已观测到源换版、却强制断言发出 1 次旧条件 DELETE」的同类用例）：
+                // 原断言 `listOf(pathA + "m.ics") == DELETE 路径` 改为零 DELETE；源 / 目标保全与冲突快照断言全部保留
+                assertTrue(fake.requests("DELETE").isEmpty())
                 val stuckAgain = events.get(event.id)!!
                 assertEquals(SyncStatus.ERROR, stuckAgain.syncStatus)
                 assertEquals("原日历资源已被修改，请在冲突面板处理", stuckAgain.lastError)
@@ -2354,7 +2492,7 @@ class EventRepositoryTest {
         assertEquals(CAL_B, stuck.calendarId)
         assertEquals(targetHref, stuck.remoteHref)
         assertNull(t.outboxOf(remote.id))
-        assertEquals(targetHref, t.outbox.putSubmission(remote.id)!!.href)
+        assertEquals(targetHref, t.outbox.putSubmissionRecord(remote.id)!!.href)
         assertFalse(real.canRestoreRemoteVersion(stuck))
 
         try {
@@ -2364,7 +2502,7 @@ class EventRepositoryTest {
             assertEquals("原日历清理记录已丢失，不能直接将原日历版本还原到当前日历", e.message)
         }
         assertEquals(stuck, real.get(remote.id))
-        assertEquals(targetHref, t.outbox.putSubmission(remote.id)!!.href)
+        assertEquals(targetHref, t.outbox.putSubmissionRecord(remote.id)!!.href)
         assertTrue(t.outbox.listAll().isEmpty())
     }
 

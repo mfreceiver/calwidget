@@ -154,7 +154,9 @@ class Round23IndependentReviewTest {
             if (request.method == "PUT" && request.path == a + name) MockResponse().setResponseCode(503) else null
         }
         assertEquals(1, sync().pushRetrying)
-        assertEquals(a + name, outbox.putSubmission(eventId)?.href)
+        // Round 30：结果未知的那次只读得到「记录」，不是有效证据（有效证据查询为空）
+        assertEquals(a + name, outbox.putSubmissionRecord(eventId)?.href)
+        assertNull(outbox.putSubmission(eventId))
         assertFalse(same(earlier.icalendarData, fake.resource(a, name)?.ics))
         move("c")
         val latest = edit("latest-local-moving-to-c")
@@ -282,14 +284,20 @@ class Round23IndependentReviewTest {
         assertEquals(1, sync().pushRetrying)
         val saved = checkNotNull(fake.resource(a, name))
         assertTrue(same(first.icalendarData, saved.ics))
-        assertEquals(first.icalendarData, outbox.putSubmission(eventId)?.ics)
+        // 结果未知的尝试只留痕（路径提示 / 绑定路径按值恢复的依据），不构成有效证据
+        assertEquals(first.icalendarData, outbox.putSubmissionRecord(eventId)?.ics)
+        assertNull(outbox.putSubmission(eventId))
         val latest = edit("newer-revision")
         due()
         reopen()
         fake.beforeResponse = null
         fake.clearLog()
         assertTrue(sync().errors.isEmpty())
-        assertEquals(listOf(originalTag, saved.etag), fake.requests("PUT").map { EtagNormalizer.normalize(it.getHeader("If-Match")) })
+        // Round 30 契约变更（r30-spec.md:23 Q2 表第 1 行「条件 PUT 结果未知后，GET 同字面路径…可用该标签条件重推当前本地版本一次」、:38）：
+        // 结果未知的那次之后，重试先 GET 同字面路径；远端正是未决的那次提交且 GET 自带强标签 ⇒ 只以读到的标签条件重推恰好一次，
+        // 不再把上一次（结果未知）的标签原样发一遍去撞 412。旧断言 [originalTag, saved.etag] 的第一次 PUT 即属此种重发
+        assertNotEquals(originalTag, saved.etag)
+        assertEquals(listOf(saved.etag), fake.requests("PUT").map { EtagNormalizer.normalize(it.getHeader("If-Match")) })
         assertTrue(same(latest.icalendarData, fake.resource(a, name)?.ics))
         assertEquals(SyncStatus.CLEAN, row.syncStatus)
         assertNull(entry)

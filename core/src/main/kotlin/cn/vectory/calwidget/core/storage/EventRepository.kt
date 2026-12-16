@@ -13,6 +13,24 @@ import java.time.ZoneId
 import java.util.UUID
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
+/** 一对「路径 + 标签」观测凭据的来源（`sync_tag_pairs.source`）：谁把它登记进来，决定它能为哪些操作作保。 */
+enum class TagPairSource {
+    /** 拉取（REPORT 内联正文）时服务器把这份正文和这个标签一起报回来。 */
+    PULL,
+
+    /** 引擎亲自 GET 这条字面路径读回这份正文与标签（预检、回读、冲突快照）。 */
+    GET,
+
+    /** 引擎自己发出的写入获服务器确认：这份正文就是引擎写上去的那份。 */
+    PUT,
+
+    /** MOVE 步骤 1 获确认 / 目标副本对账后绑定的目标路径。 */
+    MOVE_TARGET,
+
+    /** 用户「使用远端版本」还原后，行重新绑定到快照来源路径。 */
+    RESTORE,
+}
+
 /**
  * `events` 表仓储：本地写入（同事务内经 [IcsEditor] 重写 icalendar_data 并派生索引列 + outbox 合并）与同步引擎所需的远端侧写入
  * （docs/DESIGN.md §1 规则 6、§4.2、§6.2 阶段 B/C）。所有公开方法均为单个事务；不包含任何网络操作。
@@ -238,7 +256,7 @@ class EventRepository(
             if (old.syncStatus == SyncStatus.DELETED_LOCAL) return@transaction
             tx.requireEditableCalendar(old.calendarId)
             val existing = tx.selectOutbox(eventId)
-            if (old.remoteHref == null && old.syncStatus != SyncStatus.CONFLICT && tx.selectPutSubmission(eventId) == null) {
+            if (old.remoteHref == null && old.syncStatus != SyncStatus.CONFLICT && tx.selectUnrejectedPutSubmission(eventId) == null) {
                 tx.exec("DELETE FROM events WHERE id = ?", eventId)
                 return@transaction
             }
@@ -270,7 +288,7 @@ class EventRepository(
             // outbox 已空、行已绑定、提交记录仍停在绑定路径：快照可能不是这个路径上的版本（旧版引擎步骤 2 失败后留下的源端版本）。
             // 新版引擎写快照时记下来源 href：快照确属绑定路径（UPDATE / 认领后的条件写入被拒等）才允许还原，来源不明或属其它路径一律拒绝
             val unconfirmedAtBoundHref = existingOutbox == null && event.deletedAtMs == null && event.remoteHref != null &&
-                tx.selectPutSubmission(event.id)?.href == event.remoteHref
+                tx.selectUnrejectedPutSubmission(event.id)?.href == event.remoteHref
             !(unconfirmedAtBoundHref && event.conflictRemoteHref != event.remoteHref)
         }
     }
@@ -343,8 +361,8 @@ class EventRepository(
             throw IllegalStateException("事件不处于冲突或错误状态")
         }
         // 快照核对与占位核对都在还原事务内、对着同一份行状态完成：用户点下按钮到事务执行之间，后台同步或用户的编辑可能已经换了行内快照，
-        // 或把目标路径上的占位行从 CLEAN 改成带待办（ETag 不变，只比版本发现不了）。核对不通过时不改动任何数据；
-        // 唯一例外是快照过期时的刷新（面板应展示更新的已知版本），它随本事务提交，随后在事务外拒绝本次还原，用户确认新版本后再点一次
+        // 或把目标路径上的占位行从 CLEAN 改成带待办（ETag 不变，只比版本发现不了）。核对不通过时不改动任何数据：
+        // 用户看到的四字段（来源字面 href、ETag、删除标志、整份正文）任一不同即拒绝，占位不同正文也拒绝，都提示重新确认
         val outcome = db.transaction { tx ->
             val current = tx.selectEventById(eventId) ?: throw IllegalArgumentException("事件不存在")
             if (current.syncStatus != SyncStatus.CONFLICT && current.syncStatus != SyncStatus.ERROR) {
@@ -442,7 +460,7 @@ class EventRepository(
     private fun takeRemoteChecked(eventId: String, expectedSnapshot: RemoteSnapshot?): Event? {
         val old = get(eventId) ?: throw IllegalArgumentException("事件不存在")
         if (old.syncStatus != SyncStatus.CONFLICT) throw IllegalStateException("事件不处于冲突状态")
-        // 与 [restoreRemoteVersion] 相同的占位核对（等价路径；快照过期时先提交刷新再拒绝）
+        // 与 [restoreRemoteVersion] 相同的占位核对（等价路径；只读，不改写快照）
         if (occupantBlocksRestore(eventId)) {
             throw RestoreRejectedException("目标路径上已有待处理或更新的日程，不能直接使用远端版本，请确认后再次操作")
         }
@@ -510,19 +528,27 @@ class EventRepository(
      */
     fun upsertFromRemote(
         calendarId: String, uid: String, href: String, etag: String?, ics: String, systemZone: ZoneId = zoneProvider(),
+        refreshSnapshots: Boolean = true,
     ): RemoteUpsertResult = db.transaction { tx ->
         val index = icsEditor.index(ics, uid, systemZone)
         val hrefKey = canonicalPathForCompare(href)
-        val row = tx.selectEvent("calendar_id = ? AND remote_href = ?", calendarId, href)
+        // 只读探测墓碑（结果未知的新目标写入被删除后留下）不拦这条路径：路径上的资源作为独立资源单独成行，交用户核对后处理。
+        // 墓碑放开它占着的路径（删除意图与未知尝试的留痕仍在 outbox 的 old_remote_href 与尝试表里）
+        fun Event.visibleToPull(): Event? {
+            if (!tx.isProbeOnlyTombstoneAt(this, href)) return this
+            tx.exec("UPDATE events SET remote_href = NULL, etag = NULL WHERE id = ?", id)
+            return null
+        }
+        val row = tx.selectEvent("calendar_id = ? AND remote_href = ?", calendarId, href)?.visibleToPull()
             ?: tx.selectEvent(
                 """remote_href = ? AND id IN (
                     SELECT event_id FROM sync_outbox WHERE op_kind = 'MOVE' AND old_calendar_id = ? AND old_remote_href = ?
                 )""", href, calendarId, href,
-            )
+            )?.visibleToPull()
             // 同一日历内绑在等价路径写法上的行就是同一条远端资源：无论 ETag / 正文是否变化都落在既有的行上（新版本按 CLEAN 行覆盖，
             // 未改动的本地编辑仍按同 ETag 短路），不插成第二条行，也不因拼写不同误判成冲突。
             // 唯一例外是服务器曾用多种写法报回这个路径上的多份资源（[sharedPathKeys]）：那是它眼中的不同资源，各自成行
-            ?: tx.selectEquivalentByHref(calendarId, href)
+            ?: tx.selectEquivalentByHref(calendarId, href)?.visibleToPull()
             // 绑在等价路径上的出错行（任一日历）：典型为「步骤 1 失败的跨日历 MOVE 残留」——行已切到目标日历、`remote_href` 仍是源日历的资源、
             // outbox 已移除：源日历上那条资源就是本行绑定的资源，它的快照落回这条出错行，不在源日历插成第二条行。
             // （同一日历内的行已在上面按等价路径命中；其余情形下服务器以两种等价拼写报回的两份资源各自成行，不互相覆盖，请求始终沿用服务器给出的原始拼写）
@@ -530,19 +556,22 @@ class EventRepository(
             ?: hrefKey?.let { key ->
                 val literalOnly = tx.isSharedPath(calendarId, href)
                 tx.selectEvents("uid = ? AND remote_href IS NOT NULL", arrayOf(uid)).firstOrNull { bound ->
-                    canonicalPathForCompare(bound.remoteHref) == key && (!literalOnly || bound.remoteHref == href) && (
+                    !tx.isProbeOnlyTombstoneAt(bound, href) &&
+                        canonicalPathForCompare(bound.remoteHref) == key && (!literalOnly || bound.remoteHref == href) && (
                         (bound.syncStatus == SyncStatus.ERROR && bound.recurrenceId == index.recurrenceId) ||
                             (bound.calendarId == calendarId && ((etag != null && bound.etag == etag) || sameSnapshotText(ics, bound.icalendarData)))
                         )
                 }
             }
             // 从未获确认远端路径的本地行，或「步骤 1 失败的跨日历 MOVE 残留」（行停在 ERROR、outbox 已移除、仍挂着指向尝试过的迁入路径的提交）：
-            // 迁入路径上后来出现的同 UID 资源属于这条残留行，不能再插成第二条行
+            // 迁入路径上后来出现的同 UID 资源属于这条残留行，不能再插成第二条行。
+            // 只读探测墓碑不算：上面它刚放开这条路径（remote_href 置空），不能因为「从未获确认路径」又把它认回来——否则它会被这条路径上的资源
+            // 改写成 CONFLICT，删除操作随之停摆，资源也不再作为独立副本出现
             ?: tx.selectEvents(
                 """calendar_id = ? AND uid = ? AND (remote_href IS NULL OR (sync_status = 'ERROR' AND EXISTS (
                         SELECT 1 FROM sync_put_submissions s WHERE s.event_id = events.id AND s.href = ?)))""",
                 arrayOf(calendarId, uid, href),
-            ).singleOrNull { it.recurrenceId == index.recurrenceId }
+            ).singleOrNull { it.recurrenceId == index.recurrenceId && !tx.isProbeOnlyTombstoneAt(it, href) }
             ?: hrefKey?.let { key ->
                 val literalOnly = tx.isSharedPath(calendarId, href)
                 tx.selectEvents("calendar_id = ? AND uid = ? AND sync_status = 'ERROR'", arrayOf(calendarId, uid)).firstOrNull { failed ->
@@ -550,10 +579,14 @@ class EventRepository(
                         tx.selectPutSubmissionRecord(failed.id)?.let { canonicalPathForCompare(it.href) == key && (!literalOnly || it.href == href) } == true
                 }
             }
+        // 同步明确读到快照来源路径上的另一版本：把整对观测（正文 + 它自己的标签）换进以这条路径为来源的出错 / 冲突快照，交用户再次确认。
+        // 引擎的一轮同步把这一步留到拉取结束统一做（[refreshSnapshotsObservedAt]），以保住推送阶段刚读到的快照
+        if (refreshSnapshots) tx.refreshSnapshotsObservedAt(href, hrefKey, etag, ics, systemZone)
         if (row == null) {
             val now = clock()
             val inserted = eventOf(ids(), calendarId, uid, ics, index, SyncStatus.CLEAN, now).copy(remoteHref = href, etag = etag)
             tx.insertEvent(inserted)
+            tx.recordTagPair(inserted.id, href, etag, ics, TagPairSource.PULL)
             return@transaction RemoteUpsertResult.Inserted(inserted)
         }
         val now = clock()
@@ -583,6 +616,7 @@ class EventRepository(
                         if (row.remoteHref == null) return@transaction RemoteUpsertResult.SkippedDirty(row)
                         val inserted = eventOf(ids(), calendarId, uid, ics, index, SyncStatus.CLEAN, now).copy(remoteHref = href, etag = etag)
                         tx.insertEvent(inserted)
+                        tx.recordTagPair(inserted.id, href, etag, ics, TagPairSource.PULL)
                         return@transaction RemoteUpsertResult.Inserted(inserted)
                     }
                     // 本行就绑在这条路径上（已确认过的远端资源）
@@ -623,9 +657,16 @@ class EventRepository(
                 if (row.syncStatus != SyncStatus.ERROR && etag != null && row.etag == etag &&
                     canonicalPathForCompare(row.remoteHref) == hrefKey
                 ) {
+                    // 标签未变、正文这次也读到了：这一对（字面路径、标签、正文）成为本行在这个标签上的观测凭据
+                    tx.recordTagPair(row.id, href, etag, ics, TagPairSource.PULL)
                     return@transaction RemoteUpsertResult.Unchanged(row, etagSame = true)
                 }
                 val updated = tx.overwriteFromRemote(row, calendarId, uid, href, etag, ics, index, now)
+                if (etag != null) {
+                    // 新版本连同标签一起读到：登记为这条路径上现在的凭据；旧标签的凭据已不代表路径上现在的表示，一并作废
+                    tx.recordTagPair(row.id, href, etag, ics, TagPairSource.PULL)
+                    tx.reclaimTagPairs(row.id, href, etag)
+                }
                 RemoteUpsertResult.UpdatedClean(updated)
             }
             SyncStatus.CONFLICT -> {
@@ -638,6 +679,7 @@ class EventRepository(
             SyncStatus.NEW_LOCAL, SyncStatus.MODIFIED_LOCAL, SyncStatus.DELETED_LOCAL -> {
                 // 路径按等价写法比较：服务器换一种拼写报回同一份未改动的资源，不是远端修改
                 if (row.etag != null && row.etag == etag && canonicalPathForCompare(row.remoteHref) == hrefKey) {
+                    tx.recordTagPair(row.id, href, etag, ics, TagPairSource.PULL)
                     return@transaction RemoteUpsertResult.SkippedDirty(row)
                 }
                 tx.exec(
@@ -762,6 +804,9 @@ class EventRepository(
                         conflictRemoteDeleted = false, lastError = null, deletedAtMs = now, createdAtMs = now, updatedAtMs = now,
                     )
                     tx.insertEvent(tomb)
+                    if (tomb.etag != null && tomb.remoteHref != null) {
+                        tx.copyTagPair(peer.id, tomb.id, tomb.remoteHref, tomb.etag)
+                    }
                     val baseDelete = checkNotNull(outbox.merge(null, tomb, NewOp.Delete(tomb.remoteHref, tomb.etag), now))
                     tx.writeOutbox(baseDelete.copy(targetHref = peerOldHref))
                 }
@@ -968,13 +1013,23 @@ class EventRepository(
      * 守卫：行未删除、尚无远端 href、outbox 仍是同一目标日历的 `CREATE` 且目标路径就是 [href]（规范化比较），否则返回 null 表示放弃采纳、交回常规处理。
      * 调用方必须先按本行在这条路径上的证据确认远端是本行自己的版本（结果不明的提交或基线，`DefaultSyncEngine.ownVersionAt`）：
      * 仅凭 UID 身份、文件名或「正文恰好等于当前本地正文 / 本次提交」不得采纳（`DefaultSyncEngine.claimOwnFallbackResource`）。
+     *
+     * [expectedGeneration]：在途确认携带的 outbox 世代。带上时，事务内重读的 outbox 若已是别的世代（在途期间行被改派成新一代操作），一律放弃——
+     * 采纳只对当初排队的那一代生效，绝不把新一代的 outbox 删掉或改写。
      */
-    internal fun adoptOwnFallbackResource(eventId: String, expectedTargetCalendarId: String, href: String, etag: String): Event? =
-        db.transaction { tx ->
+    internal fun adoptOwnFallbackResource(
+        eventId: String,
+        expectedTargetCalendarId: String,
+        href: String,
+        etag: String,
+        version: String,
+        expectedGeneration: Long? = null,
+    ): Event? = db.transaction { tx ->
             val event = tx.selectEventById(eventId) ?: return@transaction null
             if (event.deletedAtMs != null || event.remoteHref != null) return@transaction null
             val existing = tx.selectOutbox(eventId) ?: return@transaction null
             if (existing.opKind != OutboxOpKind.CREATE || existing.targetCalendarId != expectedTargetCalendarId) return@transaction null
+            if (expectedGeneration != null && existing.generation != expectedGeneration) return@transaction null
             if (!tx.sameResourcePath(expectedTargetCalendarId, existing.targetHref, href)) return@transaction null
             tx.evictStaleCleanAtHref(expectedTargetCalendarId, href, eventId)
             val now = clock()
@@ -982,8 +1037,11 @@ class EventRepository(
                 "UPDATE events SET remote_href = ?, etag = ?, sync_status = 'MODIFIED_LOCAL', last_error = NULL WHERE id = ?",
                 href, etag, eventId,
             )
-            tx.clearPutSubmission(eventId)
+            tx.recordTagPair(eventId, href, etag, version, TagPairSource.GET)
+            // 认领前已获确认的提交就是这条路径上改动前的远端正文：转存为重建基线（改动前冻结的已知版本），
+            // 之后条件 PUT 结果不明、GET 回读仍是这份正文时，才能认出是本行自己的旧版本并按值恢复（P1.3）
             tx.clearRecreateBaseline(eventId)
+            tx.rolloverSubmissionToBaseline(eventId)
             tx.exec("DELETE FROM sync_outbox WHERE event_id = ?", eventId)
             tx.exec("UPDATE calendars SET ctag = NULL, sync_token = NULL WHERE id = ?", expectedTargetCalendarId)
             val refreshed = tx.selectEventById(eventId) ?: return@transaction null
@@ -1000,6 +1058,15 @@ class EventRepository(
      * [targetPathOccupied] 为 true 表示调用方已探测到源路径 [expectedOldHref] 被其它 UID 的资源占用：此时迁回 / 重建的目标改用本行专用备用路径
      * `<uid>-<id>.ics`，否则下轮步骤 1 的 `PUT If-None-Match: *` 必然 412 落 ERROR，而备份墓碑已被撤回，事件在服务器上再无落脚点。
      * 占位避让只对被探测的那条路径生效：在途已改往其它日历 / 其它路径（请求目标并非 [expectedOldHref]）时保持请求目标不变，不替用户改道。
+     *
+     * [observedBody]：撤回备份墓碑时随 [newEtag] 一起采纳的那次 GET 读到的备份正文（见同步层 `rescueWhenSourceLostBeforeBackupDelete`：
+     * 只有备份仍与墓碑登记的已提交正文一致时调用方才带来这次 GET 的强 ETag）。凭据必须配这份正文登记——服务器上这个标签下的表示就是它，
+     * 下轮从备份迁回的源 `DELETE` 才有本行在这个字面路径上配对过的强标签；不带正文时沿用墓碑自己的凭据转存规则。
+     *
+     * [expectedGeneration]：在途源 `DELETE` 确认携带的 outbox 世代。带上时，非抢占分支里事务内重读的 outbox 若已是别的世代
+     * （源 `DELETE` 在途期间行被改派成新一代操作），返回 false 且不落任何确认、不落共迁组的结算标记：新一代操作的收尾仍由它的流程自己完成，
+     * 这里既不把它当成本代的成功（`pushed`），也不把旧标签写到新一代的行上。抢占分支不受它约束：被抢占的收尾（撤回备份墓碑、重新入队）
+     * 本来就不是对本代的确认，行在途改往第三日历时同样要做。
      */
     internal fun acknowledgeMoveStep2(
         eventId: String,
@@ -1008,6 +1075,8 @@ class EventRepository(
         expectedUpdatedAtMs: Long,
         expectedOldHref: String,
         targetPathOccupied: Boolean = false,
+        observedBody: String? = null,
+        expectedGeneration: Long? = null,
     ): Boolean = db.transaction { tx ->
         val event = tx.selectEventById(eventId) ?: return@transaction true
         val existing = tx.selectOutbox(eventId)
@@ -1046,6 +1115,28 @@ class EventRepository(
                         tx.recordKnownRemoteBaselines(eventId, confirmedBackup, tombstone.remoteHref)
                     }
                 }
+                // 目标副本上的凭据只在「标签仍是墓碑登记的那一个」时随之转给行，且转的是墓碑自己为这个标签登记的凭据——凭据配的那份正文才是
+                // 服务器上这个标签下的表示：墓碑标签若是用户在冲突面板「保留本地」时采纳的远端当前版本（备份被他端改过），凭据指向那份远端正文，
+                // 不能把墓碑的旧提交正文登记到这个标签下去给迁回清理作保。墓碑没有带指纹的凭据（升级前的旧记录）时，只有获确认的提交正文
+                // 确实换来过这个标签（提交记录里的直取标签）才按它登记，否则不登记（下次写入前重新配对）。
+                // 须在删除墓碑行之前转出：凭据表对事件行是级联删除
+                if (newEtag != null && newEtag == tombstone.etag) {
+                    val submittedTag = tx.selectPutSubmission(tombstone.id)
+                        ?.takeIf { canonicalPathForCompare(it.href) == canonicalPathForCompare(newHref) }
+                        ?.directEtag?.let(::storedStrongToken)
+                    when {
+                        tx.hasFingerprintedTagPair(tombstone.id, newHref, newEtag) ->
+                            tx.copyTagPair(tombstone.id, eventId, newHref, newEtag)
+                        confirmedBackup != null && submittedTag != null && submittedTag == storedStrongToken(newEtag) ->
+                            tx.recordTagPair(eventId, newHref, newEtag, confirmedBackup, TagPairSource.MOVE_TARGET, existing?.generation ?: 0)
+                    }
+                }
+                // 调用方带来的「这次 GET 的强标签 + 同一响应里的备份正文」是服务器上这个标签下的表示（备份仍与墓碑登记的已提交正文一致）：
+                // 按它登记本行在备份字面路径上的凭据，下轮迁回的源 DELETE 才带着本行配对过的标签；墓碑为别的标签登记的凭据不能冒充它。
+                // 正文解析不出时 recordTagPair 不登记（下次写入前重新配对）。须在删除墓碑行之前 / 之后均可：登记对象是本行
+                if (newEtag != null && observedBody != null && storedStrongToken(newEtag) != null) {
+                    tx.recordTagPair(eventId, newHref, newEtag, observedBody, TagPairSource.GET, existing?.generation ?: 0)
+                }
                 tx.exec("DELETE FROM events WHERE id = ?", tombstone.id)
                 tx.exec(
                     "UPDATE events SET calendar_id = ?, remote_href = ?, etag = ?, sync_status = 'MODIFIED_LOCAL', conflict_remote_ics = NULL, conflict_remote_etag = NULL, conflict_remote_href = NULL, conflict_remote_deleted = 0, last_error = NULL, updated_at_ms = ? WHERE id = ?",
@@ -1064,7 +1155,12 @@ class EventRepository(
             }
             return@transaction false
         }
-        tx.finishAcknowledgePushed(eventId, newEtag, newHref, expectedUpdatedAtMs)
+        // 源副本已删、目标副本已确认：本成员结算。它在同批共迁组里的键与确认内容保留到全组结清（[markMoveCohortMemberSettled]），
+        // 其余成员的源 DELETE 之前仍要复核它的目标副本——不因这一行的 outbox 已清而退出门禁。
+        // 行已被新世代的操作替换（还原后改往第三日历等）时零写返回：不结算新世代，也不落共迁组的结算标记
+        if (expectedGeneration != null && existing != null && existing.generation != expectedGeneration) return@transaction false
+        tx.finishAcknowledgePushed(eventId, newEtag, newHref, expectedUpdatedAtMs, expectedGeneration = expectedGeneration)
+            .also { tx.markMoveCohortMemberSettled(eventId) }
     }
 
     /** 同日历 UPDATE 推送确认或 412 冲突落库前的原子目标校验：若已改派成跨日历 MOVE（如 A→C），绝不覆盖或清空新 MOVE。 */
@@ -1074,12 +1170,17 @@ class EventRepository(
         newEtag: String?,
         newHref: String?,
         expectedUpdatedAtMs: Long,
+        expectedGeneration: Long? = null,
     ): Boolean = db.transaction { tx ->
         val event = tx.selectEventById(eventId) ?: return@transaction true
         val existing = tx.selectOutbox(eventId)
         if (existing?.opKind == OutboxOpKind.MOVE && !existing.isMoveCleanupOnly) {
             if (newEtag != null && newHref != null && existing.oldRemoteHref == newHref) {
                 tx.exec("UPDATE events SET etag = ? WHERE id = ?", newEtag, eventId)
+                // 这次写入获确认的正文：在途未再编辑时就是行上这份；在途又编辑过的行正文不是获确认的那份，不登记指纹（下次写入前重新配对）
+                if (event.updatedAtMs == expectedUpdatedAtMs) {
+                    tx.recordTagPair(eventId, newHref, newEtag, event.icalendarData, TagPairSource.PUT, existing.generation)
+                }
                 tx.writeOutbox(existing.copy(oldEtag = newEtag))
             }
             return@transaction false
@@ -1087,7 +1188,10 @@ class EventRepository(
         if (existing?.opKind == OutboxOpKind.DELETE || existing?.targetCalendarId != expectedTargetCalendarId) {
             return@transaction false
         }
-        tx.finishAcknowledgePushed(eventId, newEtag, newHref, expectedUpdatedAtMs)
+        tx.finishAcknowledgePushed(
+            eventId, newEtag, newHref, expectedUpdatedAtMs,
+            expectedGeneration = expectedGeneration, clearEtagOnConfirm = true,
+        )
     }
 
     /** 同日历 UPDATE 遇 412（远端分叉 / 远端已删）原子落 CONFLICT：若队列已在途切换为跨日历 MOVE，绝不覆写冲突并删掉新 MOVE。 */
@@ -1127,6 +1231,8 @@ class EventRepository(
                WHERE id = ?""",
             ics, remoteEtag, path, path, now, row.id,
         )
+        // 冲突快照的正文与标签来自同一次对字面路径的 GET 回读：登记这对观测，用户「保留本地」后以该强标签条件重推才是已配对的证据
+        if (storedStrongToken(remoteEtag) != null) tx.recordTagPair(row.id, path, remoteEtag, ics, TagPairSource.GET)
         tx.exec("DELETE FROM sync_outbox WHERE event_id = ?", eventId)
         // 若传入 UID 供日志/调用方核对
         icsEditor.index(ics, uid, systemZone)
@@ -1146,8 +1252,13 @@ class EventRepository(
         expectedUpdatedAtMs: Long,
         expectedTargetCalendarId: String? = null,
         directResponseEtag: String? = newEtag,
+        expectedGeneration: Long? = null,
+        clearEtagOnConfirm: Boolean = false,
     ): Boolean = db.transaction { tx ->
-        tx.finishAcknowledgePushed(eventId, newEtag, newHref, expectedUpdatedAtMs, expectedTargetCalendarId, directResponseEtag)
+        tx.finishAcknowledgePushed(
+            eventId, newEtag, newHref, expectedUpdatedAtMs, expectedTargetCalendarId,
+            directResponseEtag, expectedGeneration, clearEtagOnConfirm,
+        )
     }
 
     private fun SqlTx.finishAcknowledgePushed(
@@ -1157,6 +1268,8 @@ class EventRepository(
         expectedUpdatedAtMs: Long,
         expectedTargetCalendarId: String? = null,
         directResponseEtag: String? = newEtag,
+        expectedGeneration: Long? = null,
+        clearEtagOnConfirm: Boolean = false,
     ): Boolean {
         val now = clock()
         val event = selectEventById(eventId)
@@ -1195,15 +1308,32 @@ class EventRepository(
             }
             return false
         }
+        if (expectedGeneration != null && existing != null && existing.generation != expectedGeneration) {
+            // 迟到回执属于被改派取代的上一代操作：同一目标日历上的当前世代尚未获确认，不能凭上一代的回执结算（置 CLEAN / 清空队列）；
+            // 那次写入的留痕原样保留，当前世代在自己的那一轮按字面路径重新对账
+            return false
+        }
         val resolvedHref = newHref ?: event.remoteHref
         // 写入目标 href 前淘汰该位置上过期的本地 CLEAN 行（如目标曾被其它已删占位资源占用且尚未拉取对账），避免撞 UNIQUE(calendar_id, remote_href)
         evictStaleCleanAtHref(event.calendarId, resolvedHref, eventId)
-        // 校验值只跟着它所绑定的那份资源走：绑定路径不变时才允许沿用行上已有的 ETag；路径变了就必须用这次确认拿到的证据，没有就留空
-        // （绝不把源路径 / 旧绑定的标签带到新路径上）
+        // 新写入获确认（[clearEtagOnConfirm]）后，行上的校验值只取这次确认拿到的标签：没带回可验证的标签就留 NULL，
+        // 绝不沿用前一个版本的旧标签（旧标签绑定的是已被覆盖的远端正文，下次条件写入会被误当作仍是最新的依据）；
+        // 单纯完成 DELETE 确认（如 MOVE 步骤 2 或 DELETE 收尾）没有新写入，继续保留行上目标副本已确认的标签。
+        val nextEtag = if (clearEtagOnConfirm) newEtag else newEtag ?: event.etag
         exec(
             "UPDATE events SET remote_href = ?, etag = ? WHERE id = ?",
-            resolvedHref, if (resolvedHref == null || resolvedHref == event.remoteHref) newEtag ?: event.etag else newEtag, eventId,
+            resolvedHref, nextEtag, eventId,
         )
+        if (newEtag != null && resolvedHref != null) {
+            // 获确认的正文：在途未再编辑时就是行上这份；在途又编辑过时只取这一世代在同一路径上发出的那份提交。
+            // 没有可核对的正文就不登记指纹——这样的记录对谁都不作保（[isPairedTag] 带版本核对时不算配对）
+            val confirmedBody = if (event.updatedAtMs == expectedUpdatedAtMs) {
+                event.icalendarData
+            } else {
+                expectedGeneration?.let { gen -> selectPutSubmissionRecord(eventId)?.takeIf { it.generation == gen && it.href == resolvedHref }?.ics }
+            }
+            recordTagPair(eventId, resolvedHref, newEtag, confirmedBody, TagPairSource.PUT, expectedGeneration ?: existing?.generation ?: 0)
+        }
         if (event.updatedAtMs == expectedUpdatedAtMs) {
             if (event.deletedAtMs != null || existing?.opKind == OutboxOpKind.DELETE) {
                 // 远端 DELETE 成功（含 404/410）：本地行与 outbox 一起物理删除
@@ -1236,8 +1366,9 @@ class EventRepository(
         }
         if (reshaped != null) {
             writeOutbox(reshaped)
-            // 获确认的那次提交此刻确实在服务器上：转存为它所在路径上的基线，下一轮条件 PUT 若因它而 412，才能认出是本行自己的写入并继续推送
-            if (reshaped.opKind != OutboxOpKind.DELETE) rolloverSubmissionToBaseline(eventId) else clearPutSubmission(eventId)
+            // 获确认的那次提交此刻确实在服务器上：转存为它所在路径上的基线，下一轮条件 PUT 若因它而 412，才能认出是本行自己的写入并继续推送。
+            // 改成了删除（在途写入的墓碑）：留痕原样保留，墓碑凭它判断这条路径上的副本是「已确认」还是「只可探测」
+            if (reshaped.opKind != OutboxOpKind.DELETE) rolloverSubmissionToBaseline(eventId)
         }
         return false
     }
@@ -1258,11 +1389,12 @@ class EventRepository(
         expectedTargetCalendarId: String? = null,
         directResponseEtag: String? = newEtag,
         confirmedIcs: String? = null,
+        expectedGeneration: Long? = null,
     ): Event = db.transaction { tx ->
         val event = tx.selectEventById(eventId) ?: throw IllegalArgumentException("事件不存在")
         val existing = tx.selectOutbox(eventId)
         // 步骤 1 实际获确认的正文：改往其它日历 / 在途删除时，为已落盘副本生成的墓碑也以它为准（而非可能在途编辑过的行正文）
-        val confirmed = confirmedIcs?.let { PutSubmission(checkNotNull(newHref), it, uploadedVersion ?: event.updatedAtMs) }
+        val confirmed = confirmedIcs?.let { PutSubmission(checkNotNull(newHref), it, uploadedVersion ?: event.updatedAtMs, result = PutResult.CONFIRMED) }
         if (expectedTargetCalendarId != null && existing?.opKind == OutboxOpKind.DELETE) {
             if (newHref != null && existing.targetCalendarId != expectedTargetCalendarId) {
                 tx.retireStaleUploadedTarget(event, expectedTargetCalendarId, newHref, directResponseEtag, clock(), confirmed)
@@ -1270,6 +1402,7 @@ class EventRepository(
                 tx.finishAcknowledgePushed(
                     eventId, directResponseEtag, newHref, uploadedVersion ?: event.updatedAtMs,
                     expectedTargetCalendarId = expectedTargetCalendarId, directResponseEtag = directResponseEtag,
+                    clearEtagOnConfirm = true,
                 )
             }
             return@transaction tx.selectEventById(eventId) ?: event
@@ -1282,27 +1415,49 @@ class EventRepository(
             }
             return@transaction tx.selectEventById(eventId) ?: event
         }
+        if (expectedGeneration != null && existing != null && existing.generation != expectedGeneration) {
+            // 迟到的步骤 1 回执属于被改派取代的那一代操作：当前世代（同一字面路径上的新 MOVE）尚未获确认，不能凭上一代的回执进入清理态。
+            // 那次写入的留痕（已确认的尝试 + 强标签）原样保留，当前世代在自己的那一轮 412 对账时按标签认领
+            return@transaction tx.selectEventById(eventId) ?: event
+        }
         val activeMove = existing ?: throw IllegalStateException("MOVE 不在待推送队列中")
         if (activeMove.opKind != OutboxOpKind.MOVE) throw IllegalStateException("outbox 当前不是 MOVE")
         val resolvedHref = newHref ?: event.remoteHref
         // 目标 href 上可能还留着此前拉取到的占位资源行（远端已删、其间未再拉取）：写入前淘汰，避免撞 UNIQUE(calendar_id, remote_href)
         tx.evictStaleCleanAtHref(event.calendarId, resolvedHref, eventId)
-        // 校验值只跟着它所绑定的那份资源走：绑定路径不变时才允许沿用行上已有的 ETag；路径变了就必须用这次确认拿到的证据，没有就留空
-        // （绝不把源路径 / 旧绑定的标签带到迁入路径上）
+        // 步骤 1 获确认后，行上的校验值只取这次确认拿到的标签：没带回可验证的标签就留 NULL，
+        // 绝不沿用源路径 / 旧绑定的旧标签（它绑定的是已被覆盖或已迁走的远端版本，不代表迁入路径上的正文）
         tx.exec(
             "UPDATE events SET remote_href = ?, etag = ? WHERE id = ?",
-            resolvedHref, if (resolvedHref == null || resolvedHref == event.remoteHref) newEtag ?: event.etag else newEtag, eventId,
+            resolvedHref, newEtag, eventId,
         )
-        tx.writeOutbox(activeMove.copy(targetHref = null, attemptCount = 0, lastError = null, nextAttemptAtMs = clock()))
+        if (newEtag != null && resolvedHref != null) {
+            tx.recordTagPair(eventId, resolvedHref, newEtag, confirmedIcs, TagPairSource.MOVE_TARGET, expectedGeneration ?: activeMove.generation)
+        }
+        val confirmedTargetEtag = if (confirmedIcs != null) directResponseEtag ?: newEtag else null
         val confirmedVersion = uploadedVersion ?: event.updatedAtMs
+        // 步骤 1 获确认的事实固定进清理态：目标字面路径、整份正文、目标自己的标签（无标签服务端为 null）。
+        // 升级前入队的遗留清理态没有这些列，门禁只能由行自身在目标路径上的绑定重建。
+        val cleanup = activeMove.copy(
+            targetHref = null, attemptCount = 0, lastError = null, nextAttemptAtMs = clock(),
+            confirmedTargetHref = resolvedHref,
+            confirmedTargetIcs = confirmedIcs,
+            confirmedTargetEtag = confirmedTargetEtag,
+        )
+        tx.writeOutbox(cleanup)
         if (confirmedIcs != null) {
-            // 步骤 1 获确认的正文与 href / 版本一起落为提交记录：这是服务器上此刻确实存在的那份，之后生成清理墓碑 / 对账只认它
-            tx.exec(
-                """INSERT INTO sync_put_submissions (event_id, href, icalendar_data, event_version) VALUES (?, ?, ?, ?)
-                   ON CONFLICT(event_id) DO UPDATE SET
-                       href = excluded.href, icalendar_data = excluded.icalendar_data, event_version = excluded.event_version, rejected = 0""",
-                eventId, resolvedHref, confirmedIcs, confirmedVersion,
-            )
+            checkNotNull(resolvedHref)
+            // 确认记录：本世代在那条路径上已确认的那次尝试就是它；引擎没有单独留痕的确认（对账采纳）在这里补一条已确认记录
+            val stored = tx.selectOutbox(eventId) ?: cleanup
+            val already = tx.selectPutAttemptsAt(eventId, resolvedHref).any { it.confirmed && it.ics == confirmedIcs }
+            if (!already) {
+                tx.insertPutAttempt(
+                    stored, event.copy(icalendarData = confirmedIcs, updatedAtMs = confirmedVersion), resolvedHref,
+                    PutCondition.NONE, null, PutResult.CONFIRMED, confirmedTargetEtag, clock(),
+                )?.let { tx.projectPutSubmission(eventId, it) }
+            } else if (uploadedVersion != null) {
+                tx.exec("UPDATE sync_put_submissions SET event_version = ? WHERE event_id = ?", uploadedVersion, eventId)
+            }
         } else if (uploadedVersion != null) {
             tx.exec("UPDATE sync_put_submissions SET event_version = ? WHERE event_id = ?", uploadedVersion, eventId)
         }
@@ -1317,13 +1472,80 @@ class EventRepository(
         tx.retireStaleUploadedTarget(event, uploadedCalendarId, uploadedHref, uploadedEtag, clock())
     }
 
+    /**
+     * 记录一对「字面路径 + 标签 + 完整表示」的观测凭据（`sync_tag_pairs`）：只有引擎亲自把这份正文和这个标签一起读到
+     * （REPORT 内联 / GET 回读）或亲自把自己写的正文确认到这个标签上时才登记。行上的 ETag 只在配对之后才能作为条件写入 / 删除的校验值，
+     * 升级前留下的、来源无法追溯的强标签一律按弱证据处理（先 GET 同字面路径重新配对）。
+     *
+     * [version] 是这次配到的那份完整正文：登记它的明确指纹（[IcsEditor.representationFingerprint]），之后带版本核对（[isPairedTag]）时
+     * 只有指纹相符的记录才算数——同一路径上标签被复用的另一份正文不能借这一对作保。指纹算不出来（正文不是 iCalendar）的观测不登记：
+     * 没有指纹的记录对谁都不作保。[source] 记录凭据从哪来，[generation] 记录登记时未决操作的世代。
+     * 同一（事件、路径、标签）重复登记时以后到的观测为准（`INSERT OR REPLACE`），旧表示的指纹不残留。
+     */
+    private fun SqlTx.recordTagPair(
+        eventId: String,
+        href: String?,
+        etag: String?,
+        version: String?,
+        source: TagPairSource,
+        generation: Long = 0,
+    ) {
+        if (href.isNullOrBlank() || etag.isNullOrBlank()) return
+        val fingerprint = version?.let { icsEditor.representationFingerprint(it) } ?: return
+        exec(
+            "INSERT OR REPLACE INTO sync_tag_pairs (event_id, href, etag, icalendar_data, observed_at_ms, content_fp, source, generation) " +
+                "VALUES (?, ?, ?, '', ?, ?, ?, ?)",
+            eventId, href, etag, clock(), fingerprint, source.name, generation,
+        )
+    }
+
+    /**
+     * 行上的强标签 [etag] 是否是引擎在字面路径 [href] 上亲自配对过的（见 [recordTagPair]）。
+     * 带 [version] 时还要求这份完整正文的指纹与登记时的一致：路径上标签被复用的另一份正文不算配对过。
+     */
+    fun isPairedTag(eventId: String, href: String?, etag: String?, version: String? = null): Boolean {
+        if (href.isNullOrBlank() || etag.isNullOrBlank()) return false
+        val expected = version?.let { icsEditor.representationFingerprint(it) } ?: if (version != null) return false else null
+        return db.transaction { tx -> tx.hasTagPair(eventId, href, etag, expected) }
+    }
+
+    /** 作废一对观测凭据：服务器已证明这条路径上这份标签对应的表示不是登记时那份（如删除条件被拒）之后，它不再为任何操作作保。 */
+    fun invalidateTagPair(eventId: String, href: String?, etag: String?) = db.transaction { tx ->
+        if (href.isNullOrBlank() || etag.isNullOrBlank()) return@transaction
+        tx.exec("DELETE FROM sync_tag_pairs WHERE event_id = ? AND href = ? AND etag = ?", eventId, href, etag)
+    }
+
+    private fun SqlTx.hasTagPair(eventId: String, href: String, etag: String, fingerprint: String? = null): Boolean = query(
+        "SELECT content_fp FROM sync_tag_pairs WHERE event_id = ? AND href = ? AND etag = ? LIMIT 1", eventId, href, etag,
+    ) { if (it.isNull(0)) null else it.string(0) }.any { it != null && (fingerprint == null || it == fingerprint) }
+
+    /** 这对观测凭据是否带明确指纹（升级前只有路径 + 标签 + 正文的旧记录不算：它们的正文与标签是否同一次读到无从核实）。 */
+    private fun SqlTx.hasFingerprintedTagPair(eventId: String, href: String, etag: String): Boolean = query(
+        "SELECT content_fp FROM sync_tag_pairs WHERE event_id = ? AND href = ? AND etag = ? LIMIT 1", eventId, href, etag,
+    ) { if (it.isNull(0)) null else it.string(0) }.any { !it.isNullOrBlank() }
+
+    /** 把 [fromEventId] 在（[href]、[etag]）上登记过的凭据原样转给 [toEventId]（凭据随路径走：谁接手这条路径谁接手）。 */
+    private fun SqlTx.copyTagPair(fromEventId: String, toEventId: String, href: String, etag: String) {
+        exec(
+            "INSERT OR REPLACE INTO sync_tag_pairs (event_id, href, etag, icalendar_data, observed_at_ms, content_fp, source, generation) " +
+                "SELECT ?, href, etag, '', observed_at_ms, content_fp, source, generation FROM sync_tag_pairs " +
+                "WHERE event_id = ? AND href = ? AND etag = ?",
+            toEventId, fromEventId, href, etag,
+        )
+    }
+
+    /** 这条路径换到了别的标签（[keepEtag] 之外）：旧标签上的凭据已不代表路径上现在的表示，一并作废。 */
+    private fun SqlTx.reclaimTagPairs(eventId: String, href: String, keepEtag: String?) {
+        exec("DELETE FROM sync_tag_pairs WHERE event_id = ? AND href = ? AND etag != ?", eventId, href, keepEtag ?: "")
+    }
+
     private fun SqlTx.attachEtagToTombstone(tombstone: Event, uploadedEtag: String) {
         if (tombstone.etag != null) return
         exec("UPDATE events SET etag = ? WHERE id = ?", uploadedEtag, tombstone.id)
+        tombstone.remoteHref?.let { recordTagPair(tombstone.id, it, uploadedEtag, tombstone.icalendarData, TagPairSource.PUT) }
         selectOutbox(tombstone.id)?.let { existingDel ->
             writeOutbox(existingDel.copy(oldEtag = uploadedEtag))
         }
-        clearPutSubmission(tombstone.id)
     }
 
     private fun SqlTx.retireStaleUploadedTarget(
@@ -1334,11 +1556,12 @@ class EventRepository(
         now: Long,
         submission: PutSubmission? = null,
     ) {
+        // 那次写入的留痕（真实结果、操作类型、世代、请求条件）随路径走：谁接手这条路径谁接手，不删、也不改写成别的结果
         val effectiveSubmission = submission ?: selectPutSubmission(event.id)
-        if (selectPutSubmission(event.id)?.href == uploadedHref) clearPutSubmission(event.id)
         if (event.calendarId == uploadedCalendarId && event.remoteHref == uploadedHref) return
         val alreadyQueued = selectEvent("calendar_id = ? AND remote_href = ? AND deleted_at_ms IS NOT NULL", uploadedCalendarId, uploadedHref)
         if (alreadyQueued != null) {
+            transferPutAttempts(event.id, alreadyQueued.id, uploadedHref)
             if (uploadedEtag != null) attachEtagToTombstone(alreadyQueued, uploadedEtag)
             return
         }
@@ -1352,11 +1575,17 @@ class EventRepository(
         )
         insertEvent(tombstone)
         writeOutbox(checkNotNull(outbox.merge(null, tombstone, NewOp.Delete(uploadedHref, uploadedEtag), now)))
-        if (uploadedEtag == null && effectiveSubmission != null) {
-            exec(
-                "INSERT OR IGNORE INTO sync_put_submissions (event_id, href, icalendar_data, event_version) VALUES (?, ?, ?, ?)",
-                tombstone.id, uploadedHref, effectiveSubmission.ics, effectiveSubmission.eventVersion,
-            )
+        if (uploadedEtag != null) recordTagPair(tombstone.id, uploadedHref, uploadedEtag, tombstone.icalendarData, TagPairSource.PUT)
+        transferPutAttempts(event.id, tombstone.id, uploadedHref)
+        if (effectiveSubmission != null && effectiveSubmission.attemptNo == null) {
+            // 步骤 1 获确认而引擎没有单独留痕（对账采纳时补记的已确认事实）：没有可转交的尝试，按真实的写入操作补一条已确认记录
+            selectOutbox(tombstone.id)?.let { queued ->
+                insertPutAttempt(
+                    queued, tombstone.copy(icalendarData = effectiveSubmission.ics, updatedAtMs = effectiveSubmission.eventVersion),
+                    uploadedHref, effectiveSubmission.condKind, effectiveSubmission.condEtag, effectiveSubmission.result, null, now,
+                    opKind = OutboxOpKind.MOVE,
+                )?.let { projectPutSubmission(tombstone.id, it) }
+            }
         }
     }
 
@@ -1377,6 +1606,7 @@ class EventRepository(
         remoteHref: String? = null,
         expectedOpKind: OutboxOpKind? = null,
         expectedEvent: Event? = null,
+        expectedGeneration: Long? = null,
     ): Boolean = db.transaction { tx ->
         val event = tx.selectEventById(eventId) ?: return@transaction false
         if (expectedEvent != null &&
@@ -1388,6 +1618,8 @@ class EventRepository(
         if (expectedTargetCalendarId != null && queued != null && queued.targetCalendarId != expectedTargetCalendarId) {
             return@transaction false
         }
+        // 这次拒绝只属于发起推送的那一代操作：outbox 已是新世代（再编辑 / 改派 / 还原）时不落错误、不删新待办
+        if (expectedGeneration != null && queued != null && queued.generation != expectedGeneration) return@transaction false
         if (expectedOpKind != null && queued != null && queued.opKind != expectedOpKind) return@transaction false
         if (event.syncStatus == SyncStatus.CLEAN) throw IllegalStateException("CLEAN 事件不能标记为错误")
         // 出错后基线不再有采纳意义（行不再处于重建 / 回迁推送中），随错误一并清除
@@ -1408,14 +1640,19 @@ class EventRepository(
             )
         }
         if (queued?.opKind != OutboxOpKind.DELETE ||
-            (queued.oldRemoteHref == event.remoteHref && queued.targetHref == null && tx.selectPutSubmission(event.id) == null)
+            (queued.oldRemoteHref == event.remoteHref && queued.targetHref == null && tx.selectUnrejectedPutSubmission(event.id) == null)
         ) {
             tx.exec("DELETE FROM sync_outbox WHERE event_id = ?", eventId)
         }
         true
     }
 
-    /** 推送失败且不可自动恢复（4xx）：ERROR + last_error；可附带远端版本供「还原远端」。[replaceSnapshot] 为 true 时即使传入 null 也覆盖清除旧快照。 */
+    /**
+     * 推送失败且不可自动恢复（4xx）：ERROR + last_error；可附带远端版本供「还原远端」。[replaceSnapshot] 为 true 时即使传入 null 也覆盖清除旧快照。
+     *
+     * [expectedGeneration]：在途操作携带的 outbox 世代。带上时事务内重读 outbox，若已是别的世代（请求在途期间行被改派成新一代操作），
+     * 则本次落错整笔放弃：新一代操作的状态与快照不被旧结果冻结，它的收尾由自己的流程完成。
+     */
     fun markError(
         eventId: String,
         message: String,
@@ -1423,9 +1660,14 @@ class EventRepository(
         remoteEtag: String? = null,
         replaceSnapshot: Boolean = false,
         remoteHref: String? = null,
+        expectedGeneration: Long? = null,
     ) {
         db.transaction { tx ->
             val event = tx.selectEventById(eventId) ?: throw IllegalArgumentException("事件不存在")
+            if (expectedGeneration != null) {
+                val queued = tx.selectOutbox(eventId)
+                if (queued != null && queued.generation != expectedGeneration) return@transaction
+            }
             if (event.syncStatus == SyncStatus.CLEAN) throw IllegalStateException("CLEAN 事件不能标记为错误")
             if (replaceSnapshot || remoteIcs != null) {
                 // 带新正文时快照三元组（正文 / ETag / 来源 href）整组写入，不与更早的快照拼接：新正文配旧 ETag 是假的「可还原版本」
@@ -1435,6 +1677,8 @@ class EventRepository(
                        WHERE id = ?""",
                     message, remoteIcs, remoteEtag, remoteHref, clock(), eventId,
                 )
+                // 快照正文与标签来自同一次 GET 回读：登记观测配对，用户「保留本地」后据此带条件重推/重删
+                if (storedStrongToken(remoteEtag) != null) tx.recordTagPair(eventId, remoteHref, remoteEtag, remoteIcs, TagPairSource.GET)
             } else {
                 tx.exec(
                     """UPDATE events SET sync_status = 'ERROR', last_error = ?, updated_at_ms = ?
@@ -1702,7 +1946,10 @@ class EventRepository(
         if (old.syncStatus == SyncStatus.DELETED_LOCAL) throw IllegalStateException("事件已删除")
         val conflict = old.syncStatus == SyncStatus.CONFLICT
         val retryMove = if (conflict) null else failedMoveRetryOp(old, newCalendarId)
-        if (retryMove != null) clearPutSubmission(old.id)
+        if (retryMove != null) {
+            clearPutSubmission(old.id)
+            exec("DELETE FROM sync_outbox WHERE event_id = ?", old.id)
+        }
         val status = when {
             conflict -> SyncStatus.CONFLICT
             old.syncStatus == SyncStatus.NEW_LOCAL -> SyncStatus.NEW_LOCAL
@@ -1722,17 +1969,26 @@ class EventRepository(
     }
 
     /** 合并 outbox 并回写副作用：退化回 UPDATE 时恢复 `remote_href/etag` 为 MOVE 的 old_*；CREATE+DELETE 抵消时事件行一并删除；改目标时接管未确认的旧提交。 */
+    /** CREATE 的 PUT 已发出且可能落盘（目标路径上有结果未知或已获确认的尝试）：服务器上可能留有这份副本，删除它时不能抵消成物理删除。 */
+    private fun SqlTx.possiblyLandedCreatePut(existing: OutboxEntry?): Boolean {
+        if (existing?.opKind != OutboxOpKind.CREATE || existing.targetHref == null) return false
+        val target = canonicalPathForCompare(existing.targetHref) ?: return false
+        return selectUnrejectedPutSubmission(existing.eventId)?.href?.let { canonicalPathForCompare(it) } == target
+    }
+
     private fun SqlTx.applyOutbox(existing: OutboxEntry?, old: Event, newOp: NewOp, now: Long) {
         if (existing == null && old.syncStatus == SyncStatus.CLEAN && old.remoteHref != null) {
             // 编辑基线：已同步的行第一次产生本地改动时，记下它在这个路径上确认过的远端正文——行上没有强 ETag 可作条件时，
             // 只有远端仍是这份已知正文（其间没有他端改动）才允许用 GET 自带的强 ETag 条件写入
-            recordRecreateBaseline(old.id, old.remoteHref, old.icalendarData)
+            recordRecreateBaseline(old.id, old.remoteHref, old.icalendarData, RecreateBaselineKind.CONFIRMED)
         }
         val previousMove = existing?.takeIf { it.opKind == OutboxOpKind.MOVE }
+        // 改派/撤销旧目标时只拿「结果未明或已落盘」的那次提交去核对旧路径：被服务器明确拒绝的提交（rejected）
+        // 从未落到任何路径上，不能成为删除旧路径副本的凭据
         val priorPut = if (existing != null && !existing.isMoveCleanupOnly &&
             (existing.opKind == OutboxOpKind.CREATE || existing.opKind == OutboxOpKind.MOVE)
-        ) selectPutSubmissionRecord(old.id) else null
-        val merged = outbox.merge(existing, old, newOp, now)
+        ) selectUnrejectedPutSubmission(old.id) else null
+        val merged = outbox.merge(existing, old, newOp, now, unconfirmedCreateLanded = possiblyLandedCreatePut(existing))
         if (existing != null && !existing.isMoveCleanupOnly && existing.targetHref != null &&
             (merged == null || merged.targetCalendarId != existing.targetCalendarId)
         ) {
@@ -1778,7 +2034,7 @@ class EventRepository(
         // 同 [canRestoreRemoteVersion]：outbox 已空 + 行已绑定 + 提交记录停在绑定路径时，只有来源 href 确属绑定路径的快照才可还原
         val failedMoveTarget = snapshotIsFailedMoveTarget(old)
         val unconfirmedAtBoundHref = existingOutbox == null && old.deletedAtMs == null && old.remoteHref != null &&
-            selectPutSubmission(old.id)?.href == old.remoteHref && !failedMoveTarget
+            selectUnrejectedPutSubmission(old.id)?.href == old.remoteHref && !failedMoveTarget
         if (unconfirmedAtBoundHref && canonicalPathForCompare(old.conflictRemoteHref) != canonicalPathForCompare(old.remoteHref)) {
             throw IllegalStateException("原日历清理记录已丢失，不能直接将原日历版本还原到当前日历")
         }
@@ -1787,6 +2043,21 @@ class EventRepository(
         }
 
         val cleanupMove = existingOutbox?.takeIf { it.opKind == OutboxOpKind.MOVE && it.isMoveCleanupOnly }
+        // 快照来源是 MOVE 的目标路径，且行已改派到目标日历（步骤 1 已确认、行绑在目标路径上；清理源副本期间目标被他人改写 / 顶替，
+        // 或最后一次 GET 目标失联时记下的失败迁移快照）：还原的是**目标路径上观测到的那份版本**——按快照来源选择日历、路径与动作：
+        // 行继续留在目标日历、绑定目标路径，接受快照自己的正文与标签；待清理的源 DELETE 随之撤销（用户选择接受目标上的现状，
+        // 不再由这次还原去删源副本，源副本下次拉取作为独立资源进来），既不生成目标 DELETE 墓碑，也不把目标上观测到的正文 / 标签
+        // 安到源资源头上。只有快照确属目标路径（行此刻的绑定路径，或 MOVE 已确认的落点）才走这条规则，来源属源路径的快照仍按下面的源端还原处理
+        val confirmedTarget = cleanupMove?.takeIf { it.targetCalendarId == old.calendarId }?.let { move ->
+            when {
+                snapshotIsBoundResource(old) -> old.remoteHref
+                move.confirmedTargetHref != null && sameResourcePath(old.calendarId, old.conflictRemoteHref, move.confirmedTargetHref) -> move.confirmedTargetHref
+                else -> null
+            }
+        }
+        if (cleanupMove != null && confirmedTarget != null) {
+            return RestoreTarget(confirmedTarget, old.calendarId, null, null, null, false)
+        }
         val queued = existingOutbox?.takeIf { it.opKind == OutboxOpKind.DELETE }
         val failedDeletePath = if (isRestoreProbeGate(old, queued)) null else queued?.targetHref
         // 从未获确认远端路径的 ERROR 行（备用路径上的 CREATE 认领 / 认领后的 UPDATE 被 412 / 403 拒绝）：可还原快照取自本行最后一次
@@ -1820,26 +2091,103 @@ class EventRepository(
         return if (literal != null || isSharedPath(calendarId, href)) literal else sharing.singleOrNull()
     }
 
-    /** 还原落库前的事务内复核：目标路径上的占位行只能是 `CLEAN` 且与快照同一版本的过期重复，否则原地保留并拒绝还原。 */
+    /** 还原落库前的事务内复核：目标路径上的占位行只能是 `CLEAN` 且与快照同一版本的过期重复，否则原地保留并拒绝还原（整笔回滚）。 */
     private fun SqlTx.requireRestorableOccupant(occupant: Event?, remoteIcs: String, remoteEtag: String?) {
         if (occupant == null) return
         if (occupant.syncStatus == SyncStatus.CLEAN && sameRestoredVersion(occupant, remoteIcs, remoteEtag)) return
-        throw IllegalStateException(
+        throw RestoreRejectedException(
             if (occupant.syncStatus == SyncStatus.CLEAN) "目标路径上的日程已有更新的版本，不能直接还原过期的远端版本" else "目标路径上已有待处理的日程，不能直接还原远端版本",
         )
     }
 
     /**
-     * 占位行与快照是否同一版本：两边都是**强** ETag 且令牌相同（忽略引号），或整份正文（规范化行尾后）相同。
+     * 占位行与快照是否同一版本：**只认整份正文**（规范化行尾后）相同。
      * 正文相同就是同一份表示：强标签可能因服务器重新保存 / 换了标签算法而不同，不构成版本差异，不能据此把同一版本的 CLEAN 占位行
-     * 当成「更新的版本」挡住还原入口。任一边缺 ETag 或是弱校验（`W/"…"` 只声称语义等价，弱标签的不透明值与强标签相同不代表是同一份正文）
-     * 时只能比整份正文。
+     * 当成「更新的版本」挡住还原入口。标签相同而正文不同则是另一份版本——标签是不透明令牌，同令牌不同正文（他端以同一标签写入
+     * 另一份表示、或标签复用）时若按标签判为同一版本，还原事务会淘汰一份正文不同的 CLEAN 行；[remoteEtag] 只供调用方记录，不参与判定。
      */
     private fun sameRestoredVersion(occupant: Event, remoteIcs: String, remoteEtag: String?): Boolean {
-        val a = storedStrongToken(occupant.etag)
-        val b = storedStrongToken(remoteEtag)
-        if (a != null && b != null && a == b) return true
         return normalizedBody(occupant.icalendarData) == normalizedBody(remoteIcs)
+    }
+
+    /**
+     * 预览时的标签与这次观测到的标签是否同一枚：预览与观测**都没有标签**（同为空 / 空白）才是无从比对、只按正文；
+     * 只有一边为空不能算同一枚——预览没有拿到标签、这次观测却带着标签（或反过来），说明两次看到的不是同一次表示，
+     * 据此淘汰一份正文相同的 CLEAN 占位会把一个带标签的版本当成过期缓存清掉。两边都是强标签时比令牌，其余按落库原文比较。
+     */
+    private fun sameObservedTag(preview: String?, observed: String?): Boolean {
+        val previewBlank = preview.isNullOrBlank()
+        val observedBlank = observed.isNullOrBlank()
+        if (previewBlank && observedBlank) return true
+        if (previewBlank || observedBlank) return false
+        val a = storedStrongToken(preview)
+        val b = storedStrongToken(observed)
+        if (a != null && b != null) return a == b
+        return preview.trim() == observed.trim()
+    }
+    /**
+     * 只读探测墓碑：行已被删除、挂着 DELETE，而它在 [href] 上的写入只有结果未知的尝试（从未获确认）。
+     * 这条路径上的资源不归它认领也不由它删除——拉取让资源单独成行，由用户核对后处理。
+     *
+     * 与同步层 `DefaultSyncEngine.unconfirmedNewTargetAt` 同一套判定：除了未知的非 UPDATE / DELETE 尝试，升级前留下的试探性墓碑
+     * （删除意图只记在 outbox 的 `old_remote_href` 里；行没有绑在任何远端路径上，尝试表里也没有它的记录）同样算——
+     * 判定条件是：没有获确认的尝试、行上没有远端路径、行上的强标签也不是引擎在这条路径上亲自配对过（带指纹的凭据）的那一枚。
+     */
+    internal fun SqlTx.isProbeOnlyTombstoneAt(row: Event, href: String): Boolean {
+        if (row.deletedAtMs == null) return false
+        if (selectOutbox(row.id)?.opKind != OutboxOpKind.DELETE) return false
+        val attempts = selectPutAttemptsAt(row.id, href)
+        if (attempts.any { it.confirmed }) return false
+        if (attempts.any { it.result == PutResult.UNKNOWN && it.opKind != OutboxOpKind.UPDATE && it.opKind != OutboxOpKind.DELETE }) return true
+        if (!row.remoteHref.isNullOrBlank()) return false
+        val strong = storedStrongToken(row.etag) ?: return true
+        return !hasFingerprintedTagPair(row.id, href, strong)
+    }
+
+    /** 带快照的出错 / 冲突行此刻的快照版本；一轮同步开始时取一份，作为 [refreshSnapshotsObservedAt] 的基线。 */
+    internal fun snapshotVersions(): Map<String, SnapshotVersion> = db.transaction { tx ->
+        tx.selectEvents("sync_status IN ('ERROR', 'CONFLICT') AND conflict_remote_ics IS NOT NULL AND conflict_remote_deleted = 0")
+            .associate { it.id to SnapshotVersion.of(it) }
+    }
+
+    /**
+     * 一轮同步的拉取明确读到了哪些路径上的哪个版本：逐条换进以该路径为来源的快照（规则见下方事务内函数）。
+     * 只动「自本轮开始以来没被写过」的快照：推送阶段刚从直接读取得到的快照、本轮拉取处理过程中刚落下的快照，
+     * 都不被同一轮的 REPORT 观测覆盖——同一份资源的两次读取只在标签写法 / 行尾上不同，以先读到的为准，下一轮同步再核对。
+     */
+    internal fun refreshSnapshotsObservedAt(observations: Collection<SnapshotObservation>, baseline: Map<String, SnapshotVersion>) =
+        db.transaction { tx ->
+            for (observation in observations) {
+                tx.refreshSnapshotsObservedAt(
+                    observation.href, canonicalPathForCompare(observation.href), observation.etag, observation.ics, zoneProvider(),
+                ) { holder -> baseline[holder.id] == SnapshotVersion.of(holder) }
+            }
+        }
+
+    /**
+     * 同步明确读到某条路径上的版本时，刷新以这条路径为快照来源的出错 / 冲突行（§6.2：同步读到重排版本时可以存入整对正文与其自己的标签，
+     * 用户须再次确认）。只在用户看到的原文确实变了时换入：只重排属性也改变原文，照样换入；只差 CRLF/LF 或首尾空白不是新版本，
+     * 正文相同而只有标签不同也不改写快照（不把快照改写成「更新的版本」，不从别的读取借标签）。读到的不属于该行槽位（异物 / 槽位不明）、
+     * 或来自同一规范路径的另一种拼写（未消歧别名，可能是另一份独立资源）时不碰快照。读面板不调用本函数。
+     */
+    private fun SqlTx.refreshSnapshotsObservedAt(
+        href: String, hrefKey: String?, etag: String?, ics: String, systemZone: ZoneId, eligible: (Event) -> Boolean = { true },
+    ) {
+        if (hrefKey == null) return
+        val holders = selectEvents(
+            "sync_status IN ('ERROR', 'CONFLICT') AND conflict_remote_ics IS NOT NULL AND conflict_remote_deleted = 0",
+        )
+        for (holder in holders) {
+            if (!eligible(holder)) continue
+            val snapshotIcs = holder.conflictRemoteIcs ?: continue
+            if (holder.conflictRemoteHref != href || canonicalPathForCompare(holder.conflictRemoteHref) != hrefKey) continue
+            if (sameSnapshotText(ics, snapshotIcs)) continue
+            if (!matchesRestorableSlot(holder, ics, systemZone)) continue
+            exec(
+                "UPDATE events SET conflict_remote_ics = ?, conflict_remote_etag = ?, conflict_remote_href = ?, conflict_remote_deleted = 0 WHERE id = ?",
+                ics, etag, href, holder.id,
+            )
+        }
     }
 
     // 缺 ETag 时按正文比对：GET 与 REPORT 返回的行尾（CRLF / LF）可能不同，不构成版本差异
@@ -1864,18 +2212,80 @@ class EventRepository(
     }
 
     /**
-     * 还原的占位核对（[canRestoreRemoteVersion] 与 [restoreRemoteVersion] 共用）：目标路径上已有带待办 / 冲突 / 错误的行 ⇒ 拒绝还原并原地保留；
-     * 已有 CLEAN 但与快照不同版本的行 ⇒ 快照已过期，先把它刷新成占位行版本（本事务立即提交，面板随后展示的就是最新已知版本）再拒绝，
-     * 用户确认后再点一次即可还原这份新版本。无法确定还原目标的状态交由 [restoreRemote] 的原规则处理，这里不拦截。
+     * 还原的占位核对（[canRestoreRemoteVersion] 与 [restoreRemoteVersion] 共用），**只读**：目标路径上已有带待办 / 冲突 / 错误的行，或已有 CLEAN 但与快照
+     * 不是同一版本的行 ⇒ 证据不足，拒绝还原并原地保留，不改动任何数据（打开面板、重复打开、被拒绝的点击都没有持久化副作用）。
+     * 不同正文的 CLEAN 占位由同步层对快照来源的准确路径重新读取后再决定：服务端仍是快照这一版 ⇒ 过期的占位让位；服务端是占位这一版或第三版 ⇒
+     * 把整对观测（正文 + 它自己的标签）存入快照、交用户再次确认（[snapshotsBlockedByCleanOccupant] / [resolveBlockedSnapshot]）。
+     * 无法确定还原目标的状态交由 [restoreRemote] 的原规则处理，这里不拦截。
      */
     private fun occupantBlocksRestore(eventId: String): Boolean = db.transaction { tx ->
         val old = tx.selectEventById(eventId) ?: return@transaction false
         tx.occupantBlocksRestore(old, zoneProvider())
     }
 
+    /** 还原入口被「不同正文的 CLEAN 占位」挡住的快照：等待同步层对快照来源的准确路径重新读取（[resolveBlockedSnapshot]）。 */
+    internal class BlockedSnapshot(val row: Event, val occupant: Event)
+
+    /** 所有被不同正文的 CLEAN 占位挡住还原入口的冲突 / 错误行（每次同步后由同步层重新核对；通常为空）。 */
+    internal fun snapshotsBlockedByCleanOccupant(): List<BlockedSnapshot> = db.transaction { tx ->
+        val zone = zoneProvider()
+        val blocked = mutableListOf<BlockedSnapshot>()
+        val rows = tx.selectEvents(
+            "sync_status IN (?, ?) AND conflict_remote_ics IS NOT NULL AND conflict_remote_deleted = 0",
+            arrayOf(SyncStatus.CONFLICT.storageKey, SyncStatus.ERROR.storageKey), orderBy = "id",
+        )
+        for (row in rows) {
+            val target = try {
+                tx.restoreTarget(row, zone)
+            } catch (e: IllegalStateException) {
+                continue
+            }
+            val occupant = tx.occupantAt(target.calendarId, target.remoteHref, row.id) ?: continue
+            val remoteIcs = row.conflictRemoteIcs ?: continue
+            if (occupant.syncStatus == SyncStatus.CLEAN && !sameRestoredVersion(occupant, remoteIcs, row.conflictRemoteEtag)) {
+                blocked += BlockedSnapshot(row, occupant)
+            }
+        }
+        blocked
+    }
+
     /**
-     * 事务内的占位核对（[occupantBlocksRestore] 与 [restoreChecked] 共用）：对事务内读到的行 [old] 判断。
-     * 快照过期时在本事务内刷新快照并返回 true（调用方若在事务外拒绝还原，刷新随本事务提交）。
+     * 同步层对 [blocked] 快照来源的准确路径重新 GET 后的结果落库（一次 [RemoteSnapshot] 式的比较并交换；核对期间行、占位或占位所依赖的还原目标路径已变 ⇒ 过期观测，零写）：
+     * - 服务端仍是快照这一版（整份正文一致且标签也与快照匹配）⇒ 占位只是同一路径上过期的缓存，确无待办时淘汰它，还原入口随即放行；
+     * - 服务端是占位这一版或第三版（含正文相同但标签不同）⇒ 整对换入（正文 + 这次 GET 自己的标签，来源仍是同一路径），面板展示新版本，用户再次确认后才能还原；
+     *   只接受仍是本行实例（或实例身份无法确认）的正文，确定是异物的观测不写入快照。
+     */
+    internal fun resolveBlockedSnapshot(blocked: BlockedSnapshot, observedIcs: String, observedEtag: String?): Boolean = db.transaction { tx ->
+        val row = tx.selectEventById(blocked.row.id) ?: return@transaction false
+        val occupant = tx.selectEventById(blocked.occupant.id) ?: return@transaction false
+        if (row != blocked.row || occupant != blocked.occupant) return@transaction false
+        // 占位路径依赖还原目标（快照来源路径 + 日历）在此事务内重算：占位必须仍坐在该目标的路径上、仍挡着这一行的还原入口，
+        // 核对期间目标换了（快照来源改动、占位被挪走或换成别的行）⇒ 过期观测，零写
+        val target = try {
+            tx.restoreTarget(row, zoneProvider())
+        } catch (e: IllegalStateException) {
+            return@transaction false
+        }
+        if (target.calendarId != occupant.calendarId || target.remoteHref != occupant.remoteHref) return@transaction false
+        if (tx.occupantAt(target.calendarId, target.remoteHref, row.id)?.id != occupant.id) return@transaction false
+        val snapshotIcs = row.conflictRemoteIcs ?: return@transaction false
+        if (normalizedBody(observedIcs) == normalizedBody(snapshotIcs) && sameObservedTag(row.conflictRemoteEtag, observedEtag)) {
+            // 占位只有 CLEAN 且没有任何待办时才是纯缓存：带待办 / 墓碑 / 冲突的行是另一份需要保全的正文
+            if (occupant.syncStatus != SyncStatus.CLEAN || occupant.deletedAtMs != null || tx.selectOutbox(occupant.id) != null) return@transaction false
+            tx.exec("DELETE FROM events WHERE id = ?", occupant.id)
+            return@transaction true
+        }
+        if (!restorableSlot(row, observedIcs, zoneProvider())) return@transaction false
+        tx.exec(
+            "UPDATE events SET conflict_remote_ics = ?, conflict_remote_etag = ?, conflict_remote_deleted = 0 WHERE id = ?",
+            observedIcs, observedEtag, row.id,
+        )
+        true
+    }
+
+    /**
+     * 事务内的占位核对（[occupantBlocksRestore] 与 [restoreChecked] 共用）：对事务内读到的行 [old] 判断，只读。
+     * 不同正文的 CLEAN 占位同样是「证据不足」：CLEAN 只说明没有待上传的编辑，ETag 没有先后、设备时间也定不了先后，这里不刷新快照。
      */
     private fun SqlTx.occupantBlocksRestore(old: Event, systemZone: ZoneId): Boolean {
         val remoteIcs = old.conflictRemoteIcs ?: return false
@@ -1888,12 +2298,7 @@ class EventRepository(
         val occupant = occupantAt(target.calendarId, target.remoteHref, old.id) ?: return false
         // 与快照同一版本的 CLEAN 占位行是过期重复（还原事务会淘汰它），不拦截
         if (occupant.syncStatus != SyncStatus.CLEAN) return true
-        if (sameRestoredVersion(occupant, remoteIcs, old.conflictRemoteEtag)) return false
-        exec(
-            "UPDATE events SET conflict_remote_ics = ?, conflict_remote_etag = ?, conflict_remote_href = ?, conflict_remote_deleted = 0 WHERE id = ?",
-            occupant.icalendarData, occupant.etag, occupant.remoteHref, old.id,
-        )
-        return true
+        return !sameRestoredVersion(occupant, remoteIcs, old.conflictRemoteEtag)
     }
 
     /**
@@ -1905,6 +2310,8 @@ class EventRepository(
      * - outbox 为仅清理态 MOVE（步骤 2 的源 `DELETE` 遇 412：`conflict_remote_*` 来自源日历，`remote_href` 是步骤 1 已写入目标日历的副本）⇒
      *   行还原回源日历 / `old_remote_href` / 远端 ETag / 远端 ICS，并为目标日历上的副本插入 `DELETED_LOCAL` 墓碑 + `DELETE` outbox
      *   （本地立刻不可见，下次同步删除远端副本；墓碑清理完成前 [requireMovableTarget] 拒绝再搬回目标日历）。
+     *   快照来源是目标路径（[restoreTarget] 的 `confirmedTarget`：清理期间目标被改写 / 顶替）⇒ 按来源还原：行留在目标日历、绑回目标路径并接受
+     *   快照的正文与标签，仅清理态 MOVE 撤销（不删源副本），不生成目标 DELETE 墓碑，也不把目标的正文 / 标签安到源资源上。
      * - 其余：按既有 DELETE outbox 的目标路径或行当前 href 还原。
      * - 还原目标路径（按等价路径比对）上已有别的占位行（[occupantAt]）：带待办 / 冲突 / 错误的行，或 CLEAN 但与快照不是同一版本
      *   （[sameRestoredVersion]）⇒ 拒绝并原地保留；只有同一版本的 CLEAN 行是过期重复，由后续写入淘汰（[evictStaleCleanAtHref]）。
@@ -1976,6 +2383,14 @@ class EventRepository(
                     "conflict_remote_ics = NULL, conflict_remote_etag = NULL, conflict_remote_href = NULL, conflict_remote_deleted = 0, last_error = NULL, deleted_at_ms = NULL",
                 row.uid, rowEtag, rowHref, rowCalId,
             )
+            // 快照的正文与标签来自同一次对字面路径的观测（[markError] / 冲突快照 / 失败迁移快照），还原后行重新绑定到这条路径：
+            // 这一对观测成为行在该路径上的凭据，之后的首次条件写入才不必先 GET 重新配对
+            val boundHref = rowHref
+            val boundEtag = rowEtag
+            if (boundHref != null && boundEtag != null) {
+                recordTagPair(row.id, boundHref, boundEtag, rowIcs, TagPairSource.RESTORE)
+                reclaimTagPairs(row.id, boundHref, boundEtag)
+            }
             clearSeriesRemovalGuards(row.id)
             // 行接受了远端版本并转 CLEAN：恢复基线只对「产生它的那次未决推送」有意义，此后远端再回到某份旧基线也不是本行该自动重推的版本
             clearRecreateBaseline(row.id)
@@ -1997,18 +2412,26 @@ class EventRepository(
                     conflictRemoteDeleted = false, lastError = null, deletedAtMs = now, createdAtMs = now, updatedAtMs = now,
                 )
                 insertEvent(tombstone)
+                val tombHref = tombstone.remoteHref
+                val tombEtag = tombstone.etag
+                if (tombHref != null && tombEtag != null) {
+                    copyTagPair(row.id, tombstone.id, tombHref, tombEtag)
+                }
                 if (knownBackupIcs != null && knownBackupIcs != row.icalendarData) applyIndex(tombstone.id, knownBackupIcs, row.uid, now, systemZone)
                 // 备份副本上最后一次获确认的正文登记为墓碑自己的提交记录：删备份前的核验只认它，行正文（可能夹着从未上传的编辑）不再参与授权
-                if (knownBackup != null) {
-                    exec(
-                        "INSERT INTO sync_put_submissions (event_id, href, icalendar_data, event_version) VALUES (?, ?, ?, ?)",
-                        tombstone.id, tombstone.remoteHref, knownBackup.ics, knownBackup.eventVersion,
-                    )
-                }
                 val baseDelete = checkNotNull(outbox.merge(null, tombstone, NewOp.Delete(tombstone.remoteHref, tombstone.etag), now))
                 // 所有从清理态还原并在原目标日历生成的备份墓碑都挂载源端探测门禁：
                 // 缓存快照只能证明冲突发生时源端还在，下轮删备份前仍必须 GET 核验源端未在其间被他人删掉。
                 writeOutbox(baseDelete.copy(targetHref = rowHref))
+                knownBackup?.let { known ->
+                    // 已确认的备份正文登记为墓碑自己的确认记录：删备份前的核验只认它
+                    selectOutbox(tombstone.id)?.let { queued ->
+                        insertPutAttempt(
+                            queued, tombstone.copy(icalendarData = known.ics, updatedAtMs = known.eventVersion), checkNotNull(tombstone.remoteHref),
+                            known.condKind, known.condEtag, PutResult.CONFIRMED, null, now,
+                        )?.let { projectPutSubmission(tombstone.id, it) }
+                    }
+                }
             }
         }
         applyCleanupRestore(old, remoteIcs, old.conflictRemoteEtag, remoteHref, calendarId, cleanupMove != null || failedDeletePath != null)
@@ -2066,7 +2489,7 @@ class EventRepository(
      * 独立资源时，凭别处取得的证据认领并以 `If-Match` 覆盖，会删掉它在服务器上的唯一副本。
      */
     private fun SqlTx.recordKnownRemoteBaselines(ownerId: String, body: String, sourceHref: String?) {
-        if (!sourceHref.isNullOrBlank()) recordRecreateBaseline(ownerId, sourceHref, body)
+        if (!sourceHref.isNullOrBlank()) recordRecreateBaseline(ownerId, sourceHref, body, RecreateBaselineKind.CONFIRMED)
     }
 
     private fun SqlTx.overwriteFromRemote(
@@ -2084,6 +2507,7 @@ class EventRepository(
             index.allDayStartDate?.toString(), index.allDayEndDateExcl?.toString(), index.timezoneId, index.isFloating, index.rrule,
             index.recurrenceId, index.reminderMinutes, index.hasRdate || resourceHasRdate(ics), now, row.id,
         )
+        recordTagPair(row.id, href, etag, ics, TagPairSource.RESTORE)
         clearSeriesRemovalGuards(row.id)
         clearPutSubmission(row.id)
         // 行以远端版本转 CLEAN（拉取清错 / 覆盖）：恢复基线随产生它的未决推送一并失效，否则他端删掉某组件后远端恰好回到旧基线会被自动重推复活
@@ -2164,6 +2588,16 @@ class EventRepository(
         private fun encodeFileName(fileName: String): String =
             "http://localhost".toHttpUrlOrNull()?.newBuilder()?.addPathSegment(fileName)?.build()?.encodedPath?.removePrefix("/") ?: fileName
     }
+
+    /** 出错 / 冲突行内快照的版本（整份原文 + 它自己的标签 + 来源路径）。 */
+    data class SnapshotVersion(val ics: String, val etag: String?, val href: String?) {
+        companion object {
+            fun of(event: Event): SnapshotVersion = SnapshotVersion(event.conflictRemoteIcs ?: "", event.conflictRemoteEtag, event.conflictRemoteHref)
+        }
+    }
+
+    /** 同步在一次读取中明确看到的某条路径上的版本（正文与它自己的标签成对）。 */
+    data class SnapshotObservation(val href: String, val etag: String?, val ics: String)
 }
 
 internal fun SqlTx.selectEventById(eventId: String): Event? = selectEvent("id = ?", eventId)
@@ -2201,7 +2635,8 @@ private const val OCCUPANT_BLOCKS_RESTORE_MESSAGE = "目标路径上已有待处
 
 /**
  * 详情页看到的远端快照：来源字面路径、落库的标签（强弱标记原样）、远端已删标志、正文。
- * 「还原远端版本」「使用远端」的事务据此核对行内快照仍是用户看过的那一份（[EventRepository.restoreRemoteVersion]）。
+ * 「还原远端版本」「使用远端」的事务据此核对行内快照仍是用户看过的那一份（[EventRepository.restoreRemoteVersion]）；
+ * 快照版本本身见 [EventRepository.SnapshotVersion]。
  */
 data class RemoteSnapshot(val href: String?, val etag: String?, val deleted: Boolean, val ics: String?) {
     companion object {

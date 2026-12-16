@@ -68,6 +68,42 @@ class IcsDocument(val lines: List<IcsContentLine>) {
             flush()
             return IcsDocument(content)
         }
+
+        /**
+         * 整份表示的明确指纹：解析后的内容行（续行已合并、行尾已归一）按原顺序拼接后取 SHA-256 十六进制。
+         * 折行形态、行尾风格、BOM 等传输差异不改变指纹；任何内容行（含 `X-` 属性与嵌套组件）的增删改都会改变它。
+         * 行内值尾部的空白属于版本的一部分（`SUMMARY:Initial ` 与 `SUMMARY:Initial` 是两个远端版本）：指纹不裁掉行尾空白，
+         * 否则「同标签下正文只多了尾随空格」会被当成未换版。
+         * 文本解析不出来（不是 iCalendar）时返回 `null`——调用方必须按「没有指纹、不得当作匹配」处理。
+         */
+        fun representationFingerprint(text: String): String? {
+            val document = parse(text)
+            if (!isWellFormedCalendar(document)) return null
+            val canonical = document.lines.joinToString("\n") { line -> line.raw }
+            return sha256Hex(canonical)
+        }
+
+        /** 整篇恰好是一个闭合的 `VCALENDAR` 组件（可含嵌套组件，全部闭合），顶层没有游离的属性行；[parse] 本身宽容，不替调用方把关。 */
+        private fun isWellFormedCalendar(document: IcsDocument): Boolean {
+            val root = document.root
+            if (root.props.isNotEmpty() || root.children.size != 1) return false
+            val calendar = root.children.single()
+            if (!IcsText.nameEquals(calendar.name, "VCALENDAR") || !calendar.hasEnd) return false
+            fun allClosed(node: IcsNode): Boolean = node.hasEnd && node.children.all(::allClosed)
+            return calendar.children.all(::allClosed)
+        }
+
+        private fun sha256Hex(text: String): String {
+            val digest = java.security.MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
+            val out = StringBuilder(digest.size * 2)
+            for (b in digest) {
+                val v = b.toInt() and 0xff
+                out.append(HEX[v ushr 4]).append(HEX[v and 0x0f])
+            }
+            return out.toString()
+        }
+
+        private const val HEX = "0123456789abcdef"
     }
 }
 

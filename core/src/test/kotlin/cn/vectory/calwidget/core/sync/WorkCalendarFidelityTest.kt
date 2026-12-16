@@ -1,5 +1,6 @@
 package cn.vectory.calwidget.core.sync
 
+import cn.vectory.calwidget.core.caldav.EtagNormalizer
 import cn.vectory.calwidget.core.domain.AlarmId
 import cn.vectory.calwidget.core.domain.AlarmIdCodec
 import cn.vectory.calwidget.core.domain.CalendarProjection
@@ -40,6 +41,7 @@ import cn.vectory.calwidget.core.storage.CalendarRepository
 import cn.vectory.calwidget.core.storage.DefaultSeriesRepository
 import cn.vectory.calwidget.core.storage.EventRepository
 import cn.vectory.calwidget.core.storage.OutboxRepository
+import cn.vectory.calwidget.core.storage.PutResult
 import cn.vectory.calwidget.core.storage.SqlDatabase
 import cn.vectory.calwidget.core.storage.draftOf
 import cn.vectory.calwidget.core.storage.openInMemorySchema
@@ -2040,7 +2042,7 @@ class WorkCalendarFidelityTest {
     }
 
     @Test
-    fun `场景 9g：A 移 B 在途 PUT 已写入 B 但丢弃响应且同时改到 C，下轮向 C 收敛并清掉 B 上孤儿副本`() {
+    fun `场景 9g：A 移 B 在途 PUT 已写入 B 但丢弃响应且同时改到 C，下轮向 C 收敛、B 上未能确认归属的副本保留待人工核对`() {
         runBlocking {
             val work = seedCalendar("work", "/user/work/", "工作")
             val personal = seedCalendar("personal", "/user/personal/", "个人")
@@ -2078,13 +2080,28 @@ class WorkCalendarFidelityTest {
             assertEquals(archive.id, events.get(event.id)!!.calendarId)
 
             val round2 = sync()
-            assertEquals(round2.errors.toString(), emptyList<String>(), round2.errors)
+            // Round 30 契约（r30-spec.md Q1 第 3 条「未知记录可产生只读探测待办；已确认的同路径、同版本记录才能派生自动清理许可……同正文也不能自行升级为可删」，
+            // 以及 Q2 表第 2 行「MOVE 到新路径……只有预记账 / 503 / 本次 412 ⇒ 只可探测」）：B 上那次写入的结果未知（响应丢失），同正文不能自行升级为可删——
+            // 源 A 照常清理、C 照常收敛，B 上的副本保留；同步本身没有出错，只留一条「待人工核对归属」的提示。
+            // 旧断言（Round 29 及之前）要求下一轮向 C 收敛时顺带清掉 B 上的孤儿副本，按上述两条裁决改写
+            assertTrue(round2.errors.toString(), round2.errors.isEmpty())
+            assertTrue(round2.issues.any { it.message == "服务器上留有一份未能确认归属的本事件副本，未删除，待人工核对" })
             assertNull(fake.resource("/user/work/", "single-9005.ics"))
-            assertNull(fake.resource("/user/personal/", "single-9005.ics"))
+            assertNotNull(fake.resource("/user/personal/", "single-9005.ics"))
             assertNotNull(fake.resource("/user/archive/", "single-9005.ics"))
-            // 后续普通拉取不会在 personal 发现孤儿 CLEAN 日程
+            // 拉取把 personal 上那份副本作为独立资源交给用户（它不是本行获确认的副本，探测墓碑不拦它）；
+            // 用户核对后按普通删除处理它，探测墓碑随后因 404 自行结算
             val pullCheck = sync()
-            assertEquals(0, pullCheck.pulledInserted)
+            assertTrue(pullCheck.errors.toString(), pullCheck.errors.isEmpty())
+            val orphan = events.listByCalendar(personal.id).filter { it.uid == event.uid }
+            assertEquals(1, orphan.size)
+            assertEquals(SyncStatus.CLEAN, orphan.single().syncStatus)
+            events.delete(orphan.single().id)
+            val removed = sync()
+            assertTrue(removed.errors.toString(), removed.errors.isEmpty())
+            assertNull(fake.resource("/user/personal/", "single-9005.ics"))
+            val settled = sync()
+            assertTrue(settled.errors.toString(), settled.errors.isEmpty())
             assertTrue(events.listByCalendar(personal.id, includeDeleted = true).isEmpty())
             assertTrue(events.listByCalendar(work.id, includeDeleted = true).isEmpty())
             assertEquals(archiveHref, events.get(event.id)!!.remoteHref)
@@ -2278,6 +2295,76 @@ class WorkCalendarFidelityTest {
     }
 
     @Test
+    fun `场景 9j 附：无 ETag PUT 后的较晚配对 PROPFIND 换版窗口绝不保存中间版标签，服务器回正后才以配对强标签推进`() {
+        runBlocking {
+            val work = seedCalendar("work", "/user/work/", "工作")
+            val href = "/user/work/pair-9012.ics"
+            fake.putResource(
+                "/user/work/", "pair-9012.ics",
+                singleEventResource("pair-9012", "DTSTART;TZID=Asia/Shanghai:20260618T090000", "DTEND;TZID=Asia/Shanghai:20260618T100000"),
+            )
+            assertEquals(1, sync().pulledInserted)
+            val row = events.listByCalendar(work.id).single()
+            fun pairedPropfind(body: String, tag: String): MockResponse {
+                val escaped = body.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                return MockResponse().setResponseCode(207).setHeader("Content-Type", "application/xml; charset=utf-8").setBody(
+                    "<d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">" +
+                        "<d:response><d:href>$href</d:href><d:propstat><d:prop>" +
+                        "<d:getetag>\"$tag\"</d:getetag><c:calendar-data>$escaped</c:calendar-data>" +
+                        "</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>",
+                )
+            }
+
+            // A → B → A：条件 PUT 得 412 后，两次回查 GET 都读到同一份正文 A，较晚的配对 PROPFIND 却读到中间版 B（标签 mid-version-tag）。
+            // 中间标签绝不保存：本次确认先清空旧标签；服务器随后换回 A（final-version-tag）后，下一次编辑以该强标签精确条件 PUT 推进。
+            val edited = events.update(row.id, draftOf(row, editor, shanghai).copy(summary = "ABA 配对本地稿")).icalendarData
+            val intermediate = edited.replace("SUMMARY:ABA 配对本地稿", "SUMMARY:中间版本待换出")
+            val server = fake.resource("/user/work/", "pair-9012.ics")!!
+            server.ics = edited
+            server.etag = "server-new-tag"
+            fake.omitEtagOnGet = true
+            var pairingPropfind = 0
+            fake.beforeProcessing = { request ->
+                when {
+                    request.method == "PROPFIND" && request.path == href -> {
+                        pairingPropfind += 1
+                        pairedPropfind(intermediate, "mid-version-tag")
+                    }
+                    else -> null
+                }
+            }
+            val round1 = sync()
+            fake.beforeProcessing = null
+            fake.omitEtagOnGet = false
+            assertEquals(1, pairingPropfind)
+            assertEquals(round1.errors.toString(), emptyList<String>(), round1.errors)
+            // Round 30 修复轮 3（任务书 §3.2）：1 次待办恰好就是那 1 次 PUT 成功，没有任何退避
+            assertEquals(1, round1.pushed)
+            assertEquals(0, round1.pushRetrying)
+            assertEquals(0, round1.pushConflicts)
+            assertEquals(0, round1.pushErrors)
+            assertEquals(edited, fake.resource("/user/work/", "pair-9012.ics")!!.ics)
+            val row1 = events.get(row.id)!!
+            assertEquals(SyncStatus.CLEAN, row1.syncStatus)
+            assertNull(row1.etag)
+            assertFalse(events.isPairedTag(row.id, href, "mid-version-tag"))
+
+            // 服务器回正为 A（标签 final-version-tag）：后续编辑以该强标签发精确条件 PUT 推进，绝未使用中间版标签
+            server.ics = edited
+            server.etag = "final-version-tag"
+            fake.clearLog()
+            events.update(row.id, draftOf(row1, editor, shanghai).copy(summary = "配对标签后续编辑"))
+            val round2 = sync()
+            assertEquals(round2.errors.toString(), emptyList<String>(), round2.errors)
+            val puts = fake.requests("PUT").filter { it.path == href }
+            assertEquals(1, puts.size)
+            assertEquals("final-version-tag", puts.single().getHeader("If-Match")?.let(EtagNormalizer::normalize))
+            assertTrue(fake.requests("PUT").none { it.getHeader("If-Match")?.contains("mid-version-tag") == true })
+            assertTrue(fake.resource("/user/work/", "pair-9012.ics")!!.ics.contains("SUMMARY:配对标签后续编辑"))
+        }
+    }
+
+    @Test
     fun `场景 9k：在途改标题兄弟遇并发源 DELETE 还原绝不丢失唯一主资源，无并发删源时也用 null ETag 拉回源端真本`() {
         runBlocking {
             val fixture = seedRecurringPairInWork()
@@ -2415,14 +2502,27 @@ class WorkCalendarFidelityTest {
             sync()
             fake.beforeProcessing = null
             fake.beforeResponse = null
-            val tomb = events.listByCalendar(personal.id, includeDeleted = true).single()
-            assertEquals("/user/personal/space%20uid%209008@test.ics", tomb.remoteHref)
-            assertNotNull(outbox.putSubmission(tomb.id))
+            val personalSpaceHref = "/user/personal/space%20uid%209008@test.ics"
+            val tomb = events.listByCalendar(personal.id, includeDeleted = true).single { it.deletedAtMs != null }
+            // Round 30 契约（r30-spec.md Q1 第 3 条「未知记录可产生只读探测待办……探测墓碑要保留来源与尝试身份，同正文也不能自行升级为可删」，
+            // Q2 表第 2 行「MOVE 到新路径……只可探测」）：这次写入的结果未知——墓碑放开 personal 那条路径，拉取把路径上的副本作为独立资源交给用户；
+            // 来源与尝试身份留在 outbox 的 old_remote_href 与尝试表里，墓碑上留下的是「未知的尝试」，只供只读探测，不是可删除的授权。
+            // 旧断言（Round 29 及之前）要求墓碑继续持有 remote_href 并凭同正文授权 If-Match DELETE，按上述裁决改写
+            assertNull(tomb.remoteHref)
+            assertEquals(personalSpaceHref, outbox.get(tomb.id)!!.oldRemoteHref)
+            assertEquals(SyncStatus.CLEAN, events.listByCalendar(personal.id).single { it.uid == spacedUid }.syncStatus)
+            assertNotNull(outbox.putSubmissionRecord(tomb.id))
+            assertNull(outbox.putSubmission(tomb.id))
+            val unknownAttempt = outbox.putAttemptsAt(tomb.id, personalSpaceHref).single()
+            assertEquals(PutResult.UNKNOWN, unknownAttempt.result)
+            assertEquals(OutboxOpKind.MOVE, unknownAttempt.opKind)
             fake.clearLog()
             val cleanedSpace = sync()
-            assertEquals(cleanedSpace.errors.toString(), emptyList<String>(), cleanedSpace.errors)
-            assertTrue(fake.requests("DELETE").none { it.path == "/user/personal/space%20uid%209008@test.ics" && it.getHeader("If-Match") == null })
-            assertNull(fake.resource("/user/personal/", "space%20uid%209008@test.ics"))
+            // 结果未知的新路径写入不能授权删除：archive 照常收敛，personal 上那份副本保留并报告待人工核对（用户可按普通删除处理它）
+            assertTrue(cleanedSpace.errors.toString(), cleanedSpace.errors.isEmpty())
+            assertTrue(cleanedSpace.issues.any { it.message == "服务器上留有一份未能确认归属的本事件副本，未删除，待人工核对" })
+            assertTrue(fake.requests("DELETE").none { it.path == "/user/personal/space%20uid%209008@test.ics" })
+            assertNotNull(fake.resource("/user/personal/", "space%20uid%209008@test.ics"))
             assertNotNull(fake.resource("/user/archive/", "space%20uid%209008@test.ics"))
 
             // 3. 源 DELETE 已生效但响应被替换为 503 + 并发还原：探测 404 后通过 MOVE(personal → work) 救回唯一主行；
@@ -2708,6 +2808,8 @@ class WorkCalendarFidelityTest {
             var restoredBefore503 = false
             var forged503 = false
             var foreignOccupiedBeforeProbe = false
+            // Round 30 修复轮 2 起，源副本在 DELETE 发出之前就先 GET 预检：异物占坑必须发生在 DELETE 结果未知之后的探测读取之前，
+            // 而不是预检读取之前（预检读到异物只会落冲突、不发 DELETE）；分离例外的还原仍在 DELETE 发出之时（断言的三件事与强度不变）
             fake.beforeProcessing = { request ->
                 when {
                     request.method == "DELETE" && request.path == masterSourceHref && !restoredBefore503 -> {
@@ -2715,7 +2817,7 @@ class WorkCalendarFidelityTest {
                         clock.current += 1000L
                         events.restoreRemoteVersion(ex2.id)
                     }
-                    request.method == "GET" && request.path == masterSourceHref && !foreignOccupiedBeforeProbe -> {
+                    request.method == "GET" && request.path == masterSourceHref && restoredBefore503 && !foreignOccupiedBeforeProbe -> {
                         foreignOccupiedBeforeProbe = true
                         fake.putResource("/user/work/", "recur-8001.ics", occupantWork)
                     }
@@ -2918,6 +3020,8 @@ class WorkCalendarFidelityTest {
             var restoredBeforeDetachedProbe = false
             var forged503_3 = false
             var putDetachedBeforeProbe = false
+            // Round 30 修复轮 2 起，源副本在 DELETE 发出之前就先 GET 预检：占坑必须发生在 DELETE 结果未知之后的探测读取之前，
+            // 而不是预检读取之前（预检读到异物只会落冲突、不发 DELETE）；分离例外的还原仍在 DELETE 发出之时（断言的三件事与强度不变）
             fake.beforeProcessing = { req ->
                 when {
                     req.method == "DELETE" && req.path == masterSourceHref && !restoredBeforeDetachedProbe -> {
@@ -2925,7 +3029,7 @@ class WorkCalendarFidelityTest {
                         clock.current += 1000L
                         events.restoreRemoteVersion(ex3.id)
                     }
-                    req.method == "GET" && req.path == masterSourceHref && !putDetachedBeforeProbe -> {
+                    req.method == "GET" && req.path == masterSourceHref && restoredBeforeDetachedProbe && !putDetachedBeforeProbe -> {
                         putDetachedBeforeProbe = true
                         fake.putResource("/user/work/", "recur-8001.ics", exIcs)
                     }
@@ -2989,7 +3093,8 @@ class WorkCalendarFidelityTest {
                         }
                         MockResponse().setResponseCode(503)
                     }
-                    req.method == "GET" && req.path == masterSourceHref -> MockResponse().setResponseCode(503)
+                    // Round 30 修复轮 2 起，源副本在 DELETE 发出之前先 GET 预检：探测读取的 503 只发生在 DELETE 结果未知之后，预检读取本身成功
+            req.method == "GET" && req.path == masterSourceHref && restoredMovedBefore503 -> MockResponse().setResponseCode(503)
                     else -> null
                 }
             }
@@ -3049,7 +3154,7 @@ class WorkCalendarFidelityTest {
     }
 
     @Test
-    fun `场景 9o：Round 11 五项回归（412 采纳二次被换不删 A、503 门禁期间再改遇 404 仍救回、Step 2 分离例外不可还原、无 ETag UPDATE 禁裸 PUT、412 试探删除跳过异物）`() {
+    fun `场景 9o：Round 11 五项回归（412 采纳二次被换不删 A、503 门禁期间再改遇 404 仍救回、Step 2 分离例外不可还原、无 ETag UPDATE 禁裸 PUT、未知写入探测遇异物结算不误删）`() {
         runBlocking {
             val work = seedCalendar("work", "/user/work/", "工作")
             val personal = seedCalendar("personal", "/user/personal/", "个人")
@@ -3071,6 +3176,8 @@ class WorkCalendarFidelityTest {
             fake.beforeResponse = null
             clock.current += 35_000L
 
+            // Round 30：结果未知的新目标写入不再走「采纳后回查」（只有标签的 PROPFIND 回查已取消，也不会据此认领）。
+            // 读到目标上的同身份副本之后、源端核验之前 B 被异物取代：归属不明的副本本来就不认领——work 原资源与 personal 上的异物都保留
             var replacedBeforeSecondLookup = false
             fake.beforeResponse = { req ->
                 if (req.method == "GET" && req.path == "/user/personal/r11-adopt-9012.ics" && !replacedBeforeSecondLookup) {
@@ -3079,7 +3186,7 @@ class WorkCalendarFidelityTest {
                 } else null
             }
             fake.beforeProcessing = { req ->
-                if (req.method == "PROPFIND" && req.path == "/user/personal/r11-adopt-9012.ics" && !replacedBeforeSecondLookup) {
+                if (req.method == "GET" && req.path == "/user/work/r11-adopt-9012.ics" && !replacedBeforeSecondLookup) {
                     replacedBeforeSecondLookup = true
                     fake.putResource("/user/personal/", "r11-adopt-9012.ics", a1Foreign)
                 }
@@ -3122,6 +3229,8 @@ class WorkCalendarFidelityTest {
             clock.current += 120_000L
             var restoredBefore503 = false
             var forged503 = false
+            // Round 30 修复轮 2 起，源副本在 DELETE 发出之前就先 GET 预检：探测读取的 503 只发生在 DELETE 结果未知之后，
+            // 预检读取本身成功；分离例外的还原仍在 DELETE 发出之时（断言的两件事与强度不变）
             fake.beforeProcessing = { req ->
                 when {
                     req.method == "DELETE" && req.path == masterSourceHref && !restoredBefore503 -> {
@@ -3130,7 +3239,7 @@ class WorkCalendarFidelityTest {
                         events.restoreRemoteVersion(ex2.id)
                         null
                     }
-                    req.method == "GET" && req.path == masterSourceHref -> MockResponse().setResponseCode(503)
+                    req.method == "GET" && req.path == masterSourceHref && restoredBefore503 -> MockResponse().setResponseCode(503)
                     else -> null
                 }
             }
@@ -3161,8 +3270,9 @@ class WorkCalendarFidelityTest {
             // 3. 普通 MOVE(work→personal) 步骤 2 删除前 work 被同 UID 分离例外占坑：不可作为主事件还原，personal 唯一主副本完好
             val m3 = events.listByCalendar(work.id).single { it.remoteHref == masterSourceHref }
             events.move(m3.id, personal.id)
+            // Round 30 修复轮 2 起，源副本在 DELETE 发出之前就先 GET 预检：work 路径被分离例外占坑发生在这次预检读取之时
             fake.beforeProcessing = { req ->
-                if (req.method == "DELETE" && req.path == masterSourceHref) {
+                if (req.method == "GET" && req.path == masterSourceHref) {
                     fake.putResource("/user/work/", "recur-8001.ics", exIcs)
                 }
                 null
@@ -3218,8 +3328,11 @@ class WorkCalendarFidelityTest {
             fake.beforeProcessing = null
             assertTrue(fake.requests("PUT").none { it.path == "/user/work/r11-notag-9012.ics" && it.getHeader("If-Match") == null })
 
-            // 5. 丢 PUT 响应的 MOVE 删除：首次 GET B 看到我方内容后、条件 DELETE B 前被异物取代遇 412：
-            //    412 回查 GET 同样跳过冲突、清 B 游标并导入异物，绝不误删异物
+            // 5. 丢 PUT 响应的 MOVE 删除：探测 GET B 之前 B 已被异物取代。
+            //    Round 11 旧契约：条件 DELETE B 前被异物取代遇 412，412 回查 GET 跳过冲突、清 B 游标并导入异物。
+            //    Round 30 契约变更（r30-spec.md Q1 第 3 条、Q2 表第 2 行）：结果未知的写入只可只读探测、不得派生删除许可，
+            //    因此本轮对 B 不发任何 DELETE；探测读到异物即结算待办、清 B 游标并导入异物，绝不误删异物。
+            //    「绝不误删异物、不落冲突、导入异物」三项断言保留，并新增「对 B 零 DELETE」与「待办已结算」两项加强断言。
             val d5Ics = singleEventResource("r11-del412-9012", "DTSTART;TZID=Asia/Shanghai:20260628T090000", "DTEND;TZID=Asia/Shanghai:20260628T100000")
             val d5Foreign = singleEventResource("r11-foreign-5", "DTSTART;TZID=Asia/Shanghai:20260628T110000", "DTEND;TZID=Asia/Shanghai:20260628T120000")
             fake.putResource("/user/work/", "r11-del412-9012.ics", d5Ics)
@@ -3245,23 +3358,74 @@ class WorkCalendarFidelityTest {
             fake.beforeResponse = null
             assertTrue(deletedDuringPut5)
 
-            var injectedBeforeConditionalDelete = false
+            var injectedBeforeProbe = false
             fake.beforeProcessing = { req ->
-                if (req.method == "DELETE" && req.path == "/user/personal/r11-del412-9012.ics" && !injectedBeforeConditionalDelete) {
-                    injectedBeforeConditionalDelete = true
+                if (req.method == "GET" && req.path == "/user/personal/r11-del412-9012.ics" && !injectedBeforeProbe) {
+                    injectedBeforeProbe = true
                     fake.putResource("/user/personal/", "r11-del412-9012.ics", d5Foreign)
                 }
                 null
             }
+            fake.clearLog()
             val res5 = sync()
             fake.beforeProcessing = null
-            assertTrue(injectedBeforeConditionalDelete)
+            assertTrue(injectedBeforeProbe)
             assertEquals(res5.errors.toString(), emptyList<String>(), res5.errors)
             assertEquals(0, res5.pushConflicts)
+            // 未知写入的副本只探测不删：本轮对 B 不得出现任何 DELETE（旧契约的「条件 DELETE B」已被 Round 30 撤销）
+            assertTrue(fake.requests("DELETE").none { it.path == "/user/personal/r11-del412-9012.ics" })
+            assertEquals(1, fake.requests("GET").count { it.path == "/user/personal/r11-del412-9012.ics" })
             assertNull(fake.resource("/user/work/", "r11-del412-9012.ics"))
             assertTrue(fake.resource("/user/personal/", "r11-del412-9012.ics")!!.ics.contains("r11-foreign-5"))
-            assertTrue(events.listByCalendar(personal.id).any { it.uid == "r11-foreign-5" })
+            val d5Imported = events.listByCalendar(personal.id).single { it.uid == "r11-foreign-5" }
+            assertEquals(SyncStatus.CLEAN, d5Imported.syncStatus)
             assertNull(events.get(d5Row.id))
+            // 探测读到异物后待办结算：不留墓碑、不留待办，也不再报「未能确认归属的副本」
+            assertTrue(events.listByCalendar(personal.id, includeDeleted = true).none { it.uid == "r11-del412-9012" })
+            assertTrue(outbox.listAll().isEmpty())
+            assertTrue(res5.issues.none { it.kind == SyncIssueKind.UNCONFIRMED_RESIDUE })
+
+            // 6. 已授权路径补回「条件 DELETE → 412 交错」窗口：普通 MOVE 步骤 2 的门禁带着源强标签发出条件 DELETE，
+            //    发出前资源被他端改动（新正文 + 新 ETag）⇒ 服务端 412，回查 GET 读到已变正文 ⇒ 保留源副本与冲突快照，
+            //    绝不改为无条件 DELETE 或带新标签重删
+            val a6Ics = singleEventResource("r11-del412-auth-9012", "DTSTART;TZID=Asia/Shanghai:20260629T090000", "DTEND;TZID=Asia/Shanghai:20260629T100000")
+            val a6Edited = a6Ics.replace("SUMMARY:r11-del412-auth-9012", "SUMMARY:他端改动-授权路径")
+            fake.putResource("/user/work/", "r11-del412-auth-9012.ics", a6Ics)
+            assertEquals(1, sync().pulledInserted)
+            val a6Row = events.listByCalendar(work.id).single { it.uid == "r11-del412-auth-9012" }
+            val a6Etag = a6Row.etag
+            val a6SourceHref = "/user/work/r11-del412-auth-9012.ics"
+            val a6PersonalHref = "/user/personal/r11-del412-auth-9012.ics"
+            events.move(a6Row.id, personal.id)
+            fake.clearLog()
+            fake.beforeProcessing = { req ->
+                if (req.method == "DELETE" && req.path == a6SourceHref) {
+                    fake.putResource("/user/work/", "r11-del412-auth-9012.ics", a6Edited)
+                }
+                null
+            }
+            val res6 = sync()
+            fake.beforeProcessing = null
+            assertEquals(listOf("远端与本地修改冲突"), res6.errors)
+            assertEquals(0, res6.pushErrors)
+            assertEquals(1, res6.pushConflicts)
+            val deletes6 = fake.requests("DELETE").filter { it.path == a6SourceHref }
+            assertEquals(1, deletes6.size)
+            assertEquals(a6Etag, deletes6.single().getHeader("If-Match")?.let(EtagNormalizer::normalize))
+            assertEquals(listOf("PUT $a6PersonalHref", "DELETE $a6SourceHref"), writeRequests())
+            val row6 = events.get(a6Row.id)!!
+            assertEquals(SyncStatus.ERROR, row6.syncStatus)
+            assertEquals("原日历资源已被修改，请在冲突面板处理", row6.lastError)
+            assertEquals(a6Edited, row6.conflictRemoteIcs)
+            val edited6 = fake.resource("/user/work/", "r11-del412-auth-9012.ics")!!
+            assertEquals(a6Edited, edited6.ics)
+            assertEquals(edited6.etag, row6.conflictRemoteEtag)
+            assertNotEquals(a6Etag, edited6.etag)
+            assertEquals(a6Edited, fake.resource("/user/work/", "r11-del412-auth-9012.ics")!!.ics)
+            assertTrue(fake.resource("/user/personal/", "r11-del412-auth-9012.ics")!!.ics.contains("SUMMARY:r11-del412-auth-9012"))
+            events.delete(a6Row.id)
+            fake.deleteResource("/user/work/", "r11-del412-auth-9012.ics")
+            assertTrue(sync().errors.isEmpty())
         }
     }
 
@@ -3292,8 +3456,9 @@ class WorkCalendarFidelityTest {
 
             events.clearError(m1.id)
             assertNull(events.get(m1.id)!!.conflictRemoteIcs)
+            // Round 30 修复轮 2 起，源副本在 DELETE 发出之前就先 GET 预检：work 路径被分离例外占坑发生在这次预检读取之时
             fake.beforeProcessing = { req ->
-                if (req.method == "DELETE" && req.path == masterSourceHref) fake.putResource("/user/work/", "recur-8001.ics", exIcs)
+                if (req.method == "GET" && req.path == masterSourceHref) fake.putResource("/user/work/", "recur-8001.ics", exIcs)
                 null
             }
             assertEquals(1, sync().pushConflicts)
@@ -3428,13 +3593,16 @@ class WorkCalendarFidelityTest {
             assertNull(events.get(m1.id)!!.conflictRemoteIcs)
 
             clock.current += 60_000L
+            var swappedBefore503 = false
+            // Round 30 修复轮 2 起，源副本在 DELETE 发出之前就先 GET 预检：work 槽位被分离例外占坑发生在这次预检读取之时，
+            // 且这次读取本身回 503——占坑已发生但本轮不定论（与原先「DELETE 412 后重读 503」的中间状态相同）
             fake.beforeProcessing = { req ->
                 when {
-                    req.method == "DELETE" && req.path == masterSourceHref -> {
+                    req.method == "GET" && req.path == masterSourceHref && !swappedBefore503 -> {
+                        swappedBefore503 = true
                         fake.putResource("/user/work/", "recur-8001.ics", exIcs)
-                        null
+                        MockResponse().setResponseCode(503)
                     }
-                    req.method == "GET" && req.path == masterSourceHref -> MockResponse().setResponseCode(503)
                     req.method == "DELETE" && req.path == exceptionSourceHref -> {
                         fake.putResource("/user/work/", "recur-8001-ex1.ics", exEdited)
                         null
@@ -3444,6 +3612,7 @@ class WorkCalendarFidelityTest {
             }
             sync()
             fake.beforeProcessing = null
+            assertTrue(swappedBefore503)
 
             events.restoreRemoteVersion(ex1.id)
             // personal 主副本墓碑仍待探测 work 槽位；移开 work 的纯分离例外再探测（或直接以当前纯分离例外触发！）：
@@ -4268,9 +4437,10 @@ class WorkCalendarFidelityTest {
             assertEquals(emptyList<String>(), sync().errors)
 
             // 1. sol Round 19 P1：B→A 回迁期间，DELETE B 在途 A 被外来 UID 占用：重建 PUT 改走备用路径，服务端已落盘但响应丢失（503）⇒ 退避保留；
-            //    期间本地改标题。重试撞 412 时备用路径上正是本行自己提交过、结果未知的旧版本（提交记录在案）⇒ 采纳它（记录其 ETag）
-            //    并以 If-Match 重推本地最新标题；不得落 ERROR，更不得被旧正文覆盖。
-            //    （Round 28 证据模型：采纳的依据是本行确实提交过这份正文，不是「备用路径上恰好有一份同正文的旧副本」）
+            //    期间本地改标题。重试撞 412 时备用路径上正是本行自己提交过、但结果未知的那份旧版本。
+            //    Round 30 契约（r30-spec.md Q2 表第 2 行：备用路径「只有预记账、503 或本次 412 ⇒ 只可探测……已有同正文亦不绑定、不发 If-Match、不删源、不把行变 CLEAN」）：
+            //    结果未知的新目标写入不能凭提交记录认领 ⇒ 行进入可处理的 ERROR（不绑定、不重推），
+            //    备用路径上的副本与本地最新稿都保留；用户核对后「使用远端版本」建立绑定，再补回本地标题才是合法的 If-Match 条件 UPDATE。
             val u1 = "single-9x-fallback-412"
             val foreign1 = "single-9x-foreign-1"
             val u1Ics = singleEventResource(u1, "DTSTART;TZID=Asia/Shanghai:20260427T090000", "DTEND;TZID=Asia/Shanghai:20260427T100000")
@@ -4317,26 +4487,52 @@ class WorkCalendarFidelityTest {
             clock.current += 1000L
             events.update(restored1.id, draftOf(events.get(restored1.id)!!, editor, shanghai).copy(summary = "inflight-edit-9x"))
             clock.current += 120_000L
+            // 下面只核对这一轮（重试撞 412）的请求：res1a 里的两次 DELETE（回迁的源 DELETE、备份 B 的 DELETE）都是已确认路径上的合法清理
+            fake.clearLog()
             val res1 = sync()
             fake.beforeProcessing = null
-            assertEquals(res1.errors.toString(), emptyList<String>(), res1.errors)
-            assertEquals(0, res1.pushErrors)
+            assertEquals(res1.errors.toString(), listOf("服务器返回了无法处理的响应"), res1.errors)
+            assertEquals(1, res1.pushErrors)
             assertEquals(0, res1.pushConflicts)
             assertNull(fake.resource("/user/personal/", "$u1.ics"))
             assertTrue(fake.resource("/user/work/", "$u1.ics")!!.ics.contains("UID:$foreign1"))
-            assertTrue(fake.resource("/user/work/", "$u1-${restored1.id}.ics")!!.ics.contains("SUMMARY:inflight-edit-9x"))
+            assertTrue(fake.resource("/user/work/", "$u1-${restored1.id}.ics")!!.ics.contains("SUMMARY:fallback-412-v2"))
+            assertTrue(fake.requests("PUT").none { it.path == fallback1 && it.getHeader("If-Match") != null })
+            assertTrue(fake.requests("DELETE").isEmpty())
             val row1 = events.get(restored1.id)!!
             assertEquals(work.id, row1.calendarId)
-            assertEquals(fallback1, row1.remoteHref)
+            assertNull(row1.remoteHref)
             assertEquals("inflight-edit-9x", row1.summary)
-            assertEquals(SyncStatus.CLEAN, row1.syncStatus)
-            assertNull(events.get(tombstone1.id))
+            assertEquals(SyncStatus.ERROR, row1.syncStatus)
+            assertEquals(fallback1, row1.conflictRemoteHref)
+            assertTrue(events.canRestoreRemoteVersion(row1))
             assertEquals(1, events.listByCalendar(work.id).count { it.uid == foreign1 && it.syncStatus == SyncStatus.CLEAN })
+            // 用户核对后选择「使用远端版本」：以备用路径上那份副本建立绑定，此后它才是本行已确认的路径
+            val adopted1 = events.restoreRemoteVersion(restored1.id)!!
+            assertEquals(fallback1, adopted1.remoteHref)
+            assertEquals("fallback-412-v2", adopted1.summary)
+            assertEquals(SyncStatus.CLEAN, adopted1.syncStatus)
+            // 在已确认绑定的路径上补回本地标题 ⇒ 合法的 If-Match 条件 UPDATE（对象只可能是用户刚绑定的这份副本）
+            fake.clearLog()
+            events.update(restored1.id, draftOf(events.get(restored1.id)!!, editor, shanghai).copy(summary = "inflight-edit-9x"))
+            val res1x = sync()
+            assertEquals(res1x.errors.toString(), emptyList<String>(), res1x.errors)
+            assertEquals(0, res1x.pushErrors + res1x.pushConflicts)
+            assertEquals(listOf(fallback1), fake.requests("PUT").map { it.path })
+            assertNotNull(fake.requests("PUT").single().getHeader("If-Match"))
+            assertNull(fake.resource("/user/personal/", "$u1.ics"))
+            assertTrue(fake.resource("/user/work/", fallback1.substringAfter("/user/work/"))!!.ics.contains("SUMMARY:inflight-edit-9x"))
+            val row1x = events.get(restored1.id)!!
+            assertEquals(work.id, row1x.calendarId)
+            assertEquals(fallback1, row1x.remoteHref)
+            assertEquals("inflight-edit-9x", row1x.summary)
+            assertEquals(SyncStatus.CLEAN, row1x.syncStatus)
+            assertNull(events.get(tombstone1.id))
             assertTrue(outbox.listAll().isEmpty())
 
             // 1b. 同一竞态窗口的原时序（Round 28 改写前 9x §1 的顺序）：本地编辑发生在备份 DELETE B 在途、即重建提交之前——
-            //     重建 PUT 带出去的就是编辑后的正文，服务端已落盘、响应丢失（503）⇒ 退避；重试撞 412 时备用路径上正是本行提交过的正文
-            //     ⇒ 采纳它（记录其 ETag），本地与之一致、不必重推，随后删 B。不得落 ERROR，更不得被旧正文覆盖
+            //     重建 PUT 带出去的就是编辑后的正文，服务端已落盘、响应丢失（503）⇒ 退避；重试撞 412 时备用路径上正是本行提交过的正文。
+            //     Round 30 契约：同正文也不绑定（无法与独立写入的相同副本区分）⇒ 可处理的 ERROR、不重推；用户核对后「使用远端版本」即绑定
             val u1b = "single-9x-edit-before-submit"
             val foreign1b = "single-9x-foreign-1b"
             val u1bIcs = singleEventResource(u1b, "DTSTART;TZID=Asia/Shanghai:20260427T090000", "DTEND;TZID=Asia/Shanghai:20260427T100000")
@@ -4390,25 +4586,32 @@ class WorkCalendarFidelityTest {
             clock.current += 120_000L
             fake.clearLog()
             val res1c = sync()
-            assertEquals(res1c.errors.toString(), emptyList<String>(), res1c.errors)
-            assertEquals(0, res1c.pushErrors)
+            assertEquals(res1c.errors.toString(), listOf("服务器返回了无法处理的响应"), res1c.errors)
+            assertEquals(1, res1c.pushErrors)
             assertEquals(0, res1c.pushConflicts)
-            // 本地与已采纳的提交一致：不需要再写一次（没有任何带 If-Match 的 PUT）
+            // 没有任何带 If-Match 的 PUT、也没有 DELETE：备用路径上的副本与本地稿都原样保留
             assertTrue(fake.requests("PUT").none { it.getHeader("If-Match") != null })
+            assertTrue(fake.requests("DELETE").isEmpty())
             assertNull(fake.resource("/user/personal/", "$u1b.ics"))
             assertTrue(fake.resource("/user/work/", "$u1b.ics")!!.ics.contains("UID:$foreign1b"))
             assertTrue(fake.resource("/user/work/", fallback1b.substringAfter("/user/work/"))!!.ics.contains("SUMMARY:inflight-edit-9x-early"))
             val row1b = events.get(restored1b.id)!!
             assertEquals(work.id, row1b.calendarId)
-            assertEquals(fallback1b, row1b.remoteHref)
+            assertNull(row1b.remoteHref)
             assertEquals("inflight-edit-9x-early", row1b.summary)
-            assertEquals(SyncStatus.CLEAN, row1b.syncStatus)
-            assertNull(events.get(tombstone1b.id))
+            assertEquals(SyncStatus.ERROR, row1b.syncStatus)
+            assertEquals(fallback1b, row1b.conflictRemoteHref)
             assertEquals(1, events.listByCalendar(work.id).count { it.uid == foreign1b && it.syncStatus == SyncStatus.CLEAN })
+            // 用户核对后「使用远端版本」：绑定这份副本；本地与之一致，无需再写
+            val adopted1b = events.restoreRemoteVersion(restored1b.id)!!
+            assertEquals(fallback1b, adopted1b.remoteHref)
+            assertEquals(SyncStatus.CLEAN, adopted1b.syncStatus)
+            assertEquals("inflight-edit-9x-early", adopted1b.summary)
+            assertNull(events.get(tombstone1b.id))
             assertTrue(outbox.listAll().isEmpty())
 
             // 1c. 更窄的窗口：重建 PUT 已发出、响应尚未返回时本地改标题（提交记录里是旧标题），响应丢失（503）⇒ 退避；
-            //     重试撞 412 按提交记录采纳后，本地正文与提交不同 ⇒ 以 If-Match 重推本地最新标题；不得落 ERROR，更不得被旧标题覆盖
+            //     Round 30 契约：重试撞 412 不凭提交记录采纳 ⇒ 可处理的 ERROR；用户「使用远端版本」建立绑定后补回本地标题 ⇒ 合法的 If-Match UPDATE
             val u1c = "single-9x-edit-in-put"
             val foreign1c = "single-9x-foreign-1c"
             val u1cIcs = singleEventResource(u1c, "DTSTART;TZID=Asia/Shanghai:20260427T090000", "DTEND;TZID=Asia/Shanghai:20260427T100000")
@@ -4454,17 +4657,38 @@ class WorkCalendarFidelityTest {
             assertEquals("inflight-edit-9x-put", events.get(restored1c.id)!!.summary)
             clock.current += 120_000L
             val res1e = sync()
-            assertEquals(res1e.errors.toString(), emptyList<String>(), res1e.errors)
-            assertEquals(0, res1e.pushErrors)
+            assertEquals(res1e.errors.toString(), listOf("服务器返回了无法处理的响应"), res1e.errors)
+            assertEquals(1, res1e.pushErrors)
             assertEquals(0, res1e.pushConflicts)
             assertNull(fake.resource("/user/personal/", "$u1c.ics"))
             assertTrue(fake.resource("/user/work/", "$u1c.ics")!!.ics.contains("UID:$foreign1c"))
-            assertTrue(fake.resource("/user/work/", fallback1c.substringAfter("/user/work/"))!!.ics.contains("SUMMARY:inflight-edit-9x-put"))
+            // 备用路径上仍是在途那次 PUT 带出去的旧标题；本地在途编辑保留在 ERROR 行里
+            assertTrue(fake.resource("/user/work/", fallback1c.substringAfter("/user/work/"))!!.ics.contains("SUMMARY:fallback-412-v2"))
+            assertTrue(fake.requests("PUT").none { it.getHeader("If-Match") != null })
             val row1e = events.get(restored1c.id)!!
             assertEquals(work.id, row1e.calendarId)
-            assertEquals(fallback1c, row1e.remoteHref)
+            assertNull(row1e.remoteHref)
             assertEquals("inflight-edit-9x-put", row1e.summary)
-            assertEquals(SyncStatus.CLEAN, row1e.syncStatus)
+            assertEquals(SyncStatus.ERROR, row1e.syncStatus)
+            assertEquals(fallback1c, row1e.conflictRemoteHref)
+            // 用户核对后「使用远端版本」：绑定备用路径上的副本；再补回在途编辑 ⇒ 合法的 If-Match 条件 UPDATE，不被旧标题覆盖
+            val adopted1c = events.restoreRemoteVersion(restored1c.id)!!
+            assertEquals(fallback1c, adopted1c.remoteHref)
+            assertEquals("fallback-412-v2", adopted1c.summary)
+            fake.clearLog()
+            events.update(restored1c.id, draftOf(events.get(restored1c.id)!!, editor, shanghai).copy(summary = "inflight-edit-9x-put"))
+            val res1f = sync()
+            assertEquals(res1f.errors.toString(), emptyList<String>(), res1f.errors)
+            assertEquals(listOf(fallback1c), fake.requests("PUT").map { it.path })
+            assertNotNull(fake.requests("PUT").single().getHeader("If-Match"))
+            assertNull(fake.resource("/user/personal/", "$u1c.ics"))
+            assertTrue(fake.resource("/user/work/", "$u1c.ics")!!.ics.contains("UID:$foreign1c"))
+            assertTrue(fake.resource("/user/work/", fallback1c.substringAfter("/user/work/"))!!.ics.contains("SUMMARY:inflight-edit-9x-put"))
+            val row1f = events.get(restored1c.id)!!
+            assertEquals(work.id, row1f.calendarId)
+            assertEquals(fallback1c, row1f.remoteHref)
+            assertEquals("inflight-edit-9x-put", row1f.summary)
+            assertEquals(SyncStatus.CLEAN, row1f.syncStatus)
             assertNull(events.get(tombstone1c.id))
             assertTrue(outbox.listAll().isEmpty())
 
@@ -4668,23 +4892,26 @@ class WorkCalendarFidelityTest {
             assertEquals(1, res2b.pushConflicts)
             assertNotNull(fake.resource("/user/personal/", "$uid2.ics"))
             assertTrue(fake.resource("/user/personal/", "$uid2.ics")!!.ics.contains("SUMMARY:remote-only-exception"))
-            val deleteB = fake.requests("DELETE").single { it.path == "/user/personal/$uid2.ics" }
-            assertNotEquals(newBackupEtag, deleteB.getHeader("If-Match"))
-            assertNotEquals("\"$newBackupEtag\"", deleteB.getHeader("If-Match"))
+            // Round 30 修复轮 3（终审裁决 §3 / §4）：B 已被他端换版，步骤 2 的 DELETE 只以墓碑记录的已知 ETag 为前置——预检已读到换版，
+            // 禁止发送已知过期的 If-Match ⇒ 零 DELETE，直接以这次 B 的读取落冲突；B 与其例外原样保留
+            //（原断言：恰好 1 次对 B 的 DELETE 且不带新 ETag）
+            assertTrue(fake.requests("DELETE").none { it.path == "/user/personal/$uid2.ics" })
             assertTrue(fake.resource("/user/work/", "$uid2-${restored2.id}.ics")!!.ics.contains("SUMMARY:changed-backup-v2"))
             val row2 = events.get(restored2.id)!!
             assertEquals(SyncStatus.ERROR, row2.syncStatus)
             assertEquals("changed-backup-v2", row2.summary)
             assertEquals(fallback2, row2.remoteHref)
             assertTrue(row2.conflictRemoteIcs!!.contains("SUMMARY:remote-only-exception"))
+            assertEquals(EtagNormalizer.normalize(newBackupEtag), EtagNormalizer.normalize(row2.conflictRemoteEtag!!))
             val op2 = outbox.get(restored2.id)!!
             assertEquals(OutboxOpKind.MOVE, op2.opKind)
             assertNull(op2.targetHref)
             assertNull(events.get(tombstone2.id))
 
-            // 3. sol Round 20 P1：备用路径上本行自己提交过、结果未知的旧版本（重建 PUT 已被服务端保存、响应丢失），重试撞 412 经对账采纳后，
-            //    If-Match UPDATE 被永久拒绝（403）且远端已被换成新正文：行落 ERROR，但 Phase C 不得用远端正文覆盖仍是未确认提交的本地编辑；
-            //    远端只存为快照，也不插出重复行。（Round 28 证据模型：采纳的依据是本行确实提交过这份正文）
+            // 3. sol Round 20 P1：备用路径上本行自己提交过、结果未知的旧版本（重建 PUT 已被服务端保存、响应丢失），重试撞 412。
+            //    Round 30 契约：结果未知的新目标写入不凭提交记录认领 ⇒ 先落可处理的 ERROR；用户「使用远端版本」绑定后补回本地标题，
+            //    这次 If-Match UPDATE 被永久拒绝（403）且远端已被换成新正文：行仍落 ERROR，Phase C 不得用远端正文覆盖本地编辑；
+            //    远端只存为快照，也不插出重复行
             val (restored3, tombstone3, fallback3) = rehomed("fallback-403", "fallback-403-v2")
             val uid3 = restored3.uid
             val baseline3 = events.get(restored3.id)!!.icalendarData
@@ -4720,15 +4947,35 @@ class WorkCalendarFidelityTest {
             // 丢失的提交之后、重试之前，本地又编辑了标题
             clock.current += 1000L
             events.update(restored3.id, draftOf(events.get(restored3.id)!!, editor, shanghai).copy(summary = "inflight-403-9y"))
-            // 退避后重试：412 按本行自己的提交认领 ⇒ If-Match UPDATE 被永久拒绝
+            // 退避后重试：Round 30 契约——412 不凭提交记录认领，行先进入可处理的 ERROR（不绑定迁入路径，不重推）
             clock.current += 120_000L
-            rejectUpdate = true
             val res3 = sync()
             fake.beforeProcessing = null
+            assertEquals(res3.errors.toString(), listOf("服务器返回了无法处理的响应"), res3.errors)
             assertEquals(1, res3.pushErrors)
+            assertTrue(fake.requests("PUT").none { it.getHeader("If-Match") != null })
+            assertEquals(SyncStatus.ERROR, events.get(restored3.id)!!.syncStatus)
+            assertNull(events.get(restored3.id)!!.remoteHref)
+            // 用户核对后「使用远端版本」：绑定备用路径上的副本；在已确认绑定的路径上补回本地标题 ⇒ 合法的 If-Match UPDATE，被永久拒绝（403）
+            val adopted3 = events.restoreRemoteVersion(restored3.id)!!
+            assertEquals(fallback3, adopted3.remoteHref)
+            assertEquals("fallback-403-v2", adopted3.summary)
+            events.update(restored3.id, draftOf(events.get(restored3.id)!!, editor, shanghai).copy(summary = "inflight-403-9y"))
+            fake.beforeProcessing = { req ->
+                when {
+                    req.method == "PUT" && req.path == fallback3 && req.getHeader("If-Match") != null -> {
+                        fake.putResource("/user/work/", "$uid3-${restored3.id}.ics", baseline3.replace("SUMMARY:fallback-403-v2", "SUMMARY:fallback-403-v4"))
+                        MockResponse().setResponseCode(403)
+                    }
+                    else -> null
+                }
+            }
+            val res3upd = sync()
+            fake.beforeProcessing = null
+            assertEquals(1, res3upd.pushErrors)
             // Round 24 起：UPDATE 被永久拒绝时推送阶段先 GET 绑定路径并存快照（来源 href = 绑定路径），拉取按同 ETag 去重，不再补报冲突
-            assertEquals(0, res3.pulledConflicts)
-            assertEquals(listOf("服务器拒绝访问"), res3.errors.map { it.substringBefore("（") })
+            assertEquals(0, res3upd.pulledConflicts)
+            assertEquals(listOf("服务器拒绝访问"), res3upd.errors.map { it.substringBefore("（") })
             val row3 = events.get(restored3.id)!!
             assertEquals("inflight-403-9y", row3.summary)
             assertEquals(SyncStatus.ERROR, row3.syncStatus)
@@ -4738,8 +4985,9 @@ class WorkCalendarFidelityTest {
             assertNull(events.get(tombstone3.id))
             // 3a. 同一场景的原时序（Round 28 改写前 9y §3 的顺序）：第一次本地编辑发生在备份 DELETE B 在途、即重建提交之前，
             //     重建 PUT 带出去的是这一次编辑后的正文，服务端已落盘、响应丢失（503）；丢失之后、重试之前本地又编辑了一次。
-            //     退避后重试撞 412 按提交记录采纳，本地正文与提交不同 ⇒ If-Match UPDATE 被永久拒绝（403）且远端已被换成新正文：
-            //     行落 ERROR，Phase C 不得用远端正文覆盖第二次编辑，远端只存为快照，也不插出重复行
+            //     Round 30 契约：退避后重试撞 412 不凭提交记录采纳 ⇒ 先落可处理的 ERROR；用户「使用远端版本」绑定后补回第二次编辑，
+            //     这次 If-Match UPDATE 被永久拒绝（403）且远端已被换成新正文：行仍落 ERROR，Phase C 不得用远端正文覆盖第二次编辑，
+            //     远端只存为快照，也不插出重复行
             val (restored3a, tombstone3a, fallback3a) = rehomed("fallback-403-early", "fallback-403-early-v2")
             val uid3a = restored3a.uid
             val base3a = events.get(restored3a.id)!!.icalendarData
@@ -4780,14 +5028,34 @@ class WorkCalendarFidelityTest {
             // 丢失的提交之后、重试之前，第二次编辑
             clock.current += 1000L
             events.update(restored3a.id, draftOf(events.get(restored3a.id)!!, editor, shanghai).copy(summary = "inflight-403-9y-second"))
-            // 退避后重试：412 按本行自己的提交认领 ⇒ If-Match UPDATE 被永久拒绝
+            // 退避后重试：Round 30 契约——412 不凭提交记录认领，行先进入可处理的 ERROR（不绑定迁入路径，不重推）
             clock.current += 120_000L
-            rejectUpdate3a = true
             val res3ab = sync()
             fake.beforeProcessing = null
+            assertEquals(res3ab.errors.toString(), listOf("服务器返回了无法处理的响应"), res3ab.errors)
             assertEquals(1, res3ab.pushErrors)
-            assertEquals(0, res3ab.pulledConflicts)
-            assertEquals(listOf("服务器拒绝访问"), res3ab.errors.map { it.substringBefore("（") })
+            assertTrue(fake.requests("PUT").none { it.getHeader("If-Match") != null })
+            assertEquals(SyncStatus.ERROR, events.get(restored3a.id)!!.syncStatus)
+            assertNull(events.get(restored3a.id)!!.remoteHref)
+            // 用户核对后「使用远端版本」：绑定备用路径上的副本；在已确认绑定的路径上补回第二次编辑 ⇒ 合法的 If-Match UPDATE，被永久拒绝（403）
+            val adopted3a = events.restoreRemoteVersion(restored3a.id)!!
+            assertEquals(fallback3a, adopted3a.remoteHref)
+            assertEquals("inflight-403-9y-first", adopted3a.summary)
+            events.update(restored3a.id, draftOf(events.get(restored3a.id)!!, editor, shanghai).copy(summary = "inflight-403-9y-second"))
+            fake.beforeProcessing = { req ->
+                when {
+                    req.method == "PUT" && req.path == fallback3a && req.getHeader("If-Match") != null -> {
+                        fake.putResource("/user/work/", "$uid3a-${restored3a.id}.ics", base3a.replace("SUMMARY:fallback-403-early-v2", "SUMMARY:fallback-403-early-v4"))
+                        MockResponse().setResponseCode(403)
+                    }
+                    else -> null
+                }
+            }
+            val res3au = sync()
+            fake.beforeProcessing = null
+            assertEquals(1, res3au.pushErrors)
+            assertEquals(0, res3au.pulledConflicts)
+            assertEquals(listOf("服务器拒绝访问"), res3au.errors.map { it.substringBefore("（") })
             val row3a = events.get(restored3a.id)!!
             assertEquals("inflight-403-9y-second", row3a.summary)
             assertEquals(SyncStatus.ERROR, row3a.syncStatus)
@@ -4966,7 +5234,7 @@ class WorkCalendarFidelityTest {
     }
 
     @Test
-    fun `场景 9z：Round 21 八项回归（墓碑已知正文、源版本核验、还原绑定备用路径、同 ETag 分叉、条件 PUT 退避、源读 503）`() {
+    fun `场景 9z：Round 21 八项回归（墓碑已知正文、源版本核验、还原绑定备用路径、同 ETag 分叉、未知新目标重试撞 412 不认领、源读 503）`() {
         runBlocking {
             val work = seedCalendar("work", "/user/work/", "工作")
             val personal = seedCalendar("personal", "/user/personal/", "个人")
@@ -5125,9 +5393,10 @@ class WorkCalendarFidelityTest {
             assertNull(fake.resource("/user/personal/", "$uid3.ics"))
             assertEquals(1, events.listByCalendar(work.id).count { it.uid == uid3 })
 
-            // 4. sol Round 21 P2（Round 28 证据模型）：备用路径上的重建 PUT 已被服务端保存、响应丢失（503），之后本地又有编辑；
-            //    退避后重试撞 412，按提交记录认领这份本行确实写过的旧版本，随后 If-Match UPDATE 被永久拒绝（403），远端未再改动（ETag 相同）：
-            //    Phase C 不得因「同 ETag」短路而漏存分叉快照——本地编辑保留、远端正文可还原、不插重复行
+            // 4. sol Round 21 P2：备用路径上的重建 PUT 已被服务端保存、响应丢失（503），之后本地又有编辑；退避后重试撞 412。
+            //    Round 30 契约：结果未知的新目标写入不凭提交记录认领 ⇒ 可处理的 ERROR（不绑定、不重推），本地编辑保留、远端只存为快照、不插重复行；
+            //    用户「使用远端版本」绑定后补回本地编辑，这次 If-Match UPDATE 被永久拒绝（403）且远端未再改动（ETag 相同）：
+            //    Phase C 不得因「同 ETag」短路而漏存分叉快照
             val h4 = rehomed("same-etag-403", "same-etag-403-v2")
             val uid4 = h4.owner.uid
             val fallback4 = "/user/work/$uid4-${h4.owner.id}.ics"
@@ -5154,25 +5423,44 @@ class WorkCalendarFidelityTest {
             assertEquals(listOf("远端服务暂时不可用（HTTP 503）"), res4a.errors)
             assertEquals(1, res4a.pushRetrying)
             assertTrue(fake.resource("/user/work/", "$uid4-${h4.owner.id}.ics")!!.ics.contains("SUMMARY:same-etag-403-v2"))
-            // 丢失的提交之后本地又有编辑：重试按提交记录认领这份自有旧版本，再以 If-Match 重推新正文
+            // 丢失的提交之后本地又有编辑：Round 30 契约——重试撞 412 不凭提交记录认领，行进入可处理的 ERROR、不绑定迁入路径、不重推
             editOwner(h4.owner, "new-local-9z")
             clock.current += 120_000L
             val res4 = sync(forceFullPull = true)
-            fake.beforeProcessing = null
             assertEquals(1, res4.pushErrors)
+            assertTrue(fake.requests("PUT").none { it.getHeader("If-Match") != null })
             val row4 = events.get(h4.owner.id)!!
             assertEquals(SyncStatus.ERROR, row4.syncStatus)
             assertEquals("new-local-9z", row4.summary)
-            assertEquals(h4.fallback, row4.remoteHref)
-            assertEquals(fake.resource("/user/work/", "$uid4-${h4.owner.id}.ics")!!.etag, row4.etag)
+            assertNull(row4.remoteHref)
+            assertNull(row4.etag)
+            assertEquals(h4.fallback, row4.conflictRemoteHref)
+            assertEquals(fake.resource("/user/work/", "$uid4-${h4.owner.id}.ics")!!.etag, row4.conflictRemoteEtag)
             assertTrue(editor.sameContent(h4.owner.icalendarData, row4.conflictRemoteIcs!!, h4.owner.uid, shanghai))
             assertTrue(events.canRestoreRemoteVersion(row4))
+            // 用户核对后「使用远端版本」：绑定备用路径上的副本；在已确认绑定的路径上补回本地编辑 ⇒ 合法的 If-Match UPDATE，
+            // 被永久拒绝（403）且远端未再改动（ETag 相同）：Phase C 不得因「同 ETag」短路而漏存分叉快照
+            val adopted4 = events.restoreRemoteVersion(h4.owner.id)!!
+            assertEquals(h4.fallback, adopted4.remoteHref)
+            editOwner(h4.owner, "new-local-9z-after-restore")
+            val res4u = sync(forceFullPull = true)
+            fake.beforeProcessing = null
+            assertEquals(1, res4u.pushErrors)
+            val row4u = events.get(h4.owner.id)!!
+            assertEquals(SyncStatus.ERROR, row4u.syncStatus)
+            assertEquals("new-local-9z-after-restore", row4u.summary)
+            assertEquals(h4.fallback, row4u.remoteHref)
+            assertEquals(adopted4.etag, row4u.etag)
+            assertEquals(h4.owner.icalendarData, row4u.conflictRemoteIcs)
+            assertEquals(adopted4.etag, row4u.conflictRemoteEtag)
+            assertTrue(events.canRestoreRemoteVersion(row4u))
             assertEquals(1, events.listByCalendar(work.id).count { it.uid == uid4 })
 
             // 4a. 同一场景的原时序（Round 28 改写前 9z §4 的顺序）：第一次本地编辑发生在备份 DELETE B 在途、即迁往备用路径的提交之前，
             //     步骤 1 PUT 带出去的是这一次编辑后的正文，服务端已落盘、响应丢失（503）；丢失之后、重试之前本地又编辑了一次。
-            //     退避后重试撞 412，按提交记录认领这份本行确实写过的旧版本，随后 If-Match UPDATE 被永久拒绝（403），远端未再改动（ETag 相同）：
-            //     本地编辑保留、远端正文（第一次编辑后的版本）可还原、不插重复行
+            //     Round 30 契约：退避后重试撞 412 不凭提交记录认领 ⇒ 可处理的 ERROR（不绑定、不重推），本地编辑保留、
+            //     远端正文（第一次编辑后的版本）可还原、不插重复行；用户「使用远端版本」绑定后补回第二次编辑，
+            //     这次 If-Match UPDATE 被永久拒绝（403），远端未再改动（ETag 相同）
             val h4a = rehomed("same-etag-403-early", "same-etag-403-early-v2")
             val uid4a = h4a.owner.uid
             val fallback4a = "/user/work/$uid4a-${h4a.owner.id}.ics"
@@ -5203,19 +5491,36 @@ class WorkCalendarFidelityTest {
             assertEquals(0, res4aa.pushErrors)
             assertTrue(fake.resource("/user/work/", fallback4a.substringAfter("/user/work/"))!!.ics.contains("SUMMARY:new-local-9z-first"))
             assertEquals("new-local-9z-first", events.get(h4a.owner.id)!!.summary)
-            // 丢失的提交之后本地第二次编辑：重试按提交记录认领这份自有旧版本，再以 If-Match 重推新正文
+            // 丢失的提交之后本地第二次编辑：Round 30 契约——重试撞 412 不凭提交记录认领，行进入可处理的 ERROR、不绑定迁入路径、不重推
             editOwner(h4a.owner, "new-local-9z-second")
             clock.current += 120_000L
             val res4ab = sync(forceFullPull = true)
-            fake.beforeProcessing = null
             assertEquals(1, res4ab.pushErrors)
+            assertTrue(fake.requests("PUT").none { it.getHeader("If-Match") != null })
             val row4a = events.get(h4a.owner.id)!!
             assertEquals(SyncStatus.ERROR, row4a.syncStatus)
             assertEquals("new-local-9z-second", row4a.summary)
-            assertEquals(h4a.fallback, row4a.remoteHref)
-            assertEquals(fake.resource("/user/work/", fallback4a.substringAfter("/user/work/"))!!.etag, row4a.etag)
+            assertNull(row4a.remoteHref)
+            assertNull(row4a.etag)
+            assertEquals(h4a.fallback, row4a.conflictRemoteHref)
+            assertEquals(fake.resource("/user/work/", fallback4a.substringAfter("/user/work/"))!!.etag, row4a.conflictRemoteEtag)
             assertTrue(row4a.conflictRemoteIcs!!.contains("SUMMARY:new-local-9z-first"))
             assertTrue(events.canRestoreRemoteVersion(row4a))
+            // 用户核对后「使用远端版本」：绑定备用路径上的副本；在已确认绑定的路径上补回第二次编辑 ⇒ 合法的 If-Match UPDATE，被永久拒绝（403）
+            val adopted4a = events.restoreRemoteVersion(h4a.owner.id)!!
+            assertEquals(h4a.fallback, adopted4a.remoteHref)
+            editOwner(h4a.owner, "new-local-9z-after-restore")
+            val res4au = sync(forceFullPull = true)
+            fake.beforeProcessing = null
+            assertEquals(1, res4au.pushErrors)
+            val row4au = events.get(h4a.owner.id)!!
+            assertEquals(SyncStatus.ERROR, row4au.syncStatus)
+            assertEquals("new-local-9z-after-restore", row4au.summary)
+            assertEquals(h4a.fallback, row4au.remoteHref)
+            assertEquals(adopted4a.etag, row4au.etag)
+            assertTrue(row4au.conflictRemoteIcs!!.contains("SUMMARY:new-local-9z-first"))
+            assertEquals(adopted4a.etag, row4au.conflictRemoteEtag)
+            assertTrue(events.canRestoreRemoteVersion(row4au))
             assertEquals(1, events.listByCalendar(work.id).count { it.uid == uid4a })
 
             // 5. sol Round 21 P2（仓储层）：ERROR 行远端 ETag 未变但正文与本地相同 ⇒ 采纳并清错
@@ -5251,14 +5556,19 @@ class WorkCalendarFidelityTest {
             assertTrue(events.upsertFromRemote(work.id, uid6, href6, "third", local6, shanghai) is EventRepository.RemoteUpsertResult.UpdatedClean)
             assertEquals(SyncStatus.CLEAN, events.get(e6.id)!!.syncStatus)
 
-            // 7. sol Round 21 P2（Round 28 证据模型）：A 被占后改走备用路径的重建 PUT 已被服务端保存、响应丢失（503），之后本地又有编辑；
-            //    退避后重试撞 412，按提交记录认领这份本行确实写过的旧版本，再以 If-Match 重推新正文——对账依据的副本在 GET 与条件 PUT 之间
-            //    被他端改动（再次 412）⇒ 按退避重试（nextAttemptAtMs 在未来），绝不删除源；退避后迁入路径副本已与本行提交的版本不同
-            //    ⇒ 行落 ERROR，源与副本均原样保留
+            // 7. sol Round 21 P2（Round 28 证据模型 → Round 30 契约改写）：A 被占后改走备用路径的重建 PUT 已被服务端保存、响应丢失（503），之后本地又有编辑；
+            //    退避后重试撞 412。Round 28 旧断言：按提交记录认领这份本行确实写过的旧版本，再以 If-Match 重推新正文（GET 与条件 PUT 之间被改 ⇒ 再次 412 退避）。
+            //    Round 30 契约变更（r30-spec.md Q2 表第 2 行、Q2 性质测试第 39 行）：只有预记账 / 503 / 本次 412 的新目标写入不凭提交记录认领 ⇒
+            //    不绑定、不发 If-Match、不删源、不把行变 CLEAN；在同身份且可读的占用情形保留本地最新稿、保存带来源的冲突信息、进入可处理的 ERROR。
+            //    本段另在重试前把迁入路径副本改成他端版本：源 B 仍在且已核验 ⇒ 可还原快照取源 B（r30-spec.md:33「已有源快照的恢复动作仍指向源」），
+            //    迁入路径上的占用正文作为独立目标原样留在它的字面路径上，不被「还原」误绑、也不排队删源。
+            //    能走通的路径（r30-spec.md:33「错误面板必须有至少一条能完成的路径」）：「使用远端版本」回到源 B 的绑定，其后的本地编辑是对源 B 的正常 If-Match UPDATE。
+            //    原始输入、本地编辑、独立目标与源的保全断言全部保留；合法补发正例由 Round30IndependentReviewTest 的绑定 UPDATE 用例承接（Q2 性质测试第 38 行）。
             val h7 = rehomed("second-412", "second-412-v2")
             val uid7 = h7.owner.uid
             fake.putResource("/user/work/", "$uid7.ics", foreignResource("7"))
             val backupBody7 = fake.resource("/user/personal/", "$uid7.ics")!!.ics
+            val backupEtag7 = fake.resource("/user/personal/", "$uid7.ics")!!.etag
             val fallback7 = "/user/work/$uid7-${h7.owner.id}.ics"
             var lost7 = false
             fake.beforeProcessing = { req ->
@@ -5285,50 +5595,71 @@ class WorkCalendarFidelityTest {
             assertEquals(listOf("远端服务暂时不可用（HTTP 503）"), res7b.errors)
             assertEquals(1, res7b.pushRetrying)
             assertEquals(backupBody7, fake.resource("/user/personal/", "$uid7.ics")!!.ics)
-            // 丢失的提交之后本地又有编辑：退避后重试撞 412，按提交记录认领这份自有旧版本，再以 If-Match 重推新正文；
-            // 对账依据的副本在 GET 与条件 PUT 之间被他端改动（再次 412）⇒ 按退避重试（nextAttemptAtMs 在未来），绝不删除源
+            // 丢失的提交之后本地又有编辑，且重试之前迁入路径上的副本已被他端改成另一份正文（带新 ETag）：
+            // Round 30 契约——重试仍以 If-None-Match: * 条件创建，撞 412 后不凭提交记录认领、不发 If-Match、不删源
             editOwner(h7.owner, "new-local-7")
-            val newTarget7 = resourceWithRemoteException(uid7, "target changed in PUT gap")
-            var injected = false
-            fake.beforeProcessing = { req ->
-                if (!injected && req.method == "PUT" && req.path == h7.fallback && req.getHeader("If-Match") != null) {
-                    injected = true
-                    fake.putResource("/user/work/", "$uid7-${h7.owner.id}.ics", newTarget7)
-                }
-                null
-            }
+            val newTarget7 = resourceWithRemoteException(uid7, "target changed before retry")
+            fake.putResource("/user/work/", "$uid7-${h7.owner.id}.ics", newTarget7)
+            val newTargetEtag7 = fake.resource("/user/work/", "$uid7-${h7.owner.id}.ics")!!.etag
             fake.clearLog()
             clock.current += 120_000L
-            // 以实际发生拒绝的时刻为准（不是拨快之前的时钟）
-            val rejectedAt = clock.current
             val res7c = sync()
             fake.beforeProcessing = null
-            assertTrue(injected)
-            assertEquals(1, res7c.pushRetrying)
-            assertEquals(0, res7c.pushErrors)
-            val queued7 = outbox.get(h7.owner.id)!!
-            assertEquals(OutboxOpKind.MOVE, queued7.opKind)
-            assertEquals(h7.fallback, queued7.targetHref)
-            assertTrue(queued7.nextAttemptAtMs!! > rejectedAt)
+            assertEquals(listOf(fallback7), fake.requests("PUT").map { it.path })
+            assertEquals("*", fake.requests("PUT").single().getHeader("If-None-Match"))
+            assertTrue(fake.requests("PUT").none { it.getHeader("If-Match") != null })
             assertTrue(fake.requests("DELETE").isEmpty())
-            assertEquals(newTarget7, fake.resource("/user/work/", "$uid7-${h7.owner.id}.ics")!!.ics)
-            assertEquals(backupBody7, fake.resource("/user/personal/", "$uid7.ics")!!.ics)
-            // 退避后迁入路径上的副本已不是本行提交的版本：源端仍是已知版本，但源端的状态不能替它签发覆盖许可 ⇒
-            // 行落 ERROR、快照取已核验的源副本 B，源与副本均原样保留、不删源，本地编辑保留
-            clock.current += 120_000L
-            fake.clearLog()
-            val res7d = sync()
-            assertEquals(1, res7d.pushErrors)
+            assertEquals(1, res7c.pushErrors)
+            assertEquals(0, res7c.pushRetrying)
+            // 行落 ERROR、不绑定迁入路径：源 B 上既有绑定原样保留（remote_href / etag 不变），可还原快照取已核验的源 B（带来源 href = B），
+            // 本地编辑保留；源 B 与迁入路径上的独立目标均原样保留、不删源，没有任何操作排队
             val row7 = events.get(h7.owner.id)!!
             assertEquals(SyncStatus.ERROR, row7.syncStatus)
             assertEquals("new-local-7", row7.summary)
             assertEquals("/user/personal/$uid7.ics", row7.remoteHref)
+            assertEquals(backupEtag7, row7.etag)
             assertEquals("/user/personal/$uid7.ics", row7.conflictRemoteHref)
+            assertEquals(backupEtag7, row7.conflictRemoteEtag)
             assertTrue(editor.sameContent(backupBody7, row7.conflictRemoteIcs!!, uid7, shanghai))
+            assertTrue(events.canRestoreRemoteVersion(row7))
+            assertNull(outbox.get(h7.owner.id))
+            assertEquals(newTarget7, fake.resource("/user/work/", "$uid7-${h7.owner.id}.ics")!!.ics)
+            assertEquals(newTargetEtag7, fake.resource("/user/work/", "$uid7-${h7.owner.id}.ics")!!.etag)
+            assertEquals(backupBody7, fake.resource("/user/personal/", "$uid7.ics")!!.ics)
+            // 迁入路径上那份与本行提交无关的占用正文是独立目标（UID 相同、字面路径不同、正文不同）：作为独立行留在 work 供查看
+            // （r30-spec.md:33「目标 B1 可作为独立行/有明确来源的快照供查看」），本行仍只绑定源 B；不插重复行指本行不被复制
+            val workRows7 = events.listByCalendar(work.id).filter { it.uid == uid7 }
+            assertEquals(listOf("/user/personal/$uid7.ics", fallback7), workRows7.map { checkNotNull(it.remoteHref) }.sorted())
+            val independent7 = workRows7.single { it.remoteHref == fallback7 }
+            assertTrue(editor.sameContent(newTarget7, independent7.icalendarData, uid7, shanghai))
+            assertEquals(newTargetEtag7, independent7.etag)
+            // 用户核对后「使用远端版本」：恢复动作仍指向源 B（r30-spec.md:33），不误绑迁入路径上的独立目标，也不排队删除任何一份远端副本
+            val adopted7 = events.restoreRemoteVersion(h7.owner.id)!!
+            assertEquals("/user/personal/$uid7.ics", adopted7.remoteHref)
+            assertEquals(backupEtag7, adopted7.etag)
+            assertTrue(editor.sameContent(backupBody7, adopted7.icalendarData, uid7, shanghai))
             assertNull(outbox.get(h7.owner.id))
             assertTrue(fake.requests("DELETE").isEmpty())
-            assertEquals(newTarget7, fake.resource("/user/work/", "$uid7-${h7.owner.id}.ics")!!.ics)
             assertEquals(backupBody7, fake.resource("/user/personal/", "$uid7.ics")!!.ics)
+            assertEquals(newTarget7, fake.resource("/user/work/", "$uid7-${h7.owner.id}.ics")!!.ics)
+            // 回到源绑定之后的本地编辑是对源 B 的合法 If-Match UPDATE：恰好一次、带还原时的标签，收敛为 CLEAN；
+            // 迁入路径上的独立目标原样保留（不被覆盖、不被删除），没有任何 DELETE
+            editOwner(h7.owner, "after-restore-7")
+            assertEquals(OutboxOpKind.UPDATE, outbox.get(h7.owner.id)!!.opKind)
+            assertEquals("/user/personal/$uid7.ics", outbox.get(h7.owner.id)!!.targetHref)
+            fake.clearLog()
+            val res7d = sync()
+            val row7d = events.get(h7.owner.id)!!
+            assertEquals(SyncStatus.CLEAN, row7d.syncStatus)
+            assertEquals("/user/personal/$uid7.ics", row7d.remoteHref)
+            assertEquals("after-restore-7", row7d.summary)
+            val replay7 = fake.requests("PUT").filter { it.path == "/user/personal/$uid7.ics" && it.getHeader("If-Match") != null }
+            assertEquals(1, replay7.size)
+            assertEquals(backupEtag7, EtagNormalizer.normalize(replay7.single().getHeader("If-Match")))
+            assertTrue(fake.requests("PUT").none { it.path == fallback7 })
+            assertTrue(fake.requests("DELETE").isEmpty())
+            assertTrue(fake.resource("/user/personal/", "$uid7.ics")!!.ics.contains("SUMMARY:after-restore-7"))
+            assertEquals(newTarget7, fake.resource("/user/work/", "$uid7-${h7.owner.id}.ics")!!.ics)
 
             // 8. sol Round 21 P2（Round 28 证据模型）：迁入路径上住着一份本行没有写过的同事件副本，MOVE 步骤 1 的 412 对账须先核验源端；
             //    源端 GET 暂时失败（503）⇒ 只退避重试、MOVE 保留，不判成正文分叉落 ERROR；服务恢复后源端仍是已知版本，但源端的状态
@@ -5373,6 +5704,47 @@ class WorkCalendarFidelityTest {
             assertEquals(sourceBody8, fake.resource("/user/work/", "$uid8.ics")!!.ics)
             assertEquals(thirdCopy8, fake.resource("/user/third/", "$uid8.ics")!!.ics)
             assertEquals(1, events.listByCalendar(third.id).count { it.uid == uid8 })
+
+            // 8b. 与 8 相同的源 GET 503 退避窗口，但迁入路径上的副本不是源副本的同文复制，而是「同 UID、含独立分离例外」的
+            //     另一份正文（独立目标）：退避重试后源端仍是已知版本，但源端也不能替这份分叉副本签发覆盖许可 ⇒
+            //     行落 ERROR、快照取已核验的源副本，源与独立副本均原样保留、不删源
+            val h8b = rehomed("source-503-ex", "source-503-ex-v2")
+            val uid8b = h8b.owner.uid
+            val res8ba = sync()
+            assertNull(events.get(h8b.tombstone.id))
+            assertNull(fake.resource("/user/personal/", "$uid8b.ics"))
+            assertEquals("/user/work/$uid8b.ics", events.get(h8b.owner.id)!!.remoteHref)
+            assertEquals(SyncStatus.CLEAN, events.get(h8b.owner.id)!!.syncStatus)
+            val sourceBody8b = fake.resource("/user/work/", "$uid8b.ics")!!.ics
+            clock.current += 1000L
+            events.move(h8b.owner.id, third.id)
+            editOwner(h8b.owner, "new-local-8b")
+            val thirdCopy8b = resourceWithRemoteException(uid8b, "source-503-ex")
+            fake.putResource("/user/third/", "$uid8b.ics", thirdCopy8b)
+            fake.beforeProcessing = { req ->
+                if (req.method == "GET" && req.path == "/user/work/$uid8b.ics") MockResponse().setResponseCode(503) else null
+            }
+            val res8bb = sync()
+            fake.beforeProcessing = null
+            assertEquals(OutboxOpKind.MOVE, outbox.get(h8b.owner.id)!!.opKind)
+            assertEquals(1, res8bb.pushRetrying)
+            assertEquals(0, res8bb.pushErrors)
+            assertNotNull(fake.resource("/user/work/", "$uid8b.ics"))
+            assertNotNull(fake.resource("/user/third/", "$uid8b.ics"))
+            clock.current += 120_000L
+            fake.clearLog()
+            val res8bc = sync()
+            assertEquals(1, res8bc.pushErrors)
+            val row8b = events.get(h8b.owner.id)!!
+            assertEquals(SyncStatus.ERROR, row8b.syncStatus)
+            assertEquals("new-local-8b", row8b.summary)
+            assertEquals("/user/work/$uid8b.ics", row8b.conflictRemoteHref)
+            assertTrue(editor.sameContent(sourceBody8b, row8b.conflictRemoteIcs!!, uid8b, shanghai))
+            assertNull(outbox.get(h8b.owner.id))
+            assertTrue(fake.requests("DELETE").isEmpty())
+            assertEquals(sourceBody8b, fake.resource("/user/work/", "$uid8b.ics")!!.ics)
+            assertEquals(thirdCopy8b, fake.resource("/user/third/", "$uid8b.ics")!!.ics)
+            assertEquals(1, events.listByCalendar(third.id).count { it.uid == uid8b })
         }
     }
 

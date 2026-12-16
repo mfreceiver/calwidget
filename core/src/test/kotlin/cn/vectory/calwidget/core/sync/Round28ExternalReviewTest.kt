@@ -219,12 +219,14 @@ class Round28ExternalReviewTest {
         assertTrue(fake.requests("DELETE").size <= 1)
     }
 
-    @Test fun lostMovePutAndConditionalReplayPreservePeerChangedSource() = test {
+    @Test fun lostMovePutWithLaterEditKeepsPeerSourceAndTargetWithoutReplay() = test {
         init()
         move()
+        var uploaded: String? = null
         fake.beforeProcessing = { request ->
             if (request.method == "PUT" && request.path == work + name) {
-                fake.putResource(work, name, request.body.clone().readUtf8())
+                uploaded = request.body.clone().readUtf8()
+                fake.putResource(work, name, checkNotNull(uploaded))
                 MockResponse().setResponseCode(503)
             } else null
         }
@@ -235,11 +237,16 @@ class Round28ExternalReviewTest {
         fake.beforeProcessing = null
         fake.clearLog()
         now += 120_000
-        sync()
+        val retried = sync()
+        // Round 30 契约（astra Q2 方案 C）：迁入路径上只有结果未知的那次写入，之后本地又有编辑——不认领、不 If-Match 重推、不删源；
+        // 他端改过的源、迁入路径上的旧副本、本地最新稿三者都保留，行进入可处理的 ERROR
         assertEquals(peer, fake.resource(home, name)?.ics)
-        assertTrue(checkNotNull(fake.resource(work, name)).ics.contains("SUMMARY:Latest local write"))
-        assertEquals(1, fake.requests("PUT").count { it.getHeader("If-Match") != null })
-        assertTrue(fake.requests("DELETE").all { it.getHeader("If-Match") != null })
+        assertEquals(uploaded, fake.resource(work, name)?.ics)
+        assertTrue(fake.requests("PUT").none { it.getHeader("If-Match") != null })
+        assertTrue(fake.requests("DELETE").isEmpty())
+        assertEquals(1, retried.errors.size)
+        assertEquals("Latest local write", row.summary)
+        assertEquals(SyncStatus.ERROR, row.syncStatus)
     }
 
     private suspend fun Fixture.restoreMoveAndGetBackup(): String {

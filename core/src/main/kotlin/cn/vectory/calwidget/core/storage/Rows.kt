@@ -25,7 +25,7 @@ internal const val EVENT_COLUMNS =
         "conflict_remote_ics, conflict_remote_etag, conflict_remote_deleted, last_error, deleted_at_ms, created_at_ms, updated_at_ms, has_rdate, conflict_remote_href"
 internal const val OUTBOX_COLUMNS =
     "id, event_id, op_kind, target_calendar_id, target_href, old_calendar_id, old_remote_href, old_etag, attempt_count, last_error, " +
-        "next_attempt_at_ms, created_at_ms"
+        "next_attempt_at_ms, created_at_ms, generation, confirmed_target_href, confirmed_target_ics, confirmed_target_etag, source_deleted, source_delete_etag"
 
 internal const val SELECT_ACCOUNT = "SELECT $ACCOUNT_COLUMNS FROM accounts"
 internal const val SELECT_CALENDAR = "SELECT $CALENDAR_COLUMNS FROM calendars"
@@ -105,4 +105,10 @@ internal fun SqlRow.toOutboxEntry(): OutboxEntry = OutboxEntry(
     lastError = stringOrNull(9),
     nextAttemptAtMs = longOrNull(10),
     createdAtMs = long(11),
+    generation = long(12),
+    confirmedTargetHref = stringOrNull(13),
+    confirmedTargetIcs = stringOrNull(14),
+    confirmedTargetEtag = stringOrNull(15),
+    sourceDeleted = !isNull(16) && long(16) != 0L,
+    sourceDeleteEtag = stringOrNull(17),
 )

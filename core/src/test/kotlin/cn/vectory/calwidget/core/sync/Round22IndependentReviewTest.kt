@@ -11,6 +11,9 @@ import cn.vectory.calwidget.core.storage.CalendarRepository
 import cn.vectory.calwidget.core.storage.EventRepository
 import cn.vectory.calwidget.core.storage.JdbcSqlDatabase
 import cn.vectory.calwidget.core.storage.OutboxRepository
+import cn.vectory.calwidget.core.storage.PutCondition
+import cn.vectory.calwidget.core.storage.PutResult
+import cn.vectory.calwidget.core.storage.RecreateBaselineKind
 import cn.vectory.calwidget.core.storage.SchemaMigrator
 import cn.vectory.calwidget.core.storage.draftOf
 import java.time.ZoneId
@@ -123,6 +126,17 @@ class Round22IndependentReviewTest {
             return events.listByCalendar("b", includeDeleted = true).single()
         }
 
+        /**
+         * 有明确成功回执的夹具：[href] 上这次 PUT 已获 2xx 并把「已确认」落库，但进程在目标落库确认之前中断。
+         * Round 30 契约：结果未知的尝试（响应丢失 / 5xx）不构成归属证据，那一分支的断言见 Round 30 独立回归。
+         */
+        fun confirmPutBeforeCrash(href: String) {
+            val queued = checkNotNull(entry)
+            fake.putResource(href.removeSuffix(href.substringAfterLast('/')), href.substringAfterLast('/'), row.icalendarData)
+            val submitted = checkNotNull(outbox.beginPut(queued, row, href, PutCondition.IF_NONE_MATCH_ANY))
+            outbox.confirmPutSubmission(eventId, submitted, null)
+        }
+
         fun forceFallbackCreate() {
             fake.beforeProcessing = { request ->
                 if (request.method == "DELETE" && request.path == b + name) {
@@ -176,13 +190,18 @@ class Round22IndependentReviewTest {
         fake.clearLog()
         assertEquals(1, sync().pushConflicts)
         val deletes = fake.requests("DELETE").filter { it.path == b + name }
-        assertTrue(deletes.isNotEmpty())
-        assertTrue(deletes.all { it.getHeader("If-Match") == "\"${refreshed.etag}\"" })
+        // Round 30 终审裁决（条件 DELETE）：删除前的预检 GET 已读到备份换版（正文与标签都已不是登记的那一版）⇒ 不再把已知过期的
+        // If-Match 条件发出去（原断言「至少发 1 次 If-Match=refreshed 的 DELETE、靠 412 被拒」属于「预检已见源换版却发旧条件 DELETE」的同类，按裁决修订）：
+        // 零 DELETE，以这次读到的换版正文作冲突快照、保留源
+        assertTrue(deletes.isEmpty())
         assertTrue(same(modified, row.conflictRemoteIcs))
         assertTrue(same(modified, fake.resource(b, name)?.ics))
     }
 
     @Test fun item3CrashAndSameCalendarEditKeepFallbackCreate() = test {
+        // Round 30 契约（astra Q2 方案 C）：备用路径上的 PUT 结果未知（服务器已落盘、响应 503 丢失）不是归属证据。
+        // 之后本地又有编辑：重发 If-None-Match:* 撞 412 ⇒ 只读探测——不认领、不以 If-Match 覆盖，本地最新稿与
+        // 目标上的旧稿都保留，也不改派到被占的默认路径、不删除任何副本（有明确成功回执的正例见 Round 30 独立回归）
         rehome()
         forceFallbackCreate()
         fake.beforeResponse = { request ->
@@ -191,7 +210,9 @@ class Round22IndependentReviewTest {
         assertEquals(1, sync().pushRetrying)
         val sent = checkNotNull(fake.resource(a, fallbackName)).ics
         reopen()
-        assertTrue(same(sent, outbox.putSubmission(eventId)?.ics))
+        // 结果未知的尝试只留痕（路径提示），不构成有效证据
+        assertTrue(same(sent, outbox.putSubmissionRecord(eventId)?.ics))
+        assertNull(outbox.putSubmission(eventId))
         edit("local-after-reopen")
         assertEquals(fallback, entry?.targetHref)
         assertEquals(listOf(eventId), outbox.listAll().map { it.eventId })
@@ -199,13 +220,15 @@ class Round22IndependentReviewTest {
         fake.beforeResponse = null
         due()
         fake.clearLog()
-        assertTrue(sync().errors.isEmpty())
-        assertTrue(sync().errors.isEmpty())
-        assertEquals(SyncStatus.CLEAN, row.syncStatus)
-        assertEquals(fallback, row.remoteHref)
+        val report = sync()
+        assertEquals(report.errors.toString(), 1, report.pushErrors)
+        assertTrue("If-Match PUT after an unknown outcome: " + fake.requests("PUT").map { it.path }, fake.requests("PUT").none { it.getHeader("If-Match") != null })
+        assertTrue(fake.requests("PUT").none { it.path == a + name })
+        assertEquals(SyncStatus.ERROR, row.syncStatus)
         assertEquals("local-after-reopen", row.summary)
+        assertTrue(same(row.icalendarData, fake.resource(a, fallbackName)?.ics).not())
+        assertTrue(same(sent, fake.resource(a, fallbackName)?.ics))
         assertTrue(fake.requests("DELETE").isEmpty())
-        assertTrue(same(row.icalendarData, fake.resource(a, fallbackName)?.ics))
     }
 
     @Test fun item4RestoreFallbackSnapshotBindsRealHrefAcrossRestart() = test {
@@ -287,15 +310,12 @@ class Round22IndependentReviewTest {
         val source = row
         move("c")
         edit("local-moving")
-        // 迁入路径上的副本是本行步骤 1 的一次真实 PUT：服务端落盘、响应 503 丢失（提交记录在案）
-        fake.beforeProcessing = { request ->
-            if (request.method == "PUT" && request.path == c + name && request.getHeader("If-None-Match") == "*") {
-                fake.putResource(c, name, request.body.readUtf8())
-                MockResponse().setResponseCode(503)
-            } else null
-        }
-        assertEquals(1, sync().pushRetrying)
-        // 丢失的提交之后本地又有编辑：重试时以 If-Match 条件重推新正文；PUT 在途期间远端被改 ⇒ 412
+        // 迁入路径上的副本是本行步骤 1 的一次有明确成功回执的 PUT：2xx 已落库为「已确认」，
+        // 但进程在目标落库确认之前中断（结果未知的提交不构成授权，见 Round 30 独立回归）
+        confirmPutBeforeCrash(c + name)
+        reopen()
+        // 已确认的提交之后本地又有编辑：重试时 If-None-Match:* 撞 412，按已确认副本的强标签条件重推新正文；
+        // PUT 在途期间远端被改 ⇒ 412
         val latest = edit("local-moving-later")
         val other = body("target-before-conditional-put", exception = true)
         fake.beforeProcessing = { request ->
@@ -304,11 +324,10 @@ class Round22IndependentReviewTest {
             }
             null
         }
-        due()
         fake.clearLog()
         assertEquals(1, sync().pushRetrying)
         assertTrue(checkNotNull(entry?.nextAttemptAtMs) > now)
-        // `If-None-Match: *` 探测撞 412 后，按已落盘提交的强标签条件重推（第二个 PUT）
+        // `If-None-Match: *` 探测撞 412 后，按已确认副本的强标签条件重推（第二个 PUT）
         assertEquals(2, fake.requests("PUT").size)
         assertEquals("*", fake.requests("PUT").first().getHeader("If-None-Match"))
         assertNotNull(fake.requests("PUT").last().getHeader("If-Match"))
@@ -400,14 +419,10 @@ class Round22IndependentReviewTest {
         val initial = row
         move("c")
         edit("moving-dirty")
-        // 迁入路径上的副本来自本行步骤 1 的一次真实 PUT：服务端已落盘、响应 503 丢失（提交记录在案），重试时才有条件重推的授权
-        fake.beforeProcessing = { request ->
-            if (request.method == "PUT" && request.path == c + name && request.getHeader("If-None-Match") == "*") {
-                fake.putResource(c, name, request.body.readUtf8())
-                MockResponse().setResponseCode(503)
-            } else null
-        }
-        assertEquals(1, sync().pushRetrying)
+        // 迁入路径上的副本来自本行步骤 1 的一次有明确成功回执的 PUT（2xx 已落库为「已确认」，进程在目标落库确认前中断），
+        // 重试时才有条件重推的授权；结果未知的那一分支见 Round 30 独立回归
+        confirmPutBeforeCrash(c + name)
+        reopen()
         val local = edit("moving-dirty-later")
         val divergent = body("different-target", exception = true)
         fake.beforeProcessing = { request ->
@@ -416,7 +431,6 @@ class Round22IndependentReviewTest {
             }
             null
         }
-        due()
         assertEquals(1, sync().pushRetrying)
         fake.beforeProcessing = null
         reopen()
@@ -430,6 +444,7 @@ class Round22IndependentReviewTest {
         // 不再依赖拉取补存目标 C 上的分叉副本（其归属未经确认）
         assertTrue("No remote snapshot in ERROR; calendar cursor=${calendars.get("c")?.syncToken}", same(initial.icalendarData, row.conflictRemoteIcs))
         assertEquals(a + name, row.conflictRemoteHref)
+        assertTrue(fake.requests("DELETE").isEmpty())
     }
 
     @Test fun interruptedSecondPutAfterEditRecoversLatestVersionWithoutManualCleanup() = test {
@@ -441,14 +456,25 @@ class Round22IndependentReviewTest {
         val second = edit("written-without-ack")
         due()
         fake.beforeProcessing = null
+        // Round 30 契约：第二次 PUT 必须有明确成功回执（204）才算本行的写入；响应到达时本地已有更新的编辑。
+        // 结果未知（503）的那一分支不再认领，见 Round 30 独立回归
         fake.beforeResponse = { request ->
             if (request.method == "PUT" && request.path == c + name) {
                 edit("later-local-during-put")
-                MockResponse().setResponseCode(503)
+                MockResponse().setResponseCode(204)
             } else null
         }
-        assertEquals(1, sync().pushRetrying)
-        assertTrue(same(second.icalendarData, fake.resource(c, name)?.ics))
+        val written = sync()
+        assertTrue("report=$written", written.errors.isEmpty())
+        // 204 已把那次真实 PUT 记为已确认，且 PUT 在途的新编辑把操作转为下一轮 UPDATE：确认记录转存为该路径上的 CONFIRMED 基线，正文必须是这次发出的正文
+        val putBody = fake.requests("PUT").last().body.clone().readUtf8()
+        assertTrue("PUT body must equal the sent body; report=$written", same(second.icalendarData, putBody))
+        assertTrue("server must hold the confirmed body; report=$written", same(second.icalendarData, fake.resource(c, name)?.ics))
+        val baseline = events.recreateBaselines(eventId).singleOrNull { it.href == c + name }
+        assertNotNull("confirmed attempt must roll over into a path baseline; report=$written", baseline)
+        assertEquals(RecreateBaselineKind.CONFIRMED, baseline!!.kind)
+        assertTrue("baseline body must equal the PUT body; report=$written", same(second.icalendarData, baseline.ics))
+        assertEquals(1, written.pushed)
         fake.beforeResponse = null
         reopen()
         due()
@@ -456,6 +482,7 @@ class Round22IndependentReviewTest {
         assertEquals("report=$report, remote=${fake.resource(c, name)?.ics}, error=${row.lastError}", SyncStatus.CLEAN, row.syncStatus)
         assertEquals("later-local-during-put", row.summary)
         assertTrue(same(row.icalendarData, fake.resource(c, name)?.ics))
+        assertTrue(fake.requests("DELETE").size <= 1)
     }
 
     @Test fun sameEtaglessSnapshotShouldNotCountRepeatedConflicts() = test {

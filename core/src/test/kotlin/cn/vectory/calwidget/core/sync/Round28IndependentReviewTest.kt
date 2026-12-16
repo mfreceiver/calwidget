@@ -125,7 +125,7 @@ class Round28IndependentReviewTest {
         Fixture().use { fixture -> runBlocking { fixture.block() } }
     }
 
-    @Test fun lostStep1PutWithLaterEditReplaysConditionallyAndCleanupStaysConditional() = test {
+    @Test fun lostStep1PutWithLaterEditKeepsBothCopiesWithoutConditionalReplay() = test {
         init()
         edit("Local edit")
         move()
@@ -135,6 +135,7 @@ class Round28IndependentReviewTest {
         assertEquals(1, lost.pushRetrying)
         assertEquals(OutboxOpKind.MOVE, entry?.opKind)
         assertTrue(fake.requests("DELETE").isEmpty())
+        val uploaded = fake.resource(work, name)!!.ics
         // 丢失的提交之后本地又有编辑；与此同时源副本被他端改动
         edit("Later local edit")
         val peer = ics("Peer edit at source")
@@ -143,17 +144,18 @@ class Round28IndependentReviewTest {
         fake.clearLog()
         now += 120_000L
         val retried = sync()
-        // 重试撞 412：按提交记录认领本行确实写过的那份旧版本，再以 If-Match 条件重推新正文（不是 If-None-Match 覆盖，也不是放弃本地编辑）
-        val replay = conditionalPuts().singleOrNull()
-        assertNotNull("应恰有一次 If-Match 条件重推，实际：" + fake.requests("PUT").map { it.path + " " + it.getHeader("If-Match") }, replay)
-        assertTrue(replay!!.body.readUtf8().contains("SUMMARY:Later local edit"))
+        // Round 30 契约（astra Q2 方案 C）：重试撞 412，迁入路径上只有结果未知的那次写入——不能凭提交记录认领那份旧版本再 If-Match 重推：
+        // 迁入路径上的旧副本、他端改过的源、本地最新稿都保留，行进入可处理的 ERROR，且没有任何 DELETE
+        assertTrue(
+            "不应有任何 If-Match 重推：" + fake.requests("PUT").map { it.path + " " + it.getHeader("If-Match") },
+            conditionalPuts().isEmpty(),
+        )
+        assertTrue(fake.requests("DELETE").isEmpty())
         assertTrue(sameBody(peer, fake.resource(home, name)!!.ics))
-        assertTrue(fake.resource(work, name)!!.ics.contains("SUMMARY:Later local edit"))
+        assertEquals(uploaded, fake.resource(work, name)!!.ics)
         assertEquals("Later local edit", row.summary)
-        // 步骤 2 清理只认实际获确认的版本：源已被他端改动 ⇒ 条件 DELETE 被 412 拒绝，源副本原样保留，绝无不带条件的 DELETE
-        assertTrue(fake.requests("DELETE").isNotEmpty() && fake.requests("DELETE").all { it.getHeader("If-Match") != null })
-        assertEquals(1, retried.pushConflicts)
-        assertTrue(fake.resource(home, name)!!.ics.contains("SUMMARY:Peer edit at source"))
+        assertEquals(1, retried.errors.size)
+        assertEquals(SyncStatus.ERROR, row.syncStatus)
     }
 
     @Test fun lostStep1PutReplacedByPeerVersionIsNotAdoptedAndKeepsBothCopies() = test {

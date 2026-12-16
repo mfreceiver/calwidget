@@ -265,9 +265,13 @@ class DefaultTimezoneResolver : TimezoneResolver {
             var recurring = false
             for (child in children) {
                 if (!child.hasMatchingEnd() || !(IcsText.nameEquals(child.name, "STANDARD") || IcsText.nameEquals(child.name, "DAYLIGHT"))) return null
-                // 观测期的 DTSTART 必须是本地形式的 DATE-TIME
+                // 观测期的 DTSTART 必须恰好是一个不带任何参数的本地形式 DATE-TIME：显式 UTC（Z）、带 TZID 等参数（即使同名）、
+                // 纯 DATE 或无法解析的值都证明不了这份声明确定的时刻——参数在宽松解析时会被丢弃，所以必须检查原始属性行
                 val starts = child.props("DTSTART")
-                if (starts.size != 1 || starts.single().let(DefaultIcsEditor::parseDateTime)?.isDateOnly != false) return null
+                if (starts.size != 1) return null
+                val start = starts.single()
+                val parsedStart = DefaultIcsEditor.parseDateTime(start)
+                if (parsedStart == null || parsedStart.isDateOnly || parsedStart.isUtc || start.paramsText.isNotBlank()) return null
                 if (child.props("RRULE").isNotEmpty() || child.props("RDATE").isNotEmpty()) recurring = true
                 from += singleOffset(child, "TZOFFSETFROM") ?: return null
                 to += singleOffset(child, "TZOFFSETTO") ?: return null

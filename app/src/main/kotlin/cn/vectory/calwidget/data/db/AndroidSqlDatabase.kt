@@ -126,11 +126,18 @@ class AndroidSqlDatabase private constructor(
     companion object {
         const val DB_NAME = "calwidget.db"
 
-        /** 打开（首次自动建库并迁移）。失败即抛出，不做任何修复或回落。 */
+        /**
+         * 打开（首次自动建库并迁移）。失败即抛出，不做任何修复或回落。
+         *
+         * 框架只在 `user_version` 变化时回调 `onCreate` / `onUpgrade`：未发布期间按旧的同版本结构建好的开发库再打开时两者都跳过，
+         * 缺的表 / 列（标签配对表、源删除阶段列）读 outbox 时才暴露。所以每次开库都在一个事务里再做一次幂等补齐
+         * （[SchemaMigrator.ensureCurrentOnOpen]），不依赖版本号变化。
+         */
         fun open(context: Context): AndroidSqlDatabase {
             val helper = OpenHelper(context.applicationContext)
-            val db = helper.writableDatabase
-            return AndroidSqlDatabase(helper, db)
+            val database = AndroidSqlDatabase(helper, helper.writableDatabase)
+            SchemaMigrator.ensureCurrentOnOpen(database)
+            return database
         }
     }
 }

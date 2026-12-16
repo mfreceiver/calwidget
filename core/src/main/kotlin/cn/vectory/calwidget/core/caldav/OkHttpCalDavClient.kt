@@ -152,6 +152,16 @@ class OkHttpCalDavClient(
                 "PUT", "DELETE" -> if (response.code != 307 && response.code != 308) {
                     response.close()
                     throw CalDavException("$method 不允许跟随 HTTP ${response.code} 重定向")
+                } else if (target.encodedPath != current.encodedPath || target.encodedQuery != current.encodedQuery) {
+                    // 写请求的目标是具体的字面资源（编码路径 + query）：307/308 落到别的成员、集合或同一成员的另一个表示时，
+                    // 条件头所描述的版本与目标资源对不上，无条件写入也会把本行的正文落到未经核对的资源上；每一跳都核对，不跟随，
+                    // 按「结果未知」抛出，由引擎按未决提交处理。
+                    response.close()
+                    val conditional = headers.keys.any { it.equals("If-Match", true) || it.equals("If-None-Match", true) }
+                    throw CalDavException(
+                        if (conditional) "$method 的条件写入被重定向到其它路径，未跟随" else "$method 的写入被重定向到其它资源，未跟随",
+                        kind = CalDavFailure.REDIRECT,
+                    )
                 }
                 else -> {
                     currentMethod = "GET"

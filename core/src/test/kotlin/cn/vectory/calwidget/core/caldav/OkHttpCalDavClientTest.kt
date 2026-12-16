@@ -79,11 +79,33 @@ class OkHttpCalDavClientTest {
     }
 
     @Test
-    fun `PUT 307 重放请求体与条件头并解析新 ETag`() {
+    fun `无条件 PUT 307 落到其它字面路径时拒绝跟随`() {
+        // Round 30 修复轮 2：无条件写入的目标同样是具体的字面资源——307 落到别的成员时，本行的正文会写到未经核对的路径上。
+        // 旧断言（跟随到 /cal/real.ics 并解析那边的 ETag）放宽为「无条件可跨路径」，现收紧为与条件写入一致的拒绝
         server.enqueue(MockResponse().setResponseCode(307).setHeader("Location", "/cal/real.ics"))
+
+        val refused = assertThrows(CalDavException::class.java) {
+            runBlocking { client.put(url("/cal/new.ics"), "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n") }
+        }
+
+        assertEquals(CalDavFailure.REDIRECT, refused.kind)
+        assertTrue(refused.message!!.startsWith("PUT 的写入被重定向到其它资源"))
+        assertEquals(1, server.requestCount)
+        val first = server.takeRequest(5, TimeUnit.SECONDS)!!
+        assertEquals("PUT", first.method)
+        assertEquals("/cal/new.ics", first.path)
+        assertEquals("BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n", first.body.readUtf8())
+        assertNull(first.getHeader("If-None-Match"))
+        assertEquals(basic, first.getHeader("Authorization"))
+    }
+
+    @Test
+    fun `字面路径不变的无条件 PUT 307 重放请求体并解析新 ETag`() {
+        server.enqueue(MockResponse().setResponseCode(307).setHeader("Location", "/cal/new.ics"))
         server.enqueue(MockResponse().setResponseCode(201).setHeader("ETag", "\"v1\""))
 
-        val response = runBlocking { client.put(url("/cal/new.ics"), "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n", ifNoneMatchAny = true) }
+        // 落点与请求是同一字面资源（编码路径 + query 相同）：重放请求体
+        val response = runBlocking { client.put(url("/cal/new.ics"), "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n") }
 
         assertEquals(201, response.code)
         assertEquals("v1", response.etag)
@@ -92,14 +114,52 @@ class OkHttpCalDavClientTest {
         assertEquals("PUT", first.method)
         assertEquals("PUT", second.method)
         assertEquals("/cal/new.ics", first.path)
-        assertEquals("/cal/real.ics", second.path)
+        assertEquals("/cal/new.ics", second.path)
         assertEquals("BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n", first.body.readUtf8())
         assertEquals("BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n", second.body.readUtf8())
-        assertEquals("*", first.getHeader("If-None-Match"))
-        assertEquals("*", second.getHeader("If-None-Match"))
+        assertNull(first.getHeader("If-None-Match"))
+        assertNull(second.getHeader("If-None-Match"))
         assertEquals("text/calendar; charset=utf-8", second.getHeader("Content-Type"))
         assertEquals(basic, first.getHeader("Authorization"))
         assertEquals(basic, second.getHeader("Authorization"))
+    }
+
+    @Test
+    fun `落到同一成员另一表示（query 不同）的 307 不跟随`() {
+        // 路径相同但 query 不同是另一个表示：条件头描述的版本、无条件写入要落的资源都对不上
+        server.enqueue(MockResponse().setResponseCode(307).setHeader("Location", "/cal/new.ics?variant=independent"))
+        val refused = assertThrows(CalDavException::class.java) {
+            runBlocking { client.put(url("/cal/new.ics"), "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n", ifNoneMatchAny = true) }
+        }
+        assertEquals(CalDavFailure.REDIRECT, refused.kind)
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun `条件 PUT 的 307 只在字面路径不变时跟随`() {
+        // 条件头描述的是某个字面路径上的版本：307 落到别的成员时，条件与目标资源对不上，不能跟随
+        server.enqueue(MockResponse().setResponseCode(307).setHeader("Location", "/cal/real.ics"))
+        val refused = assertThrows(CalDavException::class.java) {
+            runBlocking { client.put(url("/cal/new.ics"), "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n", ifNoneMatchAny = true) }
+        }
+        assertEquals(CalDavFailure.REDIRECT, refused.kind)
+        assertTrue(refused.message, refused.message!!.startsWith("PUT 的条件写入被重定向到其它路径"))
+        assertEquals(1, server.requestCount)
+        assertEquals("*", server.takeRequest(5, TimeUnit.SECONDS)!!.getHeader("If-None-Match"))
+
+        // 字面路径不变的重定向仍可跟随，并保留请求体与条件头
+        server.enqueue(MockResponse().setResponseCode(308).setHeader("Location", "/cal/new.ics"))
+        server.enqueue(MockResponse().setResponseCode(201).setHeader("ETag", "\"v2\""))
+        val response = runBlocking { client.put(url("/cal/new.ics"), "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n", ifMatchEtag = "\"v1\"") }
+        assertEquals(201, response.code)
+        assertEquals("v2", response.etag)
+        val first = server.takeRequest(5, TimeUnit.SECONDS)!!
+        val second = server.takeRequest(5, TimeUnit.SECONDS)!!
+        assertEquals("/cal/new.ics", first.path)
+        assertEquals("/cal/new.ics", second.path)
+        assertEquals("BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n", second.body.readUtf8())
+        assertEquals("\"v1\"", first.getHeader("If-Match"))
+        assertEquals("\"v1\"", second.getHeader("If-Match"))
     }
 
     @Test
@@ -117,11 +177,11 @@ class OkHttpCalDavClientTest {
 
     @Test
     fun `DELETE 仅在 307 308 时重放并保留 If-Match`() {
-        server.enqueue(MockResponse().setResponseCode(307).setHeader("Location", "/cal/real.ics"))
+        server.enqueue(MockResponse().setResponseCode(307).setHeader("Location", "/cal/a.ics"))
         server.enqueue(MockResponse().setResponseCode(204))
         server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", "/cal/real.ics"))
 
-        // 弱 ETag 不能用于 If-Match：重放只保留强标签（Round 28 起客户端对弱标签直接拒绝，见下方断言）
+        // 字面路径不变的 307 可以跟随，If-Match 原样保留；落到别的路径的条件 DELETE 见下方用例
         val response = runBlocking { client.delete(url("/cal/a.ics"), ifMatchEtag = "\"old\"") }
         assertEquals(204, response.code)
         val first = server.takeRequest(5, TimeUnit.SECONDS)!!
@@ -129,7 +189,7 @@ class OkHttpCalDavClientTest {
         assertEquals("DELETE", first.method)
         assertEquals("DELETE", second.method)
         assertEquals("/cal/a.ics", first.path)
-        assertEquals("/cal/real.ics", second.path)
+        assertEquals("/cal/a.ics", second.path)
         assertEquals("\"old\"", first.getHeader("If-Match"))
         assertEquals("\"old\"", second.getHeader("If-Match"))
 
@@ -146,6 +206,20 @@ class OkHttpCalDavClientTest {
         assertTrue(weak.message!!.contains("弱 ETag"))
         assertNull(server.takeRequest(200, TimeUnit.MILLISECONDS))
         assertEquals(3, server.requestCount)
+    }
+
+    @Test
+    fun `条件 DELETE 的 307 落到其它路径时拒绝跟随`() {
+        // If-Match 描述的是 /cal/a.ics 上的版本：跟随到 /cal/real.ics 会按别的资源的版本去删，不能发生
+        server.enqueue(MockResponse().setResponseCode(307).setHeader("Location", "/cal/real.ics"))
+        server.enqueue(MockResponse().setResponseCode(204))
+        val e = assertThrows(CalDavException::class.java) {
+            runBlocking { client.delete(url("/cal/a.ics"), ifMatchEtag = "\"old\"") }
+        }
+        assertEquals(CalDavFailure.REDIRECT, e.kind)
+        assertTrue(e.message!!.startsWith("DELETE 的条件写入被重定向到其它路径"))
+        assertEquals(1, server.requestCount)
+        assertEquals("\"old\"", server.takeRequest(5, TimeUnit.SECONDS)!!.getHeader("If-Match"))
     }
 
     @Test
@@ -264,7 +338,7 @@ class OkHttpCalDavClientTest {
     @Test
     fun `同源 https 307 正常跟随且仍附带凭据`() {
         SecureMockWebServer.start().use { secure ->
-            secure.server.enqueue(MockResponse().setResponseCode(307).setHeader("Location", "/moved.ics"))
+            secure.server.enqueue(MockResponse().setResponseCode(307).setHeader("Location", "/a.ics"))
             secure.server.enqueue(MockResponse().setResponseCode(204))
             val tlsClient = OkHttpCalDavClient(secure.url("/"), username, password, secure.trustingHttpClient())
 
@@ -274,7 +348,7 @@ class OkHttpCalDavClientTest {
             secure.server.takeRequest(5, TimeUnit.SECONDS)!!
             val second = secure.server.takeRequest(5, TimeUnit.SECONDS)!!
             assertEquals("PUT", second.method)
-            assertEquals("/moved.ics", second.path)
+            assertEquals("/a.ics", second.path)
             assertEquals("\"e1\"", second.getHeader("If-Match"))
             assertEquals(basic, second.getHeader("Authorization"))
         }

@@ -220,6 +220,9 @@ class Round21IndependentReviewTest {
             }
         }
         assertEquals(1, sync().pushRetrying)
+        // Round 30 契约：结果未知的提交（响应 503 丢失）不授权认领新目标，那一分支见 Round 30 独立回归；
+        // 这里承接合法补发——这次落盘有明确成功回执（2xx 已落库为「已确认」），只是行尚未绑定目标路径
+        outbox.confirmPutSubmission(owner.id, checkNotNull(outbox.putSubmissionRecord(owner.id)), fake.resource(a, fallbackName)?.etag)
         editOwner()
         fake.beforeProcessing = { req ->
             if (req.method == "PUT" && req.path == fallback && req.getHeader("If-Match") != null) MockResponse().setResponseCode(503) else null
@@ -315,6 +318,9 @@ class Round21IndependentReviewTest {
         assertEquals(OutboxOpKind.MOVE, outbox.get(owner.id)?.opKind)
         val lostTarget = owner.icalendarData
         assertEquals(lostTarget, fake.resource(a, fallbackName)?.ics)
+        // Round 30 契约：结果未知的提交不授权认领迁入路径（见 Round 30 独立回归）；这里把这次落盘改成有明确成功回执：
+        // 2xx 已落库为「已确认」，只是步骤 1 的目标确认尚未落盘
+        outbox.confirmPutSubmission(owner.id, checkNotNull(outbox.putSubmissionRecord(owner.id)), fake.resource(a, fallbackName)?.etag)
         // 落盘的旧提交之后本地又有编辑：重试时以 If-Match 条件重推新正文，PUT 在途期间远端被改
         editOwner()
         val newTarget = bodyWithNewException("target changed in PUT gap")
@@ -408,8 +414,8 @@ class Round21IndependentReviewTest {
         }
         assertEquals(1, sync().pushRetrying)
         assertEquals(sent, fake.resource(a, fallbackName)?.ics)
-        // 实际发到服务器的那份正文留在提交记录里（下一轮推送前转为重建基线，供 412 对账认领）；本地最新编辑另存于行正文
-        assertTrue(editor.sameContent(checkNotNull(sent), checkNotNull(outbox.putSubmission(owner.id)).ics, uid, zone))
+        // 实际发到服务器的那份正文留在提交记录里（只作路径提示，不授权认领）；本地最新编辑另存于行正文
+        assertTrue(editor.sameContent(checkNotNull(sent), checkNotNull(outbox.putSubmissionRecord(owner.id)).ics, uid, zone))
         assertNotEquals(sent, events.get(owner.id)?.icalendarData)
         fake.beforeProcessing = null
         fake.beforeResponse = null
@@ -417,11 +423,49 @@ class Round21IndependentReviewTest {
         val report = sync()
         val pending = checkNotNull(events.get(owner.id))
         assertEquals("later local edit", pending.summary)
-        assertNotNull("An edit retargeted CREATE to occupied A and scheduled DELETE of its only confirmed-by-server copy. " +
+        assertNotNull("An edit retargeted CREATE to occupied A and scheduled DELETE of its only server copy. " +
             "Errors: ${report.errors}, queue: ${outbox.listAll()}, DELETEs: ${fake.requests("DELETE").map { it.path }}",
             fake.resource(a, fallbackName))
-        assertTrue(report.errors.isEmpty())
-        // 认领自有旧版后的 If-Match 重推可在同一轮完成（Round 23 起 UPDATE 同样留存提交记录供 412 对账）；绝不向被占的 A 写入
+        // Round 30 契约（astra Q2 方案 C）：新目标上那次 PUT 的结果未知，之后本地又有编辑 ⇒ 重试撞 412 时读到的旧稿无法确认归属，
+        // 不认领、不以 If-Match 覆盖：行落 ERROR（快照 = 备用路径上那份正文），本地最新编辑与服务器上唯一副本都原样保留
+        assertEquals("Errors: ${report.errors}, queue: ${outbox.listAll()}", 1, report.errors.size)
+        assertEquals(SyncStatus.ERROR, pending.syncStatus)
+        assertEquals("later local edit", pending.summary)
+        assertTrue(editor.sameContent(checkNotNull(sent), checkNotNull(pending.conflictRemoteIcs), uid, zone))
+        assertEquals(fallback, pending.conflictRemoteHref)
+        assertTrue(events.canRestoreRemoteVersion(pending))
+        assertEquals(sent, fake.resource(a, fallbackName)?.ics)
+        // 绝不向被占的 A 写入，也不删除服务器上唯一副本
+        assertTrue(
+            "A later edit PUT to the occupied default path A: " + fake.requests("PUT").map { it.path },
+            fake.requests("PUT").none { it.path == a + name },
+        )
+        assertTrue(fake.requests("DELETE").none { it.path == fallback })
+        assertEquals(sent, fake.resource(a, fallbackName)?.ics)
+    }
+
+    @Test fun editingInFlightFallbackCreateWithReceiptKeepsServerCopyAndFinishes() = exercise {
+        var sent: String? = null
+        fake.beforeProcessing = { req ->
+            if (req.method == "DELETE" && req.path == b + name) {
+                editOwner()
+                occupyA()
+            }
+            null
+        }
+        fake.beforeResponse = { req ->
+            if (req.method == "PUT" && req.path == fallback && sent == null) {
+                sent = fake.resource(a, fallbackName)?.ics
+                now += 1000
+                val current = checkNotNull(events.get(owner.id))
+                events.update(owner.id, draftOf(current, editor, zone).copy(summary = "later local edit"))
+                // 有明确成功回执：这次 PUT 已被服务器接受（204），响应到达时本地已有更新的编辑
+                MockResponse().setResponseCode(204)
+            } else null
+        }
+        val first = sync()
+        assertTrue("Errors: ${first.errors}", first.errors.isEmpty())
+        assertEquals(sent, fake.resource(a, fallbackName)?.ics)
         assertTrue(
             "A later edit PUT to the occupied default path A: " + fake.requests("PUT").map { it.path },
             fake.requests("PUT").none { it.path == a + name },
@@ -488,13 +532,16 @@ class Round21IndependentReviewTest {
         }
         assertEquals(1, sync().pushRetrying)
         assertNotNull(sent)
-        // 实际发到服务器的那份正文（href + 版本）留在提交记录里（下一轮推送前转为重建基线，供 412 对账认领）；本地最新编辑另存于行正文
-        assertEquals(sent, outbox.putSubmission(owner.id)?.ics)
-        assertEquals(source, outbox.putSubmission(owner.id)?.href)
+        // 实际发到服务器的那份正文（href + 版本）留在提交记录里（结果未知时只作路径提示，不授权认领）；本地最新编辑另存于行正文
+        assertEquals(sent, outbox.putSubmissionRecord(owner.id)?.ics)
+        assertEquals(source, outbox.putSubmissionRecord(owner.id)?.href)
         assertNotEquals(sent, events.get(owner.id)?.icalendarData)
         fake.beforeProcessing = null
         fake.beforeResponse = null
         now += 120_000
+        // Round 30 契约：新目标上结果未知的提交不授权认领（那一分支见 editingInFlightFallbackCreateMustNotDeleteTheOnlyServerCopy 与 Round 30 独立回归）；
+        // 这里承接合法补发：这次落盘有明确成功回执（2xx 已落库为「已确认」），只是行尚未绑定目标路径
+        outbox.confirmPutSubmission(owner.id, checkNotNull(outbox.putSubmissionRecord(owner.id)), fake.resource(a, name)?.etag)
         assertTrue(sync().errors.isEmpty())
         // 本行既往写入的旧版本按已知自有版本对账后，If-Match 重推可在同一轮完成（Round 23 起 UPDATE 同样留存提交记录）
         assertEquals("later local edit", events.get(owner.id)?.summary)

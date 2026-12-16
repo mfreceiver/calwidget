@@ -111,7 +111,9 @@ internal class SeriesMutations(
                     else -> false
                 }
                 if (!versionKnown) return@transaction MutationResult.RefreshRequired
-                val submitted = tx.selectPutSubmissionRecord(event.id)
+                // 被明确拒绝的提交（rejected）从未落到目标路径上：按「尚未开始上传」对待，不把它变成墓碑或目标核对条件；
+                // 结果未知的那次只用来生成只读探测墓碑（Round 30：不授权删除，引擎只探测该路径）
+                val submitted = tx.selectUnrejectedPutSubmission(event.id)
                 val target = queued?.targetHref
                 if (submitted != null && target != null) {
                     val origin = tx.query("SELECT server_url FROM accounts WHERE id = ?", calendar.accountId) { it.string(0) }.single()
@@ -167,14 +169,14 @@ internal class SeriesMutations(
 
     private fun SqlTx.apply(edit: ResourceEdit, intent: OccurrenceId, now: Instant) {
         val (event, queued, raw, indexed, dependencies, submitted) = edit
-        // 同一毫秒内连改也必须让正在上传旧原文的确认识别到新版本。
-        if (queued?.isMoveCleanupOnly == true && submitted == null) {
-            exec(
-                "INSERT INTO sync_put_submissions (event_id, href, icalendar_data, event_version) VALUES (?, ?, ?, ?)",
-                event.id, event.remoteHref, event.icalendarData, event.updatedAtMs,
-            )
-        }
         val nowMs = now.toEpochMilli()
+        // 同一毫秒内连改也必须让正在上传旧原文的确认识别到新版本。
+        if (queued?.isMoveCleanupOnly == true && submitted == null && event.remoteHref != null) {
+            // 仅清理态意味着步骤 1 已获服务器确认：行此刻的正文就是已确认上传的那一份，按「已确认」尝试留痕（不是无结果的投影记录）
+            insertPutAttempt(
+                queued, event, event.remoteHref!!, PutCondition.IF_NONE_MATCH_ANY, null, PutResult.CONFIRMED, null, nowMs,
+            )?.let { projectPutSubmission(event.id, it) }
+        }
         val version = maxOf(nowMs, event.updatedAtMs + 1)
         val op = if (raw == null) NewOp.Delete() else NewOp.Update(event.calendarId)
         val pendingCreate = submitted?.takeIf { raw == null && queued?.opKind == OutboxOpKind.CREATE }

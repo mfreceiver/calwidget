@@ -776,7 +776,7 @@ class OccurrenceMutationStateTest {
     }
 
     @Test
-    fun deletingAfterAnUnacknowledgedCreateConditionallyRemovesExactlyItsSubmittedResource() = runBlocking {
+    fun deletingAfterAnUnacknowledgedCreateOnlyProbesAndKeepsUnconfirmedResidueHidden() = runBlocking {
         val fake = FakeRadicale().also { it.start() }
         try {
             openInMemorySchema().use { db ->
@@ -798,6 +798,56 @@ class OccurrenceMutationStateTest {
                 assertEquals(1, sync.sync(creds).pushRetrying)
                 val remote = fake.resource(path, filename)!!
                 assertEquals(SyncStatus.NEW_LOCAL, rows.get(created.id)?.syncStatus)
+                val repo = DefaultSeriesRepository(db)
+                val id = OccurrenceId.Single(SeriesKey(CAL_A, created.uid))
+                assertEquals(MutationResult.Applied, repo.deleteSingle(id, repo.lookup(id, utc, snapshotBudget).expectedRows, utc, now))
+                assertEquals(OutboxOpKind.DELETE, outbox.get(created.id)?.opKind)
+
+                fake.beforeResponse = null
+                fake.clearLog()
+                val report = sync.sync(creds)
+                // Round 30 契约：那次 PUT 的结果未知，服务器上的副本无法证明归属 ⇒ 墓碑只读探测：不删除、保持待探测；
+                // 行与墓碑都保留，拉取不会把这份未确认的副本复活成本地事件
+                assertTrue("DELETEs: ${fake.requests("DELETE")}", fake.requests("DELETE").isEmpty())
+                assertEquals(listOf(path + filename), fake.requests("GET").map { it.path }.distinct())
+                assertEquals(0, report.pushed)
+                assertEquals(0, report.pushRetrying)
+                assertEquals("issues: ${report.issues}", 1, report.issues.size)
+                assertFalse(report.issues.single().retryable)
+                assertEquals(remote.ics, fake.resource(path, filename)?.ics)
+                assertEquals(SyncStatus.DELETED_LOCAL, rows.get(created.id)?.syncStatus)
+                assertEquals(OutboxOpKind.DELETE, outbox.get(created.id)?.opKind)
+            }
+        } finally {
+            fake.shutdown()
+        }
+    }
+
+    @Test
+    fun deletingAfterAConfirmedCreateConditionallyRemovesExactlyItsSubmittedResource() = runBlocking {
+        val fake = FakeRadicale().also { it.start() }
+        try {
+            openInMemorySchema().use { db ->
+                val path = "/user/a/"
+                fake.addCalendar(path, "A")
+                AccountRepository(db).upsert(account().copy(serverUrl = fake.baseUrl))
+                val calendars = CalendarRepository(db)
+                calendars.upsert(calendar(CAL_A, path))
+                val now = instant("2026-01-06T00:00:00Z")
+                val rows = EventRepository(db, DefaultIcsEditor(), utc, clock = now::toEpochMilli)
+                val outbox = OutboxRepository(db)
+                val created = rows.create(CAL_A, timed("local", now))
+                val filename = created.uid + ".ics"
+                val sync = DefaultSyncEngine(SimpleHttpClient(fake.baseUrl), calendars, rows, outbox, clock = now::toEpochMilli)
+                val creds = CalDavCredentials(fake.baseUrl, "user", "pass")
+                fake.beforeResponse = { request ->
+                    if (request.method == "PUT") MockResponse().setResponseCode(503) else null
+                }
+                assertEquals(1, sync.sync(creds).pushRetrying)
+                val remote = fake.resource(path, filename)!!
+                assertEquals(SyncStatus.NEW_LOCAL, rows.get(created.id)?.syncStatus)
+                // 这次落盘有明确成功回执（2xx 已落库为「已确认」），只是行尚未完成确认
+                outbox.confirmPutSubmission(created.id, checkNotNull(outbox.putSubmissionRecord(created.id)), remote.etag)
                 val repo = DefaultSeriesRepository(db)
                 val id = OccurrenceId.Single(SeriesKey(CAL_A, created.uid))
                 assertEquals(MutationResult.Applied, repo.deleteSingle(id, repo.lookup(id, utc, snapshotBudget).expectedRows, utc, now))

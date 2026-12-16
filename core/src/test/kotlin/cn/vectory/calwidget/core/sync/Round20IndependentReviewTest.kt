@@ -268,7 +268,7 @@ class Round20IndependentReviewTest {
         assertTrue(fake.requests("PUT").none { it.getHeader("If-Match") != null })
         assertTrue(fake.requests("DELETE").none { it.path == b + name })
     }
-    @Test fun fallbackAdoptionSurvivesRetryWithAnotherEngine() = exercise {
+    @Test fun fallbackPathWithOnlyAnUnknownWriteIsNotAdoptedOnRetry() = exercise {
         // Round 28 证据模型：可认领的备用路径副本必须是本行确实 PUT 过、结果未知的那一份——服务器已落盘、响应 503 丢失，提交记录在案
         var lost = false
         fake.beforeProcessing = { req ->
@@ -289,14 +289,51 @@ class Round20IndependentReviewTest {
         }
         assertEquals(1, sync().pushRetrying)
         editOwner()
-        assertEquals(1, sync().pushRetrying)
-        assertEquals(OutboxOpKind.UPDATE, outbox.get(owner.id)?.opKind)
+        fake.clearLog()
+        val second = sync()
+        // Round 30 契约（astra Q2 方案 C）：备用路径上只有结果未知的那次写入（服务器已落盘、响应丢失），之后本地又有编辑——新目标上的这份
+        // 副本即使就是本行发出的正文，对客户端也与他端独立写入的副本不可区分：不认领、不发 If-Match 覆盖、不删被占的源；
+        // 本地最新稿与备用路径上的副本都保留，行进入可处理的 ERROR（快照取自备用路径）
+        assertEquals(second.errors.toString(), 1, second.errors.size)
+        assertTrue(fake.requests("PUT").none { it.path == fallback && it.getHeader("If-Match") != null })
+        assertTrue(fake.requests("DELETE").isEmpty())
+        assertEquals(SyncStatus.ERROR, events.get(owner.id)?.syncStatus)
         assertEquals("new local title", events.get(owner.id)?.summary)
+        val uploaded = fake.resource(a, fallbackName)!!.ics
+        assertEquals(uploaded, events.get(owner.id)?.conflictRemoteIcs)
+        assertEquals(fallback, events.get(owner.id)?.conflictRemoteHref)
+        // 已进入待处理状态：之后的同步不再向备用路径重发
+        fake.beforeProcessing = null
+        fake.clearLog()
+        now += 120_000
+        assertTrue(sync().errors.isEmpty())
+        assertTrue(fake.requests("PUT").isEmpty())
+        assertTrue(fake.requests("DELETE").isEmpty())
+        // 可完成的路径：用户确认「还原远端版本」——行以这份核对过的正文及其标签绑定备用路径；此后再编辑就是已绑定路径上的 UPDATE，
+        // 以绑定的强标签做条件 PUT 是合法的（这里仍遭 503，进入退避）
+        val restored = events.restoreRemoteVersion(owner.id)!!
+        assertEquals(fallback, restored.remoteHref)
+        val boundTag = checkNotNull(restored.etag)
+        now += 1000
+        events.update(owner.id, draftOf(restored, editor, zone).copy(summary = "Edited after restore"))
+        fake.clearLog()
+        fake.beforeProcessing = { req ->
+            if (req.method == "PUT" && req.path == fallback && req.getHeader("If-Match") != null) MockResponse().setResponseCode(503) else null
+        }
+        val retrying = sync()
+        assertEquals(retrying.errors.toString(), 1, retrying.pushRetrying)
+        val conditional = fake.requests("PUT").filter { it.path == fallback }
+        assertEquals(listOf(boundTag), conditional.map { it.getHeader("If-Match")?.removeSurrounding("\"") })
+        assertEquals("Edited after restore", events.get(owner.id)?.summary)
         assertEquals(SyncStatus.MODIFIED_LOCAL, events.get(owner.id)?.syncStatus)
         fake.beforeProcessing = null
         now += 120_000
-        assertTrue(sync().errors.isEmpty())
-        assertFinished("new local title")
+        val following = sync()
+        assertTrue("Owner did not recover: ${following.errors}; queued: ${outbox.get(owner.id)}; row: ${events.get(owner.id)?.syncStatus}",
+            following.errors.isEmpty())
+        assertEquals(SyncStatus.CLEAN, events.get(owner.id)?.syncStatus)
+        assertEquals("Edited after restore", events.get(owner.id)?.summary)
+        assertTrue(fake.requests("DELETE").none { it.path == b + name })
     }
 
     @Test fun occupiedAWhileBackupIsBackedOffDoesNotBypassBackupCheckOnUpdate() = exercise {

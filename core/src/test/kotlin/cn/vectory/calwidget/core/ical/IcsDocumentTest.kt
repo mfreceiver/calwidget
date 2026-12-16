@@ -2,6 +2,7 @@ package cn.vectory.calwidget.core.ical
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.charset.CodingErrorAction
@@ -179,5 +180,45 @@ class IcsDocumentTest : IcsTestBase() {
         assertTrue(event.hasEnd)
         val unclosed = IcsDocument.parse(ics("BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:a"))
         assertEquals("UID:a", unclosed.findComponents("VEVENT").single().bodyLines.single().raw)
+    }
+
+    /**
+     * 整份表示的指纹（[IcsDocument.representationFingerprint]）是标签配对记录「这份标签配到的是哪份正文」的凭据：
+     * 折行形态、行尾风格、BOM 之类的传输差异不能改变它；任何内容行（含 `X-` 属性、嵌套组件、参数值）的增删改都必须改变它；
+     * 行内值尾部的空白属于版本的一部分（终审裁决 P1.1：`SUMMARY:Initial ` 与 `SUMMARY:Initial` 是两个远端版本），会改变它；
+     * 不是 iCalendar 的文本没有指纹（`null`），调用方不得把它当作匹配。
+     */
+    @Test
+    fun representationFingerprintIgnoresTransportShapeButTracksEveryContentLine() {
+        val folded = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Example Corp.//Calendar Client//ZH\r\nBEGIN:VEVENT\r\nUID:fp-1@example.com\r\n" +
+            "DTSTAMP:20260101T000000Z\r\nSUMMARY:this summary is long enough to be folded by the producer at seventy-fiv\r\n e octets\r\n" +
+            "DTSTART:20260105T090000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        val unfoldedLf = "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//Example Corp.//Calendar Client//ZH\nBEGIN:VEVENT\nUID:fp-1@example.com\n" +
+            "DTSTAMP:20260101T000000Z\nSUMMARY:this summary is long enough to be folded by the producer at seventy-five octets\n" +
+            "DTSTART:20260105T090000Z\nEND:VEVENT\nEND:VCALENDAR\n"
+        val withBom = "\uFEFF" + folded
+        val withBomAndTrailingSpaces = "\uFEFF" + folded.replace("VERSION:2.0\r\n", "VERSION:2.0  \r\n")
+        val base = IcsDocument.representationFingerprint(folded)
+        assertTrue(base != null && base.length == 64 && base.all { it in "0123456789abcdef" })
+        assertEquals(base, IcsDocument.representationFingerprint(unfoldedLf))
+        assertEquals(base, IcsDocument.representationFingerprint(withBom))
+        // 行内值尾部的空白是版本的一部分：不裁掉（Round 30 修复轮 3 / 终审裁决 P1.1），尾随空格必须换指纹
+        assertTrue(IcsDocument.representationFingerprint(withBomAndTrailingSpaces) != base)
+        // 任何一处内容差异都换指纹：SUMMARY / DTSTART / 新增 X- 属性 / 新增参数 / 嵌套组件 / 属性顺序
+        val variants = listOf(
+            folded.replace("DTSTART:20260105T090000Z", "DTSTART:20260106T090000Z"),
+            folded.replace("UID:fp-1@example.com", "UID:fp-1@example.com\r\nX-MOZ-GENERATION:1"),
+            folded.replace("DTSTART:20260105T090000Z", "DTSTART;VALUE=DATE:20260105"),
+            folded.replace("END:VEVENT", "BEGIN:VALARM\r\nACTION:DISPLAY\r\nEND:VALARM\r\nEND:VEVENT"),
+            "BEGIN:VCALENDAR\r\nPRODID:-//Example Corp.//Calendar Client//ZH\r\nVERSION:2.0\r\n" + folded.substringAfter("PRODID:-//Example Corp.//Calendar Client//ZH\r\n"),
+            folded.replace("SUMMARY:this summary is long enough to be folded by the producer at seventy-fiv\r\n e octets", "SUMMARY:another summary"),
+        )
+        val fingerprints = variants.map { IcsDocument.representationFingerprint(it) }
+        assertTrue(fingerprints.all { it != null && it != base })
+        assertEquals(fingerprints.size, fingerprints.toSet().size)
+        // 不是 iCalendar 的文本没有指纹
+        assertNull(IcsDocument.representationFingerprint("<html><body>not a calendar</body></html>"))
+        assertNull(IcsDocument.representationFingerprint(""))
+        assertNull(IcsDocument.representationFingerprint("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n"))
     }
 }

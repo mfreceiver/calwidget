@@ -57,6 +57,13 @@ interface IcsEditor {
     /** 从原文派生 events 表索引列（按 [uid] 定位主 VEVENT，缺省取主 VEVENT）。 */
     fun index(ics: String, uid: String?, systemZone: ZoneId): EventIndex
 
+    /**
+     * 整份 iCalendar 表示的明确指纹（规则见 [IcsDocument.representationFingerprint]）：折行 / 行尾 / BOM 等传输差异不改变它，
+     * 任何内容行的增删改都会；文本解析不出来时为 `null`——调用方必须按「没有指纹、不得当作匹配」处理。
+     * 存储层只经由本接口取得指纹，不直接依赖 IcsDocument 的解析器。
+     */
+    fun representationFingerprint(ics: String): String? = IcsDocument.representationFingerprint(ics)
+
     /** 两段 ICS 中 [uid] 的全部 VEVENT（主事件与例外实例）是否语义相同；任一方无法解析视为不同。 */
     fun sameContent(icsA: String, icsB: String, uid: String, systemZone: ZoneId): Boolean =
         IcsSemantic.equal(icsA, icsB, uid, systemZone)

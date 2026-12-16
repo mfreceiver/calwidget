@@ -316,7 +316,7 @@ class DefaultSyncEngineTest {
     // ----------------------------------------------------------------------------------------- 场景 ④
 
     @Test
-    fun `CREATE 超时后重试遇 412 自愈`() {
+    fun `CREATE 超时后重试遇 412 不认领未确认的副本`() {
         runBlocking {
             val work = seedCalendar("work", "/user/work/", "工作")
             sync()
@@ -342,17 +342,29 @@ class DefaultSyncEngineTest {
             clock.current += 31_000
             val second = sync(http = shortClient)
 
-            assertEquals(second.errors.toString(), emptyList<String>(), second.errors)
-            assertEquals(1, second.pushed)
+            // Round 30 契约（astra Q2 方案 C）：首次 PUT 的结果未知。新目标上即使回读到与本行逐字相同的正文，对客户端也与他端独立写入的副本
+            // 不可区分——不认领、不发 If-Match 覆盖；保留本地稿与服务器上的那份副本，进入可处理的 ERROR（快照取自目标路径）
+            assertEquals(second.errors.toString(), 1, second.errors.size)
+            assertEquals(0, second.pushed)
             assertEquals(1, fake.requests("PUT").size)
             assertEquals(1, fake.requests("GET").size)
+            assertTrue(fake.requests("PUT").none { it.getHeader("If-Match") != null })
             row = events.get(created.id)!!
-            assertEquals(SyncStatus.CLEAN, row.syncStatus)
-            assertEquals("/user/work/${created.uid}.ics", row.remoteHref)
-            assertEquals(fake.resource("/user/work/", "${created.uid}.ics")!!.etag, row.etag)
-            assertTrue(outbox.listAll().isEmpty())
+            assertEquals(SyncStatus.ERROR, row.syncStatus)
+            assertEquals(created.icalendarData, row.icalendarData)
+            assertEquals("/user/work/${created.uid}.ics", row.conflictRemoteHref)
+            assertEquals(fake.resource("/user/work/", "${created.uid}.ics")!!.etag, row.conflictRemoteEtag)
             assertEquals(1, fake.resourceCount("/user/work/"))
             assertEquals(1, events.listByCalendar(work.id).size)
+
+            // 已进入待处理状态（outbox 已移除）：之后的同步不再向目标路径重发，也不再重复报错——错误随行展示，直到用户处理
+            clock.current += 31_000
+            fake.clearLog()
+            val third = sync(http = shortClient)
+            assertEquals(0, third.errors.size)
+            assertTrue(fake.requests("PUT").isEmpty())
+            assertTrue(fake.requests("DELETE").isEmpty())
+            assertEquals(SyncStatus.ERROR, events.get(created.id)?.syncStatus)
         }
     }
 

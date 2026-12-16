@@ -10,6 +10,8 @@ import cn.vectory.calwidget.core.storage.CalendarRepository
 import cn.vectory.calwidget.core.storage.EventRepository
 import cn.vectory.calwidget.core.storage.JdbcSqlDatabase
 import cn.vectory.calwidget.core.storage.OutboxRepository
+import cn.vectory.calwidget.core.storage.RemoteSnapshot
+import cn.vectory.calwidget.core.storage.RestoreRejectedException
 import cn.vectory.calwidget.core.storage.SchemaMigrator
 import cn.vectory.calwidget.core.storage.SqlDatabase
 import cn.vectory.calwidget.core.storage.SqlTx
@@ -256,7 +258,7 @@ class Round27ExternalReviewTest {
         assertFalse(editor.sameRecurrenceSlot(envelope(valid, rid), envelope(malformed, rid), uid, raw, utc))
     }
 
-    @Test fun lostMoveResponseThenConditionalReplayUsesReplayedBodyAsDeleteEvidence() = scenario {
+    @Test fun lostMoveResponseWithLaterEditKeepsTargetAndSourceWithoutReplay() = scenario {
         move()
         var lost = false
         fake.beforeResponse = { req ->
@@ -267,49 +269,66 @@ class Round27ExternalReviewTest {
         }
         sync()
         assertTrue(lost)
-        assertNotNull(fake.resource(work, name))
+        val uploaded = checkNotNull(fake.resource(work, name)).ics
         edit(title = "Replayed body")
         now += 60_000
-        var changed = false
-        fake.beforeProcessing = { req ->
-            if (req.method == "DELETE" && req.path == home + name && !changed) {
-                fake.putResource(home, name, fake.resource(work, name)!!.ics)
-                changed = true
-            }
-            null
-        }
-        sync()
-        assertTrue(changed)
-        assertTrue(fake.requests("PUT").any { it.path == work + name && it.getHeader("If-Match") != null })
-        assertNull(fake.resource(home, name))
-        assertTrue(fake.resource(work, name)!!.ics.contains("SUMMARY:Replayed body"))
-        assertTrue(fake.requests("DELETE").all { it.getHeader("If-Match") != null })
+        fake.beforeResponse = null
+        fake.clearLog()
+        val retried = sync()
+        // Round 30 契约（astra Q2 方案 C）：迁入路径上只有结果未知的那次写入，之后本地又有编辑——新目标上的这份副本即使就是本行发出的正文，
+        // 对客户端也与他端独立写入的副本不可区分：不认领、不发 If-Match 覆盖、不删源；本地最新稿、目标上的副本、源副本都保留，进入可处理的 ERROR
+        assertEquals(retried.errors.toString(), 1, retried.errors.size)
+        assertTrue(fake.requests("PUT").none { it.path == work + name && it.getHeader("If-Match") != null })
+        assertTrue(fake.requests("DELETE").isEmpty())
+        assertEquals(SyncStatus.ERROR, row.syncStatus)
+        assertEquals("Replayed body", row.summary)
+        assertEquals(uploaded, fake.resource(work, name)?.ics)
+        assertNotNull(fake.resource(home, name))
     }
 
-    @Test fun laterLocalEditDuringReplayedMoveDoesNotAuthorizeDeletingChangedSource() = scenario {
+    @Test fun laterLocalEditDuringUnconfirmedMoveNeverDeletesSource() = scenario {
         move()
         fake.beforeResponse = { req ->
             if (req.method == "PUT" && req.path == work + name) MockResponse().setResponseCode(503) else null
         }
         sync()
-        assertNotNull(fake.resource(work, name))
+        val uploaded = checkNotNull(fake.resource(work, name)).ics
         fake.beforeResponse = null
         edit(title = "Replayed version")
         now += 60_000
+        // 重试期间（引擎读取迁入路径之前）本地又保存了一版，源副本同时被他端改成相同正文
         var changed: String? = null
         fake.beforeProcessing = { req ->
-            if (req.method == "DELETE" && req.path == home + name && changed == null) {
+            if (req.method == "GET" && req.path == work + name && changed == null) {
                 edit(title = "Unsent edit")
                 changed = row.icalendarData
                 fake.putResource(home, name, changed!!)
             }
             null
         }
-        sync()
+        fake.clearLog()
+        val retried = sync()
         assertNotNull(changed)
-        assertTrue(fake.requests("PUT").any { it.path == work + name && it.getHeader("If-Match") != null })
+        // Round 30 契约：不认领迁入路径上的副本、不 If-Match 重推；源副本无论是否被改动都不删除，本地最新稿（同步期间保存的那一版）不被覆盖。
+        // 核对迁入路径时行刚被再次编辑：按旧版本得出的结论不能落到新版本上，这一轮只退避、不报错
+        assertTrue(fake.requests("PUT").none { it.path == work + name && it.getHeader("If-Match") != null })
+        assertTrue(fake.requests("DELETE").isEmpty())
+        assertEquals(changed, row.icalendarData)
+        assertEquals(SyncStatus.MODIFIED_LOCAL, row.syncStatus)
+        assertEquals(cn.vectory.calwidget.core.model.OutboxOpKind.MOVE, outbox.get(row.id)?.opKind)
+        // 下一次同步没有新的在途编辑：迁入路径上副本的归属仍无法确认 ⇒ 可处理的 ERROR；三份正文各自保留
+        fake.beforeProcessing = null
+        fake.clearLog()
+        now += 60_000
+        val settled = sync()
+        assertEquals(settled.errors.toString(), 1, settled.errors.size)
+        assertTrue(fake.requests("PUT").none { it.getHeader("If-Match") != null })
+        assertTrue(fake.requests("DELETE").isEmpty())
+        assertEquals(SyncStatus.ERROR, row.syncStatus)
+        assertEquals("Unsent edit", row.summary)
         assertEquals(changed, fake.resource(home, name)?.ics)
-        assertTrue(fake.resource(work, name)!!.ics.contains("SUMMARY:Replayed version"))
+        assertEquals(uploaded, fake.resource(work, name)?.ics)
+        assertEquals(changed, row.icalendarData)
     }
 
     @Test fun confirmedTombstoneOnWorkDoesNotAuthorizeWritingAnIndependentHomeFallback() = scenario {
@@ -458,8 +477,11 @@ class Round27ExternalReviewTest {
         val reordered = original.replace("DTSTAMP:20260101T000000Z\nDTSTART:20261102T090000Z", "DTSTART:20261102T090000Z\nDTSTAMP:20260101T000000Z")
         assertNotEquals(original, reordered)
         assertTrue(IcsSemantic.equal(occupant.icalendarData, reordered, uid, utc))
+        // Round 30 契约：换入观测发生在「同步明确读到」的时刻（不再在读面板 / 点还原时改写快照）。
+        // 用户在面板上看到的是换入之前的快照，按它点下的「还原」必须被拒绝并要求再次确认
+        val seen = RemoteSnapshot.of(row)
         events.upsertFromRemote("work", uid, work + name, null, reordered, utc)
-        assertTrue(runCatching { events.restoreRemoteVersion(id) }.exceptionOrNull() is IllegalStateException)
+        assertTrue(runCatching { events.restoreRemoteVersion(id, seen) }.exceptionOrNull() is RestoreRejectedException)
         assertEquals(reordered, row.conflictRemoteIcs)
         assertEquals(reordered, events.get(occupant.id)?.icalendarData)
     }
