@@ -444,7 +444,9 @@ evidence: log/release-evidence/$(basename "$EVIDENCE_DIR") (gitignored, local on
 EOF
 )
 TX_TAG="$TAG_NAME"
-git tag -a "$TAG_NAME" -m "$NOTES
+# cleanup=whitespace：只修剪首尾空行，不用默认的 strip——strip 会把 notes 里以 `#` 开头的
+# `### Changed` 等小节标题当注释删掉，而 release 正文正是取自 tag 注释
+git tag -a --cleanup=whitespace "$TAG_NAME" -m "$NOTES
 $PROVENANCE" "$TX_COMMIT" || { TX_TAG=""; fail "annotated tag 创建失败"; }
 TX_TAG_OBJ=$(git rev-parse "refs/tags/$TAG_NAME")
 [[ "$(git rev-parse "$TAG_NAME^{commit}")" == "$TX_COMMIT" ]] || fail "tag 未指向基线 commit"

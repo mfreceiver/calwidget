@@ -12,6 +12,11 @@
 ### Changed
 
 - 仓库主远端迁移至 GitHub 公开仓库（`https://github.com/mfreceiver/calwidget.git`）并新增 MIT 许可证；`scripts/release_build.sh` 的 `--publish` / `--publish-only` 改为发布到 GitHub Releases（token 经 `gh auth token` 现取，仍只走 `curl -K -` 配置流，绝不进 argv/环境）。
+- 原私有 Git 归档退役：`v0.1.0`–`v0.7.1` 的 release 资产不再提供下载（仅 tag 来源证明块可查）。
+
+### Fixed
+
+- 发版 tag 注释丢失 `### Changed` 等小节标题：`git tag -a` 默认的 `strip` 清理把以 `#` 开头的行当注释删除，而 release 正文取自 tag 注释；改为 `--cleanup=whitespace` 只修剪首尾空行。
 
 ## [0.7.2] - 2026-12-02
 

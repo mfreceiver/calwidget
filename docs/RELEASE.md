@@ -66,7 +66,7 @@
 - 需真机验收的版本：归档 APK 与候选哈希不一致时，归档包必须在真机重新验收后才 `--publish-only`；归档包验收失败则本版本不发布、不得再对其执行 `--publish-only`（本地 tag / 归档保留为审计记录，不做手工删除或改写；下一版本归档时脚本会清理旧产物），修复后以新版本号重走流程（详见 `docs/TODO.md`）。
 - 配置优先级：环境变量 > `~/.config/calwidget/release.conf`（`CALW_JAVA_HOME`、`CALW_GITHUB_REPO`、`CALW_WORK_DIR`）> 内置默认。
 - 回滚已发布版本：不删远端 release/tag；发一个更高版本修复。
-- 发布目标：GitHub Releases（仓库 `mfreceiver/calwidget`，可用 `CALW_GITHUB_REPO` 覆盖），凭据只取自本机 `gh auth login` 的 token。`v0.1.0`–`v0.7.1` 的历史 release 资产仅存于原私有 Git 归档（本地远端名 `gitea`，只读，不再推送）；`v0.7.2` 起的资产发布在 GitHub Releases。
+- 发布目标：GitHub Releases（仓库 `mfreceiver/calwidget`，可用 `CALW_GITHUB_REPO` 覆盖），凭据只取自本机 `gh auth login` 的 token。`v0.1.0`–`v0.7.1` 的历史 release 资产未迁移（原私有 Git 归档已退役，不再提供下载，仅 tag 来源证明块可查）；`v0.7.2` 起的资产发布在 GitHub Releases。
 
 ## 提交信息规范
 
