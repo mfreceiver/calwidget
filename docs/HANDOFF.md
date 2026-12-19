@@ -18,7 +18,7 @@
 工作要求：
 1. 请先检查本机环境、dshdroid 的 build-logic / gradle wrapper / gradle/libs.versions.toml，然后严格按 docs/DESIGN.md §10 的 M0 → M1 → M2 → M3 → M4 → M5 → M6 → M7 顺序推进；先列出简明实施节奏再动手。
 2. 每个里程碑完成后，必须先跑通全量验证门禁（`./gradlew :core:test :app:testDebugUnitTest :app:assembleDebug :app:lintDebug`，必要时在 `-s emulator-5554` 实测 UI/挂件），确认无退化后再推进下一个里程碑。
-3. 严守设备约束：严禁探测或操作局域网电视真机 adb 地址不入库，所有模拟器命令必须显式指定 `-s emulator-5554` 或 `ANDROID_SERIAL=emulator-5554`。
+3. 严守设备约束：严禁探测或操作局域网电视真机（adb 地址不入库），所有模拟器命令必须显式指定 `-s emulator-5554` 或 `ANDROID_SERIAL=emulator-5554`。
 4. 除非我明确要求，不要执行 `git commit` 或 `git push`。
 
 现在请先阅读上述文档并确认开始 M0（Gradle 工程骨架搭建与冒烟验证）。

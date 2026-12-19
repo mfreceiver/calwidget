@@ -9,6 +9,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- 仓库主远端迁移至 GitHub 公开仓库（`https://github.com/mfreceiver/calwidget.git`）并新增 MIT 许可证；`scripts/release_build.sh` 的 `--publish` / `--publish-only` 改为发布到 GitHub Releases（token 经 `gh auth token` 现取，仍只走 `curl -K -` 配置流，绝不进 argv/环境）。
+
 ## [0.7.2] - 2026-12-02
 
 ### Changed

@@ -1,6 +1,6 @@
 # AGENTS.md（CalWidget 项目级纪律）
 
-本项目为独立个人 Android 应用 **CalWidget**，存放于 `~/home_projects/calwidget`，关联远端 `https://github.com/mfreceiver/calwidget.git`。
+本项目为独立个人 Android 应用 **CalWidget**，存放于 `~/home_projects/calwidget`，关联远端 `https://github.com/mfreceiver/calwidget.git`（GitHub 公开仓库）。
 
 ## 1. 应用身份与产品基线
 
@@ -29,7 +29,7 @@
 
 ## 3. 设备使用硬约束（对齐 `dshdroid`）
 
-局域网内存在一台**电视真机**（`adb 地址不入库`），**严禁在本项目开发过程中对其进行任何探测或操作**（包括 `adb devices` 探测后误操作、安装、截图、测试）。
+局域网内存在一台**电视真机**（adb 地址不入库），**严禁在本项目开发过程中对其进行任何探测或操作**（包括 `adb devices` 探测后误操作、安装、截图、测试）。
 
 - 模拟器验证**必须显式指定** `-s emulator-5554` 或 `ANDROID_SERIAL=emulator-5554`。
 - **禁止**使用 `-e`、`-d` 或不带 `-s` 的裸 `adb` 命令。
@@ -50,6 +50,7 @@
 - **范围控制**：严格实现 [`docs/REQUIREMENTS.md`](docs/REQUIREMENTS.md) 与 [`docs/DESIGN.md`](docs/DESIGN.md) 约定的范围；标记为 v2 的功能（如单次实例 `RECURRENCE-ID` 分裂修改、「本次及以后」、多账户）不得擅自提前实现。
 - **待办管理**：短期逐条待办可写入 `docs/TODO.md`，完成后立即删除条目，不保留历史流水账。
 - **不做 Git 提交**：除非用户明确要求，不要执行 `git commit` 或 `git push`；每个里程碑完成后应输出测试/构建命令结果及 `git status --porcelain`。
+- **公开仓库纪律**：本仓库为 GitHub 公开仓库，任何提交内容（含文档、脚本、测试夹具）不得包含内网地址、本机绝对路径、私有服务地址与个人邮箱；提交身份使用 GitHub noreply 邮箱；只推送 `main` 与 `v*` tag（禁止 `git push --mirror` / `--all`）。
 - **验证基线**：纯 JVM 逻辑优先落在 `:core`，所有里程碑交付前必须保证 `./gradlew :core:test :app:testDebugUnitTest :app:assembleDebug :app:lintDebug` 通过且不降级既有测试覆盖。
 
 ## 提交信息

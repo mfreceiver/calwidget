@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# CalWidget 发版唯一入口（本地构建 + 归档/tag + 可选 Gitea 对外发布）。流程骨架学习自 dshdroid
+# CalWidget 发版唯一入口（本地构建 + 归档/tag + 可选 GitHub Releases 对外发布）。流程骨架学习自 dshdroid
 # scripts/release_build.sh，按本项目（无 mTLS PKI、单 arm64 产物）裁剪，保留其全部硬纪律：
 #   - 版本经 CALW_VERSION_NAME 传给 Gradle（缺省 fallback 0.1.0 / versionCode 100，**fallback 产物不可发出**）；
 #     versionCode 公式的唯一来源是 app/build.gradle.kts——脚本不镜像公式，一律从产物 manifest 读取后与基线比对
@@ -15,7 +15,7 @@
 #   - 归档 release/CalWidget-<版本>.apk + 同名 notes（取自 CHANGELOG.md 该版本小节）+ SHA256SUMS（只留最新）
 #   - 版本历史 scripts/release-version-history.txt 追加一行 + 基线 commit「chore(release): record versionCode N for X.Y.Z」
 #     + annotated tag vX.Y.Z（注释 = notes + 来源证明块）；中途失败按所有权回滚（只回滚本次创建的对象）
-#   - --publish：push main+tag（固定 OID）→ Gitea release（凭据经 git credential fill，口令只走 curl -K - 配置流，
+#   - --publish：push main+tag（固定 OID）→ GitHub Release（token 经 gh auth token 现取，只走 curl -K - 配置流，
 #     绝不进 argv/环境）→ 只上传本次 APK 单个文件 → 全量对账；--publish-only 不构建，校验 tag/归档完整后幂等重发
 # 用法: scripts/release_build.sh <X.Y.Z> [--allow-dirty|--publish|--publish-only]
 #   --allow-dirty:  仅构建验证（沿用活动工作树；不归档/不 tag/不发布/不写来源记录；与发布模式互斥）
@@ -66,8 +66,7 @@ RELEASE_CONF=${CALW_RELEASE_CONF:-$HOME/.config/calwidget/release.conf}
 _conf_value() { [[ -f "$RELEASE_CONF" ]] || return 0; sed -nE "s/^$1=(.*)\$/\1/p" "$RELEASE_CONF" | head -1; }
 _pick() { local v="${!1:-}"; [[ -n "$v" ]] || v="$(_conf_value "$2")"; [[ -n "$v" ]] || v="$3"; printf '%s' "$v"; }
 CALW_JAVA_HOME=$(_pick CALW_JAVA_HOME CALW_JAVA_HOME /opt/jdks/jdk-21.0.13+9)
-CALW_GITEA_HOST=$(_pick CALW_GITEA_HOST CALW_GITEA_HOST <former-git-host>)
-CALW_GITEA_REPO=$(_pick CALW_GITEA_REPO CALW_GITEA_REPO mfreceiver/calwidget)
+CALW_GITHUB_REPO=$(_pick CALW_GITHUB_REPO CALW_GITHUB_REPO mfreceiver/calwidget)
 WORK_DIR_PARENT=$(_pick CALW_WORK_DIR CALW_WORK_DIR "")
 WORK_DIR=""            # 本次私有子目录（mktemp -d），退出只清这一个
 CHECKOUT_DIR=""        # 独立检出目录（非 --allow-dirty），退出时 git worktree remove
@@ -462,7 +461,7 @@ fi
 
 fi  # ! PUBLISH_ONLY（第 8–11 节结束）
 
-# ═══ 12. 对外发布（Gitea）：push 固定 OID → release → 只传 APK → 对账 ═════════════════════════
+# ═══ 12. 对外发布（GitHub Releases）：push 固定 OID → release → 只传 APK → 对账 ════════════════
 if (( PUBLISH_ONLY )); then
   log "--publish-only：校验 HEAD 对应 tag 与归档完整（不构建）"
   TX_COMMIT=$(git rev-parse HEAD)
@@ -518,25 +517,26 @@ REMOTE_TAG=$(timeout 30 git ls-remote --tags origin "refs/tags/$TAG_NAME^{}" 2>/
 pass "远端 main=$TX_COMMIT，tag $TAG_NAME → $TX_TAG_COMMIT"
 
 ensure_work_dir
-# 凭据先于任何 API 写获取：禁交互、15s 超时；口令只经 curl -K - 配置流，绝不进 argv/环境
-CRED="$(printf 'protocol=https\nhost=%s\n\n' "$CALW_GITEA_HOST" | GIT_TERMINAL_PROMPT=0 timeout 15 git credential fill 2>/dev/null)" \
-  || fail "Gitea 凭据缺失/超时（git credential fill 15s 内未非交互返回 $CALW_GITEA_HOST 凭据）"
-G_USER=$(sed -nE 's/^username=(.*)$/\1/p' <<< "$CRED"); G_PASS=$(sed -nE 's/^password=(.*)$/\1/p' <<< "$CRED")
-[[ -n "$G_USER" && -n "$G_PASS" ]] || fail "Gitea 凭据不完整"
-# 口令经 curl -K - 配置流传入（配置语法转义反斜杠与双引号），绝不进 argv/环境
-curl_config() { local u g; u=${G_USER//\\/\\\\}; u=${u//\"/\\\"}; g=${G_PASS//\\/\\\\}; g=${g//\"/\\\"}; printf 'user = "%s:%s"\n' "$u" "$g"; }
-API="https://$CALW_GITEA_HOST/api/v1/repos/$CALW_GITEA_REPO"
-gitea() {  # gitea <method> <path> [curl 额外参数…] → 设置 HTTP 与 BODY 文件
-  local method=$1 path=$2; shift 2
+# 凭据先于任何 API 写获取：token 只经 `gh auth token` 现取（禁交互、15s 超时），只走 curl -K - 配置流，绝不进 argv/环境
+type -P gh >/dev/null 2>&1 || fail "未找到 gh：GitHub 发布凭据唯一来源为 gh auth token（请先 gh auth login）"
+G_TOKEN=$(GH_PROMPT_DISABLED=1 timeout 15 gh auth token </dev/null 2>/dev/null) || fail "GitHub 凭据缺失/超时（gh auth token 15s 内未非交互返回 token）"
+[[ -n "$G_TOKEN" ]] || fail "GitHub 凭据为空（gh auth token）"
+# token 经 curl -K - 配置流传入（配置语法转义反斜杠与双引号），绝不进 argv/环境
+curl_config() { local t; t=${G_TOKEN//\\/\\\\}; t=${t//\"/\\\"}; printf 'header = "Authorization: Bearer %s"\n' "$t"; }
+API="https://api.github.com/repos/$CALW_GITHUB_REPO"
+UPLOAD_API="https://uploads.github.com/repos/$CALW_GITHUB_REPO"
+github() {  # github <method> <url> [curl 额外参数…] → 设置 HTTP 与 BODY 文件
+  local method=$1 url=$2; shift 2
   local rc=0
-  HTTP=$(curl_config | curl -K - -sS -m 300 -o "$WORK_DIR/body.json" -w '%{http_code}' -X "$method" "$@" "$API$path") || rc=$?
-  [[ $rc -eq 0 ]] || { cat "$WORK_DIR/body.json" >&2 2>/dev/null; fail "Gitea $method $path 失败（curl rc=$rc, HTTP=${HTTP:-n/a}）"; }
+  HTTP=$(curl_config | curl -K - -sS -m 300 -o "$WORK_DIR/body.json" -w '%{http_code}' -X "$method" \
+    -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28' "$@" "$url") || rc=$?
+  [[ $rc -eq 0 ]] || { cat "$WORK_DIR/body.json" >&2 2>/dev/null; fail "GitHub $method $url 失败（curl rc=$rc, HTTP=${HTTP:-n/a}）"; }
   BODY="$WORK_DIR/body.json"
 }
-gitea GET "/releases/tags/$TAG_NAME"
+github GET "$API/releases/tags/$TAG_NAME"
 if [[ "$HTTP" == "200" ]]; then
   REL_ID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$BODY")
-  log "Gitea release 已存在（id=$REL_ID）→ 复用"
+  log "GitHub release 已存在（id=$REL_ID）→ 复用"
 elif [[ "$HTTP" == "404" ]]; then
   # 请求体 body = tag 注释去掉来源块（即 CHANGELOG notes）
   python3 - "$WORK_DIR/create.json" "$TAG_NAME" "$TX_TAG_OBJ" <<'PYEOF' || fail "生成 release 请求体失败"
@@ -548,15 +548,15 @@ body = body.split("\n---- CalWidget-Release-Provenance-V1 ----")[0].strip()
 json.dump({"tag_name": tag, "name": f"CalWidget {tag.lstrip('v')}", "draft": False, "prerelease": False, "body": body},
           open(out, "w", encoding="utf-8"), ensure_ascii=False)
 PYEOF
-  gitea POST "/releases" -H 'Content-Type: application/json' -d @"$WORK_DIR/create.json"
-  [[ "$HTTP" == "201" ]] || { cat "$BODY" >&2; fail "Gitea release 创建失败（HTTP $HTTP）"; }
+  github POST "$API/releases" -H 'Content-Type: application/json' -d @"$WORK_DIR/create.json"
+  [[ "$HTTP" == "201" ]] || { cat "$BODY" >&2; fail "GitHub release 创建失败（HTTP $HTTP）"; }
   REL_ID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$BODY")
-  log "Gitea release 已创建（id=$REL_ID）"
+  log "GitHub release 已创建（id=$REL_ID）"
 else
-  cat "$BODY" >&2; fail "Gitea release 查询失败（HTTP $HTTP）"
+  cat "$BODY" >&2; fail "GitHub release 查询失败（HTTP $HTTP）"
 fi
 # 资产：硬红线——只上传本次版本 APK 单个文件；先查是否已存在（幂等）
-gitea GET "/releases/$REL_ID/assets?limit=50"
+github GET "$API/releases/$REL_ID/assets?per_page=100"
 if python3 - "$BODY" "$APK_NAME" <<'PYEOF'
 import json, sys
 names = [a["name"] for a in json.load(open(sys.argv[1]))]
@@ -566,13 +566,14 @@ then
   warn "资产 $APK_NAME 已存在于 release（幂等跳过上传）"
 else
   log "上传资产 $APK_NAME（仅此一个文件）"
-  gitea POST "/releases/$REL_ID/assets?name=$APK_NAME" -F "attachment=@$RELEASE_DIR/$APK_NAME"
+  github POST "$UPLOAD_API/releases/$REL_ID/assets?name=$APK_NAME" \
+    -H 'Content-Type: application/vnd.android.package-archive' --data-binary "@$RELEASE_DIR/$APK_NAME"
   [[ "$HTTP" == "201" ]] || { cat "$BODY" >&2; fail "资产上传失败（HTTP $HTTP）"; }
 fi
-# 对账：release 的 tag/target/资产名与字节数必须与本地归档一致；不得有多余资产
-gitea GET "/releases/$REL_ID"
+# 对账：release 的 tag/资产名与字节数必须与本地归档一致（GitHub 返回 sha256 摘要时一并比对）；不得有多余资产
+github GET "$API/releases/$REL_ID"
 python3 - "$BODY" "$TAG_NAME" "$TX_COMMIT" "$APK_NAME" "$RELEASE_DIR/$APK_NAME" <<'PYEOF' || fail "发布后对账失败"
-import json, os, sys
+import hashlib, json, os, sys
 rel = json.load(open(sys.argv[1])); tag = sys.argv[2]; apk_name = sys.argv[4]; apk_path = sys.argv[5]
 assets = rel.get("assets") or []
 names = [a["name"] for a in assets]
@@ -583,9 +584,13 @@ def check(c, m):
 check(rel.get("tag_name") == tag, f"tag_name {rel.get('tag_name')} != {tag}")
 check(len(assets) == 1 and names == [apk_name], f"资产必须恰为 [{apk_name}]，实际 {names}")
 check(assets and assets[0]["size"] == os.path.getsize(apk_path), "资产字节数与本地归档不一致")
+digest = assets[0].get("digest") if assets else None
+if digest:
+    local_sha = hashlib.sha256(open(apk_path, "rb").read()).hexdigest()
+    check(digest == f"sha256:{local_sha}", f"资产摘要 {digest} != 本地 sha256:{local_sha}")
 sys.exit(0 if ok else 1)
 PYEOF
-pass "Gitea release 对账通过（仅 1 个 APK 资产，字节一致）"
+pass "GitHub release 对账通过（仅 1 个 APK 资产，字节一致）"
 echo
-pass "已发布: https://$CALW_GITEA_HOST/$CALW_GITEA_REPO/releases/tag/$TAG_NAME"
+pass "已发布: https://github.com/$CALW_GITHUB_REPO/releases/tag/$TAG_NAME"
 log "release/$APK_NAME  sha256=$APK_SHA"

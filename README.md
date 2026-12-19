@@ -6,6 +6,25 @@
 - **核心能力**：月 / 周 / 列表三视图（全屏紧凑色块网格与纯事件清单，顶栏按钮循环切换，相邻页预加载，含可隐藏农历）、逐日历显隐 / 本地只读 / 本地配色、快捷创建弹窗（内置数字键盘依次输入起止时间，结束时间按默认时长自动预填）与完整创建/编辑模式、2×2 / 4×2 桌面挂件（原生 AppWidget，7 天内全部展示、挂件内滚动）、本地链式 `AlarmManager` 日程提醒。
 - **工程定位**：独立个人项目，参考 `dshdroid` 对齐 Android/Gradle/测试环境与工具链，参考 `miwidget` 走原生 Android AppWidget（`RemoteViews` + `RemoteViewsService`）+ 透明 Dialog Activity 路线，并针对 `caldesk` 在创建/编辑/写同步中暴露的问题进行了同步协议与序列化层重构。
 
+## 下载与安装
+
+- 已发布版本见 [GitHub Releases](https://github.com/mfreceiver/calwidget/releases)：每个版本只附带一个 `CalWidget-<X.Y.Z>.apk`（`arm64-v8a`，release 签名），变更说明见对应 release 与 [CHANGELOG.md](CHANGELOG.md)。
+- 安装前校验：本地 `sha256sum CalWidget-<X.Y.Z>.apk` 的结果应与 release 资产的 sha256 摘要一致；签名证书 SHA256 钉定值见 [docs/RELEASE.md](docs/RELEASE.md)。
+- 要求 Android 14+（目标平台小米 HyperOS 4）；需自行准备 CalDAV 服务（按 Radicale 适配），CalDAV 账号密码只保存在设备 Keystore 中。
+
+## 构建与验证
+
+```bash
+./gradlew :core:test :app:testDebugUnitTest :app:assembleDebug :app:lintDebug
+```
+
+- 需要 JDK 21（`jvmToolchain(21)`）与 Android SDK（`local.properties` 的 `sdk.dir` 或 `ANDROID_HOME`）；`local.properties` 不入库。
+- release 构建必须提供 release 签名凭据，缺失即 fail-loud（见 [AGENTS.md](AGENTS.md)）；发版只走 `scripts/release_build.sh`（见 [docs/RELEASE.md](docs/RELEASE.md)）。
+
+## 许可证
+
+[MIT](LICENSE) © 2026 mfreceiver
+
 ## 文档索引
 
 | 文档 | 说明 |

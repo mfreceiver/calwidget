@@ -7,7 +7,7 @@
 
 | 文件 | 作用 |
 | --- | --- |
-| `scripts/release_build.sh <X.Y.Z> [--allow-dirty\|--publish\|--publish-only]` | 发版唯一入口：构建 + 完整验证门禁 + 归档 + tag（+ 可选 Gitea 发布） |
+| `scripts/release_build.sh <X.Y.Z> [--allow-dirty\|--publish\|--publish-only]` | 发版唯一入口：构建 + 完整验证门禁 + 归档 + tag（+ 可选 GitHub Releases 发布） |
 | `scripts/release_assert_apk.sh <apk> <X.Y.Z> <versionCode> <certSha256> <abi>` | 产物断言：签名可验证、**恰好 1 个签名者**、证书 SHA256 等于钉定值、拒绝 `CN=Android Debug`、拒绝 debuggable、包名/版本号/`INTERNET` 权限、ABI 集合精确等于 `arm64-v8a`（aapt 与 ZIP 目录双向校验，拒绝 0 字节 `.so`） |
 | `scripts/release-blockers.txt` | 发版阻断清单：除注释/空行外任一行都是阻断项，**所有模式**（含 `--allow-dirty`、`--publish-only`）读取并 fail-closed；文件缺失、含 NUL 或非 UTF-8 同样退出；**没有绕过开关** |
 | `scripts/release-version-history.txt` | 版本历史基线：每行 `<versionCode> <X.Y.Z>`，由脚本追加 + 提交，禁止手工编辑 |
@@ -48,9 +48,9 @@
    （注释 = notes + `---- CalWidget-Release-Provenance-V1 ----` 来源证明块：commit/tree/version/apk-sha256/证书指纹/ABI/门禁/证据目录）。
 8. 中途失败：**只回滚本次创建的对象**（tag 对象 OID 相同才删；`main` 仅当仍指向本次基线提交且树干净才用带旧值校验的
    `update-ref` 退回；移除本次归档文件），绝不覆盖用户数据。
-9. `--publish`：`git push` 固定 OID（main + tag 对象）→ `ls-remote` 对账 → Gitea API（凭据经 `git credential fill` 15s 非交互获取，
-   口令只走 `curl -K -` 配置流，绝不进 argv/环境）→ release 不存在则创建 → **只上传本次 APK 一个文件** → 对账
-   （tag 名、资产恰为 `[CalWidget-<X.Y.Z>.apk]`、字节数一致）。
+9. `--publish`：`git push` 固定 OID（main + tag 对象）→ `ls-remote` 对账 → GitHub Releases API（token 经 `gh auth token` 15s 非交互获取，
+   只走 `curl -K -` 配置流，绝不进 argv/环境）→ release 不存在则创建 → **只上传本次 APK 一个文件** → 对账
+   （tag 名、资产恰为 `[CalWidget-<X.Y.Z>.apk]`、字节数一致；GitHub 返回 sha256 摘要时一并比对）。
 10. `--publish-only`：不构建；校验 HEAD 对应 tag、来源证明块、归档字节与 `SHA256SUMS` 后幂等重发（用于 push/上传阶段失败的重试）。
 
 ## 5. 操作口径
@@ -64,8 +64,9 @@
 
 - 发版前：把 `[Unreleased]` 整理为 `## [X.Y.Z] - YYYY-MM-DD`；在解除原因的**同一提交**里删除 `release-blockers.txt` 对应阻断行（阻断行只用于代码缺陷类阻断，解除原因必须是缺陷已修复）。
 - 需真机验收的版本：归档 APK 与候选哈希不一致时，归档包必须在真机重新验收后才 `--publish-only`；归档包验收失败则本版本不发布、不得再对其执行 `--publish-only`（本地 tag / 归档保留为审计记录，不做手工删除或改写；下一版本归档时脚本会清理旧产物），修复后以新版本号重走流程（详见 `docs/TODO.md`）。
-- 配置优先级：环境变量 > `~/.config/calwidget/release.conf`（`CALW_JAVA_HOME`、`CALW_GITEA_HOST`、`CALW_GITEA_REPO`、`CALW_WORK_DIR`）> 内置默认。
+- 配置优先级：环境变量 > `~/.config/calwidget/release.conf`（`CALW_JAVA_HOME`、`CALW_GITHUB_REPO`、`CALW_WORK_DIR`）> 内置默认。
 - 回滚已发布版本：不删远端 release/tag；发一个更高版本修复。
+- 发布目标：GitHub Releases（仓库 `mfreceiver/calwidget`，可用 `CALW_GITHUB_REPO` 覆盖），凭据只取自本机 `gh auth login` 的 token。`v0.1.0`–`v0.7.1` 的历史 release 资产仅存于原私有 Git 归档（本地远端名 `gitea`，只读，不再推送）；`v0.7.2` 起的资产发布在 GitHub Releases。
 
 ## 提交信息规范
 
