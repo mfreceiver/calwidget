@@ -4,7 +4,6 @@ import cn.vectory.calwidget.core.model.Event
 import cn.vectory.calwidget.core.model.OutboxEntry
 import cn.vectory.calwidget.core.model.OutboxOpKind
 import cn.vectory.calwidget.core.model.SyncStatus
-import cn.vectory.calwidget.core.sync.SeriesRemovalBlock
 import java.time.ZoneId
 import java.util.PriorityQueue
 

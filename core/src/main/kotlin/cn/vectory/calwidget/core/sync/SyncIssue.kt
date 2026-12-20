@@ -2,9 +2,8 @@ package cn.vectory.calwidget.core.sync
 
 import cn.vectory.calwidget.core.caldav.CalDavException
 import cn.vectory.calwidget.core.caldav.CalDavFailure
-import cn.vectory.calwidget.core.series.DefaultOccurrenceIdCodec
-import cn.vectory.calwidget.core.series.OccurrenceId
-import cn.vectory.calwidget.core.series.SeriesKey
+import cn.vectory.calwidget.core.storage.SeriesRemovalBlock
+import cn.vectory.calwidget.core.storage.SeriesRemovalBlockReason
 import java.io.IOException
 import java.net.ProtocolException
 import javax.net.ssl.SSLException
@@ -16,34 +15,6 @@ enum class SyncIssueKind {
     DISCOVERY_PATH, UNSAFE_REDIRECT, NO_CALENDARS, AUTH, PERMISSION, CERTIFICATE, NETWORK, SERVER, PROTOCOL, STORAGE, CONFLICT, INVALID_TARGET, SERIES_REMOVAL_BLOCKED, UNCONFIRMED_RESIDUE, MEMBER_REDIRECT,
     /** 服务器以 202 Accepted 回应了一次写入：请求已接受但尚未处理，结果未知，须退避后按读取结算，不能当作成功也不能当作拒绝。 */
     ACCEPTED_PENDING,
-}
-
-enum class SeriesRemovalBlockReason {
-    INVALID_GUARD,
-    MASTER_STILL_IN_OUTBOX,
-    MASTER_CONFLICT,
-    MASTER_ERROR,
-    MASTER_REMOVAL_UNCONFIRMED,
-    MASTER_NOT_EXCLUDED_REMOTELY,
-    MASTER_PATH_UNAVAILABLE,
-    MASTER_GONE,
-    MASTER_CHANGED_REMOTELY,
-}
-
-data class SeriesRemovalBlock(
-    val seriesKey: SeriesKey?,
-    // Recurring 标识原槽，Single 标识移除整组，旧队列可能缺少意图。
-    val intent: OccurrenceId?,
-    val reason: SeriesRemovalBlockReason,
-) {
-    internal fun storedError(): String = buildString {
-        append("SERIES_REMOVAL_BLOCKED reason=").append(reason.name)
-        if (intent != null) {
-            append(" intent=").append(DefaultOccurrenceIdCodec.encode(intent))
-        } else if (seriesKey != null) {
-            append(" series=").append(DefaultOccurrenceIdCodec.encode(OccurrenceId.Single(seriesKey)))
-        }
-    }
 }
 
 data class SyncIssue(

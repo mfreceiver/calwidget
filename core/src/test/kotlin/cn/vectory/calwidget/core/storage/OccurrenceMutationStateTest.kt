@@ -23,8 +23,6 @@ import cn.vectory.calwidget.core.series.StopReason
 import cn.vectory.calwidget.core.sync.CalDavCredentials
 import cn.vectory.calwidget.core.sync.DefaultSyncEngine
 import cn.vectory.calwidget.core.sync.FakeRadicale
-import cn.vectory.calwidget.core.sync.SeriesRemovalBlock
-import cn.vectory.calwidget.core.sync.SeriesRemovalBlockReason
 import cn.vectory.calwidget.core.sync.SimpleHttpClient
 import cn.vectory.calwidget.core.sync.SyncIssueKind
 import kotlinx.coroutines.runBlocking

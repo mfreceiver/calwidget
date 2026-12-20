@@ -10,12 +10,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-/** 账户凭据（仅内存传递，禁止落日志）。 */
-data class CalDavCredentials(
-    val serverUrl: String,
-    val username: String,
-    val password: String,
-)
+/** 账户凭据别名（定义已下沉至 `core.caldav` 以解除 `core.caldav -> core.sync` 反向依赖环）。 */
+typealias CalDavCredentials = cn.vectory.calwidget.core.caldav.CalDavCredentials
 
 /** 同步类别（日历事件 / 待办 / 通讯录）。 */
 enum class SyncCategory {

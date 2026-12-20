@@ -9,9 +9,35 @@ import cn.vectory.calwidget.core.series.OccurrenceId
 import cn.vectory.calwidget.core.series.ResourceNormalizer
 import cn.vectory.calwidget.core.series.SeriesKey
 import cn.vectory.calwidget.core.series.SourceComponent
-import cn.vectory.calwidget.core.sync.SeriesRemovalBlock
-import cn.vectory.calwidget.core.sync.SeriesRemovalBlockReason
 import java.time.ZoneId
+
+enum class SeriesRemovalBlockReason {
+    INVALID_GUARD,
+    MASTER_STILL_IN_OUTBOX,
+    MASTER_CONFLICT,
+    MASTER_ERROR,
+    MASTER_REMOVAL_UNCONFIRMED,
+    MASTER_NOT_EXCLUDED_REMOTELY,
+    MASTER_PATH_UNAVAILABLE,
+    MASTER_GONE,
+    MASTER_CHANGED_REMOTELY,
+}
+
+data class SeriesRemovalBlock(
+    val seriesKey: SeriesKey?,
+    // Recurring 标识原槽，Single 标识移除整组，旧队列可能缺少意图。
+    val intent: OccurrenceId?,
+    val reason: SeriesRemovalBlockReason,
+) {
+    internal fun storedError(): String = buildString {
+        append("SERIES_REMOVAL_BLOCKED reason=").append(reason.name)
+        if (intent != null) {
+            append(" intent=").append(DefaultOccurrenceIdCodec.encode(intent))
+        } else if (seriesKey != null) {
+            append(" series=").append(DefaultOccurrenceIdCodec.encode(OccurrenceId.Single(seriesKey)))
+        }
+    }
+}
 
 internal fun SqlTx.clearSeriesRemovalGuards(eventId: String) {
     exec("DELETE FROM series_removal_guards WHERE event_id = ?", eventId)

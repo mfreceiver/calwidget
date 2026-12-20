@@ -90,11 +90,6 @@
       "count": 1
     },
     {
-      "from": "core.caldav",
-      "to": "core.sync",
-      "count": 1
-    },
-    {
       "from": "core.domain",
       "to": "core.model",
       "count": 1
@@ -158,36 +153,6 @@
       "from": "core.storage",
       "to": "core.series",
       "count": 91
-    },
-    {
-      "from": "core.storage",
-      "to": "core.sync",
-      "count": 3
-    },
-    {
-      "from": "core.sync",
-      "to": "core.caldav",
-      "count": 14
-    },
-    {
-      "from": "core.sync",
-      "to": "core.ical",
-      "count": 4
-    },
-    {
-      "from": "core.sync",
-      "to": "core.model",
-      "count": 7
-    },
-    {
-      "from": "core.sync",
-      "to": "core.series",
-      "count": 3
-    },
-    {
-      "from": "core.sync",
-      "to": "core.storage",
-      "count": 6
     }
   ],
   "cycles": [
@@ -207,8 +172,7 @@
       "core.ical",
       "core.model",
       "core.series",
-      "core.storage",
-      "core.sync"
+      "core.storage"
     ]
   ],
   "app_graph": {

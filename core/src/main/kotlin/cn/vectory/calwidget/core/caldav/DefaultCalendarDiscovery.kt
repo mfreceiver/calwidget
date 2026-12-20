@@ -1,6 +1,5 @@
 package cn.vectory.calwidget.core.caldav
 
-import cn.vectory.calwidget.core.sync.CalDavCredentials
 import java.io.IOException
 import java.time.ZoneId
 import javax.net.ssl.SSLException
