@@ -9,10 +9,21 @@
 
 ## [Unreleased]
 
+### Added
+
+- **套件化演进（S0–S5，见 `docs/REQUIREMENTS.md` §9 与 `docs/DESIGN.md` §13）**：
+  - **Schema v7 全量迁移与混合集合游标**：新增 `todos`、`contacts`、`addressbooks`、`todo_outbox`、`contact_outbox`、`todo_recurrence_ops`、`collection_resource_index`、`system_contact_links`、`contact_pending_system_ops` 及资源级安全恢复表；`accounts` 增加 `account_generation`，`calendars` 增加 `channel_revision` 等通道状态字段；支持新库 / 正式 v6 / 遗留开发 v6 三路径迁移回填与集合级 CAS 游标提交（含 ABA 并发保护）。
+  - **CardDAV 与无损 vCard 3.0**：新增纯 Kotlin `core/vcard`（保留 `PHOTO`、`X-ABLabel`、未知 `X-*` 与折叠行，vCard 4.0 / 畸形 / 缺 `UID` 只读隔离）与 `core/carddav`（well-known 发现、`Depth: 0` `multiget`、字节二分拆批与 `GET` 回退），支持 ETag 配对指纹校验、跨集合两阶段 `MOVE`、HTTP 202 退避与冲突分叉保护。
+  - **CalDAV `VTODO` 引擎与重复待办推进**：新增无损 `VTodoEditor`（兼容 `DUE`、`DTSTART+DURATION`、`DTSTART+DUE`、仅 `DTSTART` 无截止模型）与 `VTodoRecurrenceAdvancer`（单事务归档副本 + 推进主任务、`COUNT=1`/越过 `UNTIL` 收敛、`COUNT=0` 隔离、活跃互斥与 `412`/`no-uid-conflict` 语义收敛）。
+  - **通讯录 `ContactsContract` SyncAdapter 双向接管**：仅接管通讯录（不接入日历与任务，不声明 `READ_CALENDAR` / `WRITE_CALENDAR`）；`resValue` `@string/account_type`、`system_contact_links` 与 `contact_pending_system_ops` 严格分离、单次无 yield 条件 `applyBatch`（`VERSION` / `SOURCE_ID` 断言）、`AccountManager` `calw_gen` 持久化代次隔离、三方字段级合并、7 项状态与 `SyncStatusObserver`、按需申请联系人权限。
+  - **引导、设置、待办 UI、按需通讯录 UI 与提醒投递**：新增首次引导双层同步矩阵、动态底部导航栏（默认单栏自动隐藏）、设置页「同步类别与系统接管」卡片与多类别冲突中心、集合分类管理；新增待办主列表（`OVERDUE → TODAY → UPCOMING → UNDATED`、最多 3 级缩进/折叠、已完成折叠区）、待办编辑器（保留原始 `DTSTART`/`DUE`/`DURATION` 与 RFC `PRIORITY` 数值，防 DST 缺口偏移）、按需基础通讯录 UI（系统接管关闭时显示，含拨号/短信/复制与并发 `expectedVersion` 保护）；提醒管线升级统一 `AlarmIdentity`（`a1.`/`f1.` + `ta1.`/`tf1.`）并开放待办 10 分钟 snooze。
+  - **原生桌面挂件扩容至 5 个（零 Glance）**：保留既有日程 2×2 / 4×2，新增待办 2×2 / 4×2 与融合 4×2（可拉伸至 4×4）；新增 `WidgetTodoProjector` / `WidgetFusionProjector`、`StableRowIds`、`TodoListService`、`FusionListService`（精确 `getViewTypeCount()`）、`WidgetItemRouterActivity`（严格身份校验，Android 14+ BAL 合规）、`WidgetTodoDetailActivity` 只读浮窗、`SWITCHABLE` 双草稿共享标题 `WidgetQuickCreateActivity`、按 `(widgetId, mode)` 独立 `PendingIntent` 与 5 挂件统一重绘调度。
+
 ### Changed
 
 - 仓库主远端迁移至 GitHub 公开仓库（`https://github.com/mfreceiver/calwidget.git`）并新增 MIT 许可证；`scripts/release_build.sh` 的 `--publish` / `--publish-only` 改为发布到 GitHub Releases（token 经 `gh auth token` 现取，仍只走 `curl -K -` 配置流，绝不进 argv/环境）。
 - 原私有 Git 归档退役：`v0.1.0`–`v0.7.1` 的 release 资产不再提供下载（仅 tag 来源证明块可查）。
+- 架构守卫基线收紧：`core.sync` 移出历史 7 节点强连通环（现 6 节点环，遗留边 33 → 26）；`ReminderScheduler.kt` 的 `AppGraph` 引用自 7 收紧至 5（总数 40 → 38），新增 Hilt 单例 `SuiteMutationDispatcher` 解耦 UI 变更通知。
 
 ### Fixed
 
