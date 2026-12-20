@@ -9,6 +9,8 @@
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-20
+
 ### Added
 
 - **套件化演进（S0–S5，见 `docs/REQUIREMENTS.md` §9 与 `docs/DESIGN.md` §13）**：
