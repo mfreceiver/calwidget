@@ -196,10 +196,14 @@ class ContactRepository(
         targetAddressbookId: String? = null,
         targetHref: String? = null,
         vcardVersion: String = "3.0",
+        expectedVersion: Int? = null,
     ): ContactRecord {
         val now = clock()
         return db.transaction { tx ->
             val existing = tx.selectContactById(id) ?: throw NoSuchElementException("联系人不存在：$id")
+            if (expectedVersion != null && existing.version != expectedVersion) {
+                throw IllegalStateException("联系人已在同步或其他页面更新，请返回刷新后再编辑")
+            }
             check(!existing.isQuarantined) { "隔离联系人只读，禁止修改：${existing.quarantineReason}" }
             check(!existing.isDeleted) { "已删除联系人禁止修改：$id" }
             val nextAddressbookId = targetAddressbookId ?: existing.addressbookId
@@ -361,7 +365,7 @@ class ContactRepository(
                 }
                 tx.exec(
                     """UPDATE contacts
-                       SET uid = ?, etag = ?, vcard_data = ?, vcard_version = ?, quarantine_reason = NULL,
+                       SET uid = ?, etag = ?, version = version + 1, vcard_data = ?, vcard_version = ?, quarantine_reason = NULL,
                            display_name = ?, structured_name = ?, phones_json = ?, emails_json = ?,
                            org = ?, title = ?, bday = ?, note = ?,
                            sync_status = ?, conflict_remote_vcard = NULL, conflict_remote_etag = NULL,

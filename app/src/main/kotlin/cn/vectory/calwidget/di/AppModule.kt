@@ -131,4 +131,18 @@ object AppModule {
     @Singleton
     fun provideSyncCoordinator(engine: SyncEngine, @ApplicationScope scope: CoroutineScope): SyncCoordinator =
         SyncCoordinator(engine, scope, prepare = AppGraph::prepareSync, onRunReport = AppGraph::onSyncReport)
+
+    @Provides
+    @Singleton
+    fun provideSuiteMutationDispatcher(): SuiteMutationDispatcher = SuiteMutationDispatcher()
+}
+
+/** 套件本地数据变更通知器（供 ViewModel 触发挂件重绘与提醒链重算，避免 UI 层新增遗留边或 AppGraph 直引）。 */
+class SuiteMutationDispatcher {
+    @Volatile
+    var onMutated: (() -> Unit)? = null
+
+    fun notifyChanged() {
+        onMutated?.invoke()
+    }
 }

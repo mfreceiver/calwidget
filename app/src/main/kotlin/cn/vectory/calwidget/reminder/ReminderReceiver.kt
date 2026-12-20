@@ -18,12 +18,14 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import cn.vectory.calwidget.R
 import cn.vectory.calwidget.core.domain.AlarmIdCodec
+import cn.vectory.calwidget.core.domain.AlarmIdentity
 import cn.vectory.calwidget.core.model.ReminderOptions
 import cn.vectory.calwidget.core.series.DateRange
 import cn.vectory.calwidget.core.series.DefaultOccurrenceIdCodec
 import cn.vectory.calwidget.core.series.InstantRange
 import cn.vectory.calwidget.core.storage.LegacyOccurrenceRef
 import cn.vectory.calwidget.core.storage.Snooze
+import cn.vectory.calwidget.core.storage.TodoRecord
 import cn.vectory.calwidget.di.AppGraph
 import cn.vectory.calwidget.ui.common.CalendarColors
 import cn.vectory.calwidget.ui.common.EventText
@@ -32,6 +34,7 @@ import cn.vectory.calwidget.widget.legacyOccurrenceRef
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.time.Instant
+import java.time.LocalDate
 import java.time.ZoneId
 
 class ReminderReceiver : BroadcastReceiver() {
@@ -72,13 +75,18 @@ internal fun Intent.reminderAction(): ReminderAction? = when (action) {
 internal fun Intent.toReminderRequest(action: ReminderAction): ReminderRequest? {
     if (getBooleanExtra(ReminderReceiver.EXTRA_REFRESH, false)) return null
     if (hasExtra(ReminderReceiver.EXTRA_APPOINTMENT)) {
-        val appointment = getStringExtra(ReminderReceiver.EXTRA_APPOINTMENT)?.let(AlarmAppointment::decode) ?: return null
+        val appointment = getStringExtra(ReminderReceiver.EXTRA_APPOINTMENT)?.let(UnifiedAlarmAppointment::decode) ?: return null
         val due = if (action == ReminderAction.SNOOZE_FIRE && hasExtra(ReminderReceiver.EXTRA_SNOOZE_DUE_MS)) {
             @Suppress("DEPRECATION")
             (extras?.get(ReminderReceiver.EXTRA_SNOOZE_DUE_MS) as? Long) ?: return null
         } else null
         if (action == ReminderAction.SNOOZE_FIRE && due == null) return null
-        return ReminderRequest.Current(action, appointment, due)
+        return when (val identity = appointment.identity) {
+            is AlarmIdentity.EventAlarm ->
+                ReminderRequest.Current(action, AlarmAppointment(identity.alarmId, appointment.expectedAt), due)
+            is AlarmIdentity.TodoAlarm ->
+                ReminderRequest.Todo(action, appointment, due)
+        }
     }
     val ref = legacyOccurrenceRef() ?: return null
     return ReminderRequest.Legacy(action, ref, getStringExtra("key"),
@@ -88,15 +96,23 @@ internal fun Intent.toReminderRequest(action: ReminderAction): ReminderRequest? 
 private const val REQ_SNOOZE_FIRE = 7311
 private const val REQ_SNOOZE_BUTTON = 7312
 private const val REQ_CONTENT = 7313
+private const val REQ_TODO_CONTENT = 7314
 private const val NOTICE_ID = 7300
+private const val EXTRA_ROUTE = "cn.vectory.calwidget.extra.ROUTE"
+private const val ROUTE_TODOS = "todos"
+private const val MAIN_ACTIVITY_CLASS = "cn.vectory.calwidget.MainActivity"
 
-internal fun snoozeButton(context: Context, appointment: AlarmAppointment): PendingIntent = PendingIntent.getBroadcast(
-    context, REQ_SNOOZE_BUTTON,
-    alarmIntent(context, ReminderReceiver.ACTION_SNOOZE, appointment),
-    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-)
+internal fun snoozeButton(context: Context, appointment: AlarmAppointment): PendingIntent =
+    unifiedSnoozeButton(context, UnifiedAlarmAppointment.fromEvent(appointment))
 
-private fun alarmIntent(context: Context, action: String, appointment: AlarmAppointment, dueMs: Long? = null): Intent =
+internal fun unifiedSnoozeButton(context: Context, appointment: UnifiedAlarmAppointment): PendingIntent =
+    PendingIntent.getBroadcast(
+        context, REQ_SNOOZE_BUTTON,
+        alarmIntent(context, ReminderReceiver.ACTION_SNOOZE, appointment),
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    )
+
+private fun alarmIntent(context: Context, action: String, appointment: UnifiedAlarmAppointment, dueMs: Long? = null): Intent =
     Intent(context, ReminderReceiver::class.java).setAction(action)
         .setData(Uri.Builder().scheme("calwidget").authority("alarm-v1").appendPath(appointment.alarmKey)
             .appendPath(appointment.expectedAt.epochSecond.toString()).apply { dueMs?.let { appendPath(it.toString()) } }.build())
@@ -142,6 +158,58 @@ internal class AndroidReminderOutput(private val context: Context) : ReminderOut
         return true
     }
 
+    @SuppressLint("MissingPermission")
+    override fun postTodo(notice: TodoReminderNotice, zone: ZoneId): Boolean {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED ||
+            !notifications.areNotificationsEnabled()) return false
+        val todo = notice.todo
+        val body = listOfNotNull(todoDueText(todo, zone), notice.calendar.displayName.takeIf { it.isNotBlank() }).joinToString(" · ")
+        notifications.createNotificationChannel(
+            NotificationChannelCompat.Builder(ReminderReceiver.CHANNEL_ID, NotificationManagerCompat.IMPORTANCE_HIGH)
+                .setName(context.getString(R.string.notification_channel_reminders))
+                .setDescription("日程提醒")
+                .build(),
+        )
+        val launchIntent = (context.packageManager.getLaunchIntentForPackage(context.packageName)
+            ?: Intent().setClassName(context, MAIN_ACTIVITY_CLASS))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            .putExtra(EXTRA_ROUTE, ROUTE_TODOS)
+        val intent = PendingIntent.getActivity(
+            context, REQ_TODO_CONTENT, launchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val builder = NotificationCompat.Builder(context, ReminderReceiver.CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification_reminder)
+            .setColor(CalendarColors.parseArgb(notice.calendar.effectiveColor).toInt())
+            .setContentTitle(todo.summary.ifBlank { "(无标题)" })
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setCategory(NotificationCompat.CATEGORY_REMINDER)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(intent)
+        if (todo.dueIsAllDay) {
+            builder.setShowWhen(false)
+        } else {
+            todo.effectiveDueEpochMs?.let(builder::setWhen)
+        }
+        notice.snooze?.let { builder.addAction(0, "${ReminderOptions.SNOOZE_MINUTES} 分钟后再提醒", unifiedSnoozeButton(context, it)) }
+        notifications.notify(notice.tag, NOTICE_ID, builder.build())
+        return true
+    }
+
+    private fun todoDueText(todo: TodoRecord, zone: ZoneId): String? {
+        val dueDate = todo.dueDate
+        val dueMs = todo.effectiveDueEpochMs
+        return when {
+            todo.dueIsAllDay && !dueDate.isNullOrBlank() ->
+                "截止：${EventText.fullDate(LocalDate.parse(dueDate))} · 全天"
+            dueMs != null ->
+                "截止：${EventText.dateTime(Instant.ofEpochMilli(dueMs), zone)}"
+            else -> null
+        }
+    }
+
     override fun schedule(row: Snooze, at: Instant) {
         val intent = snoozeFireIntent(row) ?: return
         val pending = PendingIntent.getBroadcast(context, REQ_SNOOZE_FIRE, intent,
@@ -157,8 +225,9 @@ internal class AndroidReminderOutput(private val context: Context) : ReminderOut
         pending.cancel()
     }
 
-    private fun snoozeFireIntent(row: Snooze): Intent? = AlarmIdCodec.decode(row.alarmKey)?.let {
-        alarmIntent(context, ReminderReceiver.ACTION_SNOOZE_FIRE, AlarmAppointment(it, Instant.ofEpochSecond(row.expectedAtS)), row.dueAtMs)
+    private fun snoozeFireIntent(row: Snooze): Intent? = AlarmIdCodec.decodeIdentity(row.alarmKey)?.let {
+        alarmIntent(context, ReminderReceiver.ACTION_SNOOZE_FIRE,
+            UnifiedAlarmAppointment(it, Instant.ofEpochSecond(row.expectedAtS)), row.dueAtMs)
     }
 
     override fun cancelNotice(tag: String) = notifications.cancel(tag, NOTICE_ID)
@@ -178,15 +247,21 @@ internal class AndroidReminderOutput(private val context: Context) : ReminderOut
 
     fun cancelCalendarNotices(calendarId: String) {
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        val lookupOwner = AppGraph::noticeOwnerCalendarId
         for (notice in manager.activeNotifications) {
             val tag = notice.tag ?: continue
-            val key = AlarmIdCodec.decode(tag)?.occurrenceId?.seriesKey
-                ?: tag.takeIf { it.startsWith("legacy-snooze-fire.") }
-                    ?.removePrefix("legacy-snooze-fire.")?.let(DefaultOccurrenceIdCodec::decode)?.seriesKey
-            val ownerCalendar = key?.calendarId ?: tag.let {
-                val split = it.lastIndexOf('|')
-                if (split < 0 || legacyNotificationId(it) != notice.id) null
-                else AppGraph.events.get(it.substring(0, split))?.calendarId
+            val ownerCalendar = when (val identity = AlarmIdCodec.decodeIdentity(tag)) {
+                is AlarmIdentity.EventAlarm -> identity.alarmId.occurrenceId.seriesKey.calendarId
+                is AlarmIdentity.TodoAlarm -> lookupOwner(null, identity.todoId)
+                null -> {
+                    val legacySeries = tag.takeIf { it.startsWith("legacy-snooze-fire.") }
+                        ?.removePrefix("legacy-snooze-fire.")?.let(DefaultOccurrenceIdCodec::decode)?.seriesKey
+                    legacySeries?.calendarId ?: tag.let {
+                        val split = it.lastIndexOf('|')
+                        if (split < 0 || legacyNotificationId(it) != notice.id) null
+                        else lookupOwner(it.substring(0, split), null)
+                    }
+                }
             }
             if (ownerCalendar == calendarId) notifications.cancel(tag, notice.id)
         }

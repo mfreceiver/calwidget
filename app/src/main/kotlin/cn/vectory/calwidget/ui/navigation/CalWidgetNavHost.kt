@@ -8,22 +8,49 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CalendarMonth
+import androidx.compose.material.icons.filled.CheckBox
+import androidx.compose.material.icons.filled.Contacts
+import androidx.compose.material.icons.outlined.CalendarMonth
+import androidx.compose.material.icons.outlined.CheckBox
+import androidx.compose.material.icons.outlined.Contacts
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.lifecycle.ViewModelProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.ViewModelProvider
 import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavHostController
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.navArgument
+import cn.vectory.calwidget.core.model.AppSettings
 import cn.vectory.calwidget.core.series.OccurrenceId
 import cn.vectory.calwidget.ui.calendar.CalendarActions
 import cn.vectory.calwidget.ui.calendar.CalendarScreen
+import cn.vectory.calwidget.ui.contacts.ContactEditorScreen
+import cn.vectory.calwidget.ui.contacts.ContactsScreen
 import cn.vectory.calwidget.ui.detail.EventDetailScreen
 import cn.vectory.calwidget.ui.editor.DraftHandoff
 import cn.vectory.calwidget.ui.editor.FullEditorScreen
+import cn.vectory.calwidget.ui.onboarding.OnboardingPrefs
+import cn.vectory.calwidget.ui.onboarding.OnboardingSyncMatrixSheet
 import cn.vectory.calwidget.ui.quickcreate.QuickCreateHost
 import cn.vectory.calwidget.ui.quickcreate.QuickCreateRequest
 import cn.vectory.calwidget.ui.settings.AccountSettingsScreen
@@ -32,6 +59,93 @@ import cn.vectory.calwidget.ui.settings.DefaultsSettingsScreen
 import cn.vectory.calwidget.ui.settings.SettingsHomeScreen
 import cn.vectory.calwidget.ui.settings.SyncSettingsScreen
 import cn.vectory.calwidget.ui.settings.ViewSettingsScreen
+import cn.vectory.calwidget.ui.todos.TodoEditorScreen
+import cn.vectory.calwidget.ui.todos.TodosScreen
+
+/**
+ * 应用顶层套件外壳：按 [SuiteNavigationPolicy] 动态展示底栏（默认仅日历时完全隐藏），
+ * 处理当前标签被隐藏时的平滑回退，并在首次配置账户后弹出一次 [OnboardingSyncMatrixSheet]。
+ */
+@Composable
+fun CalWidgetSuiteRoot(
+    navController: NavHostController,
+    settings: AppSettings,
+    isAccountConfigured: suspend () -> Boolean,
+    onUpdateSuiteSettings: ((AppSettings) -> AppSettings) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val backStackEntry by navController.currentBackStackEntryAsState()
+    val currentRoute = backStackEntry?.destination?.route
+    val visibleTabs = SuiteNavigationPolicy.visibleTabs(settings)
+    val showBottomBar = SuiteNavigationPolicy.shouldShowBottomBar(currentRoute, settings)
+    var showOnboarding by remember { mutableStateOf(false) }
+
+    LaunchedEffect(currentRoute, settings.todosServerSyncEnabled, settings.contactsServerSyncEnabled, settings.contactsSystemSyncEnabled) {
+        val fallback = SuiteNavigationPolicy.fallbackRouteIfHidden(currentRoute, settings)
+        if (fallback != null) {
+            navController.popBackStack(route = fallback, inclusive = false)
+        }
+    }
+
+    LaunchedEffect(currentRoute) {
+        if (currentRoute == Routes.CALENDAR && !OnboardingPrefs.isSyncMatrixDone(context)) {
+            if (isAccountConfigured()) showOnboarding = true
+        }
+    }
+
+    Scaffold(
+        modifier = modifier,
+        containerColor = MaterialTheme.colorScheme.background,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        bottomBar = {
+            if (showBottomBar) {
+                NavigationBar {
+                    visibleTabs.forEach { tab ->
+                        val selected = currentRoute == tab.route
+                        NavigationBarItem(
+                            selected = selected,
+                            onClick = { if (!selected) navController.navigateToTopLevel(tab.route) },
+                            icon = {
+                                Icon(
+                                    imageVector = when (tab) {
+                                        SuiteTab.CALENDAR -> if (selected) Icons.Filled.CalendarMonth else Icons.Outlined.CalendarMonth
+                                        SuiteTab.TODOS -> if (selected) Icons.Filled.CheckBox else Icons.Outlined.CheckBox
+                                        SuiteTab.CONTACTS -> if (selected) Icons.Filled.Contacts else Icons.Outlined.Contacts
+                                    },
+                                    contentDescription = tab.label,
+                                )
+                            },
+                            label = { Text(tab.label) },
+                        )
+                    }
+                }
+            }
+        },
+    ) { innerPadding ->
+        CalWidgetNavHost(
+            navController = navController,
+            modifier = Modifier
+                .padding(bottom = innerPadding.calculateBottomPadding())
+                .consumeWindowInsets(innerPadding),
+        )
+    }
+
+    if (showOnboarding) {
+        OnboardingSyncMatrixSheet(
+            settings = settings,
+            onUpdateSettings = onUpdateSuiteSettings,
+            onDismiss = {
+                OnboardingPrefs.markSyncMatrixDone(context)
+                showOnboarding = false
+            },
+            onConfirm = {
+                OnboardingPrefs.markSyncMatrixDone(context)
+                showOnboarding = false
+            },
+        )
+    }
+}
 
 /**
  * 应用导航图：日历（起点）→ 详情 / 快速创建 / 设置；详情 → 完整编辑器；快速创建 → 完整编辑器（草稿经
@@ -52,6 +166,48 @@ fun CalWidgetNavHost(navController: NavHostController, modifier: Modifier = Modi
                     onOpenRecovery = { id -> navController.navigate(Routes.recovery(id)) },
                     onOpenEditor = { id, occurrence -> navController.openEditor(id, occurrence) },
                 ),
+            )
+        }
+
+        composable(Routes.TODOS) {
+            TodosScreen(
+                onOpenSettings = { navController.navigate(Routes.SETTINGS) },
+                onOpenEditor = { todoId -> navController.navigate(Routes.todoEditor(todoId)) },
+                onCreateTodo = { navController.navigate(Routes.todoEditor(null)) },
+            )
+        }
+
+        composable(
+            route = Routes.TODO_EDITOR,
+            arguments = listOf(navArgument(Routes.ARG_TODO_ID) { type = NavType.StringType }),
+        ) { entry ->
+            val rawId = entry.arguments?.getString(Routes.ARG_TODO_ID)
+            val todoId = rawId?.takeIf { it.isNotBlank() && it != Routes.NEW_TODO_ID }
+            TodoEditorScreen(
+                todoId = todoId,
+                onSaved = { navController.popBackStack() },
+                onCancelled = { navController.popBackStack() },
+            )
+        }
+
+        composable(Routes.CONTACTS) {
+            ContactsScreen(
+                onOpenSettings = { navController.navigate(Routes.SETTINGS) },
+                onOpenEditor = { contactId -> navController.navigate(Routes.contactEditor(contactId)) },
+                onCreateContact = { navController.navigate(Routes.contactEditor(null)) },
+            )
+        }
+
+        composable(
+            route = Routes.CONTACT_EDITOR,
+            arguments = listOf(navArgument(Routes.ARG_CONTACT_ID) { type = NavType.StringType }),
+        ) { entry ->
+            val rawId = entry.arguments?.getString(Routes.ARG_CONTACT_ID)
+            val contactId = rawId?.takeIf { it.isNotBlank() && it != Routes.NEW_CONTACT_ID }
+            ContactEditorScreen(
+                contactId = contactId,
+                onSaved = { navController.popBackStack() },
+                onCancelled = { navController.popBackStack() },
             )
         }
 
@@ -151,6 +307,8 @@ fun CalWidgetNavHost(navController: NavHostController, modifier: Modifier = Modi
                 onBack = { navController.popBackStack() },
                 onOpenConflicts = { eventId -> navController.navigate(Routes.recovery(eventId)) },
                 onOpenAccount = { navController.navigate(Routes.SETTINGS_ACCOUNT) },
+                onOpenTodos = { navController.navigateToTopLevel(Routes.TODOS) },
+                onOpenContacts = { navController.navigateToTopLevel(Routes.CONTACTS) },
             )
         }
     }
@@ -203,5 +361,14 @@ internal fun NavHostController.navigateWithHandoff(route: String, handoff: Draft
     navigate(route)
     if (handoff != null) {
         currentBackStackEntry?.savedStateHandle?.set(DraftHandoff.KEY_HANDOFF, handoff.toBundle())
+    }
+}
+
+/** 切换到顶层套件标签：以 [Routes.CALENDAR] 为锚点保存/恢复各自导航状态。 */
+internal fun NavHostController.navigateToTopLevel(route: String) {
+    navigate(route) {
+        popUpTo(Routes.CALENDAR) { saveState = true }
+        launchSingleTop = true
+        restoreState = true
     }
 }

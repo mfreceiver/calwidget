@@ -1,18 +1,32 @@
 package cn.vectory.calwidget.ui.navigation
 
+import cn.vectory.calwidget.core.model.AppSettings
 import cn.vectory.calwidget.core.series.OccurrenceId
 import cn.vectory.calwidget.core.series.DefaultOccurrenceIdCodec
 
 /**
  * Compose Navigation 路由表。路径和查询携带页面参数，编辑器草稿保存在目标导航项的状态中。
  *
- * - 日历主界面：[CALENDAR]
+ * - 主界面顶层标签：[CALENDAR] / [TODOS] / [CONTACTS]（按 [SuiteNavigationPolicy] 动态显隐）
  * - 设置：[SETTINGS] 及其子页
  * - 事件详情（查看模式）：[detail]；冲突消解：[recovery]
  * - 快捷创建：[quickCreate]；完整编辑器：[editor]
+ * - 待办编辑：[todoEditor]；通讯录编辑：[contactEditor]
  */
 object Routes {
     const val CALENDAR = "calendar"
+    const val TODOS = "todos"
+    const val CONTACTS = "contacts"
+
+    const val ARG_TODO_ID = "todoId"
+    const val NEW_TODO_ID = "new"
+    const val TODO_EDITOR = "todo-editor/{$ARG_TODO_ID}"
+    fun todoEditor(todoId: String? = null): String = "todo-editor/${todoId?.takeIf { it.isNotBlank() } ?: NEW_TODO_ID}"
+
+    const val ARG_CONTACT_ID = "contactId"
+    const val NEW_CONTACT_ID = "new"
+    const val CONTACT_EDITOR = "contact-editor/{$ARG_CONTACT_ID}"
+    fun contactEditor(contactId: String? = null): String = "contact-editor/${contactId?.takeIf { it.isNotBlank() } ?: NEW_CONTACT_ID}"
 
     const val SETTINGS = "settings"
     const val SETTINGS_ACCOUNT = "settings/account"
@@ -70,4 +84,38 @@ object Routes {
     fun editor(eventId: String, date: String? = null, time: String? = null, calendarId: String? = null): String =
         "editor/$eventId?date=${date.orEmpty()}&time=${time.orEmpty()}&calendarId=${calendarId.orEmpty()}"
 
+}
+
+/** 主界面顶层导航标签。 */
+enum class SuiteTab(val route: String, val label: String) {
+    CALENDAR(Routes.CALENDAR, "日历"),
+    TODOS(Routes.TODOS, "待办"),
+    CONTACTS(Routes.CONTACTS, "通讯录"),
+}
+
+/**
+ * 套件导航显隐策略（纯函数，docs/REQUIREMENTS.md §9.2 & docs/DESIGN.md §13.8）：
+ * - 日历：始终显示；
+ * - 待办：仅当开启待办服务器同步时显示；
+ * - 通讯录：仅当开启通讯录服务器同步且未开启系统通讯录接管时显示（系统优先，避免重复入口）。
+ */
+object SuiteNavigationPolicy {
+    fun visibleTabs(settings: AppSettings): List<SuiteTab> = buildList {
+        add(SuiteTab.CALENDAR)
+        if (settings.todosServerSyncEnabled) add(SuiteTab.TODOS)
+        if (settings.contactsServerSyncEnabled && !settings.effectiveContactsSystemSyncEnabled) add(SuiteTab.CONTACTS)
+    }
+
+    fun isTopLevelRoute(route: String?): Boolean =
+        route == Routes.CALENDAR || route == Routes.TODOS || route == Routes.CONTACTS
+
+    /** 仅在顶层标签页且可见标签超过 1 个时展示底栏，默认单标签用户零视觉负担。 */
+    fun shouldShowBottomBar(currentRoute: String?, settings: AppSettings): Boolean =
+        isTopLevelRoute(currentRoute) && visibleTabs(settings).size > 1
+
+    /** 当前所在顶层标签因设置变化被隐藏时，返回应回退的路由（否则为 null）。 */
+    fun fallbackRouteIfHidden(currentRoute: String?, settings: AppSettings): String? {
+        if (!isTopLevelRoute(currentRoute)) return null
+        return if (visibleTabs(settings).none { it.route == currentRoute }) Routes.CALENDAR else null
+    }
 }

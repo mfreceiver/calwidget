@@ -342,6 +342,7 @@ class ContactStorageTest {
             ContactFields(displayName = "李四-远端", phonesJson = "[\"13800002222\"]"),
         )
         assertTrue(updatedClean is ContactUpsertResult.UpdatedClean)
+        assertEquals(2, updatedClean.contact.version)
         assertFalse(h.contactSafety.isPairedStrongTag(c1.id, "/ab/1/u1.vcf", "\"e1\""))
         assertTrue(h.contactSafety.isPairedStrongTag(c1.id, "/ab/1/u1.vcf", "\"e2\"", "fp-2"))
 
@@ -352,7 +353,7 @@ class ContactStorageTest {
 
         // 本地编辑 → version 递增，写入 CONFIRMED 基线
         val edited = h.contacts.updateLocal(c1.id, "local-v3", ContactFields(displayName = "李四-本地"))
-        assertEquals(2, edited.version)
+        assertEquals(3, edited.version)
         assertEquals(ResourceSyncStatus.MODIFIED_LOCAL, edited.syncStatus)
         assertEquals(1, h.contactSafety.listRecreateBaselines(c1.id).count { it.isConfirmed })
 
@@ -586,5 +587,36 @@ class ContactStorageTest {
 
         val dueLater = h.outbox.listDue(h.now + 5_000L)
         assertEquals(listOf(c2.id, c3.id, c1.id), dueLater.map { it.contactId })
+    }
+
+    @Test
+    fun contactRepository_updateLocalRejectsStaleExpectedVersion() {
+        val h = Harness()
+        val inserted = (h.contacts.upsertFromRemote(
+            "ab-1", "u-ver", "/ab/1/u-ver.vcf", "\"e1\"", "FN:旧\r\nPHOTO:old", "fp-1",
+            ContactFields(displayName = "旧"),
+        ) as ContactUpsertResult.Inserted).contact
+        assertEquals(1, inserted.version)
+
+        // 模拟编辑期间同步写入新版本（version 递增为 2）
+        val synced = h.contacts.upsertFromRemote(
+            "ab-1", "u-ver", "/ab/1/u-ver.vcf", "\"e2\"", "FN:新\r\nPHOTO:new", "fp-2",
+            ContactFields(displayName = "新"),
+        ) as ContactUpsertResult.UpdatedClean
+        assertEquals(2, synced.contact.version)
+
+        var thrown: IllegalStateException? = null
+        try {
+            h.contacts.updateLocal(
+                id = inserted.id,
+                vcardData = "FN:用户改\r\nPHOTO:old",
+                fields = ContactFields(displayName = "用户改"),
+                expectedVersion = inserted.version,
+            )
+        } catch (e: IllegalStateException) {
+            thrown = e
+        }
+        assertNotNull("过期 expectedVersion 必须被拒绝，防止覆盖并发同步的 PHOTO/X-*", thrown)
+        assertEquals("FN:新\r\nPHOTO:new", h.contacts.get(inserted.id)!!.vcardData)
     }
 }

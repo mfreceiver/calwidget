@@ -54,7 +54,7 @@ fun SettingsHomeScreen(
             SettingsNavRow(
                 icon = Icons.Filled.Sync,
                 title = "同步",
-                supporting = if (state.syncHadProblems) "上次同步存在问题" else "上次同步状态与冲突处理",
+                supporting = if (state.syncHadProblems) "上次同步存在问题" else "同步类别、系统接管与冲突处理",
                 supportingColor = if (state.syncHadProblems) MaterialTheme.colorScheme.error else Color.Unspecified,
                 onClick = onOpenSync,
             )

@@ -23,19 +23,25 @@ import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import androidx.navigation.compose.rememberNavController
 import cn.vectory.calwidget.core.model.AppSettings
 import cn.vectory.calwidget.core.model.ThemeMode
+import cn.vectory.calwidget.data.credential.CredentialStore
 import cn.vectory.calwidget.data.settings.SettingsRepository
 import cn.vectory.calwidget.di.AppGraph
+import cn.vectory.calwidget.syncadapter.SyncToggleCoordinator
 import cn.vectory.calwidget.ui.editor.DraftHandoff
-import cn.vectory.calwidget.ui.navigation.CalWidgetNavHost
+import cn.vectory.calwidget.ui.navigation.CalWidgetSuiteRoot
 import cn.vectory.calwidget.ui.navigation.DeepLink
 import cn.vectory.calwidget.ui.navigation.Routes
 import cn.vectory.calwidget.ui.navigation.navigateWithHandoff
 import cn.vectory.calwidget.ui.theme.CalWidgetTheme
 import cn.vectory.calwidget.widget.WidgetUpdater
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 /**
@@ -50,6 +56,11 @@ class MainActivity : AppCompatActivity() {
 
     @Inject
     lateinit var settingsRepository: SettingsRepository
+
+    @Inject
+    lateinit var credentialStore: CredentialStore
+
+    private val syncToggleCoordinator by lazy { SyncToggleCoordinator(applicationContext) }
 
     /** 待处理的外部路由；由 Compose 侧消费后清空。 */
     private var pendingRequest by mutableStateOf<NavigationRequest?>(null)
@@ -117,8 +128,36 @@ class MainActivity : AppCompatActivity() {
 
             CalWidgetTheme(darkTheme = darkTheme, dynamicColor = settings.dynamicColor) {
                 Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-                    CalWidgetNavHost(navController = navController)
+                    CalWidgetSuiteRoot(
+                        navController = navController,
+                        settings = settings,
+                        isAccountConfigured = { withContext(Dispatchers.IO) { credentialStore.isAvailable } },
+                        onUpdateSuiteSettings = ::updateSuiteSettings,
+                    )
                 }
+            }
+        }
+    }
+
+    private fun updateSuiteSettings(transform: (AppSettings) -> AppSettings) {
+        lifecycleScope.launch {
+            settingsRepository.update(transform)
+            val updated = settingsRepository.current()
+            withContext(Dispatchers.IO) {
+                val accountName = credentialStore.get()?.username?.takeIf { it.isNotBlank() }
+                if (accountName != null && updated.contactsServerSyncEnabled) {
+                    if (updated.contactsSystemSyncEnabled) {
+                        syncToggleCoordinator.ensureAccount(accountName)
+                        syncToggleCoordinator.setContactsSystemSyncEnabled(accountName, true)
+                    } else {
+                        syncToggleCoordinator.setContactsSystemSyncEnabled(accountName, false)
+                    }
+                }
+                syncToggleCoordinator.refresh(
+                    serverSyncEnabled = updated.contactsServerSyncEnabled,
+                    systemSyncRequested = updated.contactsSystemSyncEnabled,
+                    expectedAccountName = accountName,
+                )
             }
         }
     }
@@ -128,6 +167,15 @@ class MainActivity : AppCompatActivity() {
         // 打开应用即刷新挂件（REQUIREMENTS §5：打开应用时立即刷新）
         WidgetUpdater.update(this)
         AppGraph.setForeground(true)
+        lifecycleScope.launch(Dispatchers.IO) {
+            val current = settingsRepository.current()
+            val accountName = credentialStore.get()?.username?.takeIf { it.isNotBlank() }
+            syncToggleCoordinator.refresh(
+                serverSyncEnabled = current.contactsServerSyncEnabled,
+                systemSyncRequested = current.contactsSystemSyncEnabled,
+                expectedAccountName = accountName,
+            )
+        }
     }
 
     override fun onPause() {

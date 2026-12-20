@@ -357,16 +357,13 @@ class AlarmIdentityCodecTest {
     }
 
     @Test
-    fun `planTodos S2 不产生待办 snooze`() {
+    fun `planTodos S4 起允许传入 emitSnoozes`() {
         val input = listOf(candidate(todoId = "a"), candidate(todoId = "b"))
         val planned = ReminderPlanner.planTodos(now, input, { true }, { false })
         assertEquals(listOf("a", "b"), planned.map { it.todoId })
         assertEquals(planned, ReminderPlanner.planTodos(now, input, { true }, { false }, emitSnoozes = false))
+        assertEquals(planned, ReminderPlanner.planTodos(now, input, { true }, { false }, emitSnoozes = true))
         assertTrue(planned.all { it.firedKey.startsWith("tf1.") })
-        // 缺省路径不抛异常；S4 放行前请求生成 snooze 直接拒绝，绝不静默产生
-        assertThrows(IllegalArgumentException::class.java) {
-            ReminderPlanner.planTodos(now, input, { true }, { false }, emitSnoozes = true)
-        }
     }
 
     private fun assertNotEqualsTokens(a: String, b: String) {

@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.outlined.Contacts
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.LockOpen
@@ -113,20 +114,53 @@ fun CalendarManagementScreen(
                 SettingsButtonRow { Button(onClick = onOpenAccount) { Text("前往账户设置") } }
             }
         }
-        if (state.loaded && state.hasAccount && state.calendars.isEmpty()) {
+        if (state.loaded && state.hasAccount && state.calendars.isEmpty() && state.addressBooks.isEmpty()) {
             SettingsCardGroup(contentPadding = PaddingValues(vertical = 8.dp)) {
-                SettingsHint("尚未发现日历，点击右上角刷新按钮重新发现。")
+                SettingsHint("尚未发现集合，点击右上角刷新按钮重新发现。")
             }
         }
-        if (state.calendars.isNotEmpty()) {
+        val calendarCollections = state.calendars.filter { it.eventsEnabled && !it.todosEnabled }
+        val todoCollections = state.calendars.filter { it.todosEnabled && !it.eventsEnabled }
+        val mixedCollections = state.calendars.filter { it.eventsEnabled && it.todosEnabled }
+        val disabledCollections = state.calendars.filter { !it.eventsEnabled && !it.todosEnabled }
+
+        CollectionGroupSection(
+            title = "日历集合",
+            items = calendarCollections,
+            onVisible = viewModel::setVisible,
+            onLocalReadonly = viewModel::setLocalReadonly,
+            onPickColor = { paletteFor = it },
+        )
+        CollectionGroupSection(
+            title = "待办清单",
+            items = todoCollections,
+            onVisible = viewModel::setVisible,
+            onLocalReadonly = viewModel::setLocalReadonly,
+            onPickColor = { paletteFor = it },
+        )
+        CollectionGroupSection(
+            title = "混合集合",
+            items = mixedCollections,
+            onVisible = viewModel::setVisible,
+            onLocalReadonly = viewModel::setLocalReadonly,
+            onPickColor = { paletteFor = it },
+        )
+        CollectionGroupSection(
+            title = "未启用集合",
+            items = disabledCollections,
+            onVisible = viewModel::setVisible,
+            onLocalReadonly = viewModel::setLocalReadonly,
+            onPickColor = { paletteFor = it },
+        )
+
+        if (state.addressBooks.isNotEmpty()) {
             SettingsCardGroup {
-                state.calendars.forEachIndexed { index, calendar ->
+                SettingsSectionHeader("通讯录集合")
+                state.addressBooks.forEachIndexed { index, book ->
                     if (index > 0) SettingsDivider(Modifier.padding(start = 68.dp, end = 16.dp))
-                    CalendarRow(
-                        calendar = calendar,
-                        onVisible = { viewModel.setVisible(calendar.id, it) },
-                        onLocalReadonly = { viewModel.setLocalReadonly(calendar.id, it) },
-                        onPickColor = { paletteFor = calendar.id },
+                    AddressBookRow(
+                        book = book,
+                        onLocalReadonly = { viewModel.setAddressBookLocalReadonly(book.id, it) },
                     )
                 }
             }
@@ -148,6 +182,102 @@ fun CalendarManagementScreen(
             },
             onDismiss = { paletteFor = null },
         )
+    }
+}
+
+/** 分组展示日历 / 待办 / 混合 / 未启用集合。 */
+@Composable
+private fun CollectionGroupSection(
+    title: String,
+    items: List<CalendarItem>,
+    onVisible: (String, Boolean) -> Unit,
+    onLocalReadonly: (String, Boolean) -> Unit,
+    onPickColor: (String) -> Unit,
+) {
+    if (items.isEmpty()) return
+    SettingsCardGroup {
+        SettingsSectionHeader(title)
+        items.forEachIndexed { index, calendar ->
+            if (index > 0) SettingsDivider(Modifier.padding(start = 68.dp, end = 16.dp))
+            CalendarRow(
+                calendar = calendar,
+                onVisible = { onVisible(calendar.id, it) },
+                onLocalReadonly = { onLocalReadonly(calendar.id, it) },
+                onPickColor = { onPickColor(calendar.id) },
+            )
+        }
+    }
+}
+
+/** 通讯录集合单行条目：展示名称、远端集合名/只读标记与本地只读切换。 */
+@Composable
+private fun AddressBookRow(
+    book: AddressBookItem,
+    onLocalReadonly: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 60.dp)
+            .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(42.dp)
+                .clip(CircleShape)
+                .background(MaterialTheme.colorScheme.secondaryContainer),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.Contacts,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                modifier = Modifier.size(20.dp),
+            )
+        }
+        Column(modifier = Modifier.weight(1f).padding(horizontal = 12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = book.displayName,
+                    style = MaterialTheme.typography.bodyLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (book.isReadonly) {
+                    TagBadge(if (book.remoteReadonly) "远端只读" else "只读")
+                }
+            }
+            book.remoteName?.let { remote ->
+                Text(
+                    text = remote,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        IconButton(
+            onClick = { onLocalReadonly(!book.isLocalReadonly) },
+            enabled = !book.remoteReadonly,
+            modifier = Modifier.size(42.dp),
+        ) {
+            Icon(
+                imageVector = if (book.isReadonly) Icons.Outlined.Lock else Icons.Outlined.LockOpen,
+                contentDescription = when {
+                    book.remoteReadonly -> "远端只读"
+                    book.isLocalReadonly -> "取消只读"
+                    else -> "设为只读"
+                },
+                tint = when {
+                    book.remoteReadonly -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+                    book.isLocalReadonly -> MaterialTheme.colorScheme.primary
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
+                },
+            )
+        }
     }
 }
 

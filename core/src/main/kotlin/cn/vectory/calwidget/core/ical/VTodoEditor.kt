@@ -69,6 +69,8 @@ data class VTodoDraft(
     val rrule: String? = null,
     val reminders: List<VTodoReminder> = emptyList(),
     val preserveOriginalAlarms: Boolean = false,
+    /** 为 `true` 时在 `update(...)` 中逐字保留原有 `DTSTART`、`DUE` 与 `DURATION` 物理行（规避 DST 缺口偏移、秒数截断与浮动/TZID 改写）。 */
+    val preserveOriginalTemporal: Boolean = false,
     val completedAt: Instant? = null,
 ) {
     init {
@@ -364,31 +366,32 @@ class VTodoEditor(
         } else {
             draft.dtStart
         }
-        require(!(draft.duration != null && effectiveDtStart == null)) { "使用 DURATION 必须同时指定 DTSTART" }
-        validateDraftOrder(effectiveDtStart, draft.due, systemZone)
-
         val editor = TodoComponentEditor(ctx.node.bodyLines.toMutableList())
         editor.setTextProp("SUMMARY", draft.summary)
         editor.setOptionalText("DESCRIPTION", draft.description)
-        applyTimeProp(editor, "DTSTART", ctx.parsed.dtStart, effectiveDtStart, ctx.zoneOfTzid, systemZone, TIME_ANCHORS)
-        when {
-            draft.due != null -> {
-                applyTimeProp(editor, "DUE", ctx.parsed.due, draft.due, ctx.zoneOfTzid, systemZone, TIME_ANCHORS)
-                editor.removeProp("DURATION")
-            }
-            draft.duration != null -> {
-                val normalizedDuration = draft.duration.trim().uppercase()
-                val existing = editor.prop("DURATION")
-                if (existing == null) {
-                    editor.insert(IcsContentLine.of("DURATION", normalizedDuration), TIME_ANCHORS)
-                } else if (!existing.value.trim().equals(normalizedDuration, ignoreCase = true)) {
-                    editor.replace(existing, existing.withValue(normalizedDuration))
+        if (!draft.preserveOriginalTemporal) {
+            require(!(draft.duration != null && effectiveDtStart == null)) { "使用 DURATION 必须同时指定 DTSTART" }
+            validateDraftOrder(effectiveDtStart, draft.due, systemZone)
+            applyTimeProp(editor, "DTSTART", ctx.parsed.dtStart, effectiveDtStart, ctx.zoneOfTzid, systemZone, TIME_ANCHORS)
+            when {
+                draft.due != null -> {
+                    applyTimeProp(editor, "DUE", ctx.parsed.due, draft.due, ctx.zoneOfTzid, systemZone, TIME_ANCHORS)
+                    editor.removeProp("DURATION")
                 }
-                editor.removeProp("DUE")
-            }
-            else -> {
-                editor.removeProp("DUE")
-                editor.removeProp("DURATION")
+                draft.duration != null -> {
+                    val normalizedDuration = draft.duration.trim().uppercase()
+                    val existing = editor.prop("DURATION")
+                    if (existing == null) {
+                        editor.insert(IcsContentLine.of("DURATION", normalizedDuration), TIME_ANCHORS)
+                    } else if (!existing.value.trim().equals(normalizedDuration, ignoreCase = true)) {
+                        editor.replace(existing, existing.withValue(normalizedDuration))
+                    }
+                    editor.removeProp("DUE")
+                }
+                else -> {
+                    editor.removeProp("DUE")
+                    editor.removeProp("DURATION")
+                }
             }
         }
         applyOptionalScalar(editor, "STATUS", draft.status?.trim()?.uppercase(), META_ANCHORS)
@@ -399,7 +402,30 @@ class VTodoEditor(
         applyRrule(editor, draft.rrule)
 
         if (!draft.preserveOriginalAlarms) {
-            val derivedDue = deriveDraftDue(effectiveDtStart, draft.due, draft.duration, systemZone)
+            val derivedDue: Pair<LocalDate?, Instant>? = if (draft.preserveOriginalTemporal) {
+                val parsedDue = ctx.parsed.due
+                when {
+                    parsedDue != null && parsedDue.isDateOnly ->
+                        parsedDue.localDate to parsedDue.localDate.atStartOfDay(systemZone).toInstant()
+                    parsedDue != null ->
+                        (resolveOrNull(parsedDue, systemZone, ctx.zoneOfTzid) as? ResolvedDateTime.AtInstant)
+                            ?.let { null to it.instant }
+                    ctx.parsed.dtStart != null && !ctx.parsed.duration.isNullOrBlank() -> {
+                        val idx = index(ics, uid, systemZone)
+                        idx.effectiveDueEpochMs?.let { ms ->
+                            val inst = Instant.ofEpochMilli(ms)
+                            if (idx.dueIsAllDay) {
+                                inst.atZone(systemZone).toLocalDate() to inst
+                            } else {
+                                null to inst
+                            }
+                        }
+                    }
+                    else -> null
+                }
+            } else {
+                deriveDraftDue(effectiveDtStart, draft.due, draft.duration, systemZone)
+            }
             val blocks = if (derivedDue != null) {
                 todoAlarmBlocks(draft.reminders, derivedDue.first, derivedDue.second, systemZone, draft.summary)
             } else {

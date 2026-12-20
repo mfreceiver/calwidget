@@ -183,7 +183,7 @@
       "app/src/main/kotlin/cn/vectory/calwidget/di/AppModule.kt": 2,
       "app/src/main/kotlin/cn/vectory/calwidget/reminder/BootAndTimeReceiver.kt": 1,
       "app/src/main/kotlin/cn/vectory/calwidget/reminder/ReminderReceiver.kt": 1,
-      "app/src/main/kotlin/cn/vectory/calwidget/reminder/ReminderScheduler.kt": 7,
+      "app/src/main/kotlin/cn/vectory/calwidget/reminder/ReminderScheduler.kt": 5,
       "app/src/main/kotlin/cn/vectory/calwidget/ui/calendar/CalendarViewModel.kt": 2,
       "app/src/main/kotlin/cn/vectory/calwidget/ui/detail/EventDetailViewModel.kt": 3,
       "app/src/main/kotlin/cn/vectory/calwidget/ui/editor/FullEditorViewModel.kt": 4,

@@ -119,8 +119,8 @@ object ReminderPlanner {
      * 隔离或已删除、日历不可见、`triggerAt` 带纳秒 / 超出窗口 / 早于宽限起点、以及 `tf1.` 投递键已被 [wasFired] 记录的项；
      * 输出按 `(triggerAt, AlarmIdCodec.encodeIdentity(identity))` 确定性排序。
      *
-     * [emitSnoozes] 缺省为 `false`：S2 刻意**不**生成待办 snooze（直至 S4 完成 `ReminderDelivery` / `ReminderReceiver` /
-     * `ReminderScheduler` 全链投递改造后才放行）。缺省路径绝不因此抛异常，仅不产生 snooze 条目；S2 阶段传入 `true` 直接拒绝。
+     * [emitSnoozes] 保留为兼容参数（默认 `false`）；自 S4 起待办 snooze 已全链放行（`ReminderDelivery` /
+     * `ReminderReceiver` / `ReminderScheduler`），传入 `true` 与 `false` 均返回相同的已计划待办提醒。
      */
     fun planTodos(
         now: Instant,
@@ -130,7 +130,6 @@ object ReminderPlanner {
         windowDays: Long = WINDOW_DAYS,
         emitSnoozes: Boolean = false,
     ): List<PlannedTodoAlarm> {
-        require(!emitSnoozes) { "待办 snooze 自 S4 起放行，S2 禁止生成" }
         val windowEnd = now.plus(Duration.ofDays(windowDays))
         val graceStart = now.minus(LATE_GRACE)
         val out = ArrayList<PlannedTodoAlarm>()

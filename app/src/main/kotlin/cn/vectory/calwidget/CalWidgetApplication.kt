@@ -3,6 +3,7 @@ package cn.vectory.calwidget
 import android.app.Application
 import cn.vectory.calwidget.core.caldav.CalDavClient
 import cn.vectory.calwidget.core.caldav.CalDavCredentials
+import cn.vectory.calwidget.core.ical.VTodoEditor
 import cn.vectory.calwidget.core.model.Account
 import cn.vectory.calwidget.core.storage.AccountRepository
 import cn.vectory.calwidget.core.storage.AddressBookRepository
@@ -17,12 +18,14 @@ import cn.vectory.calwidget.core.storage.SnoozeRepository
 import cn.vectory.calwidget.core.storage.OutboxRepository
 import cn.vectory.calwidget.core.storage.SqlDatabase
 import cn.vectory.calwidget.core.storage.SystemContactLinkRepository
+import cn.vectory.calwidget.core.storage.TodoRepository
 import cn.vectory.calwidget.core.sync.ContactSyncEngine
 import cn.vectory.calwidget.core.sync.SyncCoordinator
 import cn.vectory.calwidget.data.credential.CredentialStore
 import cn.vectory.calwidget.data.settings.SettingsRepository
 import cn.vectory.calwidget.data.sync.SyncScheduler
 import cn.vectory.calwidget.di.AppGraph
+import cn.vectory.calwidget.di.SuiteMutationDispatcher
 import cn.vectory.calwidget.reminder.ReminderScheduler
 import cn.vectory.calwidget.syncadapter.AndroidContactsProviderStore
 import cn.vectory.calwidget.syncadapter.ContactsAccountReconciler
@@ -54,6 +57,7 @@ class CalWidgetApplication : Application() {
     @Inject lateinit var outbox: OutboxRepository
     @Inject lateinit var calDavClient: CalDavClient
     @Inject lateinit var db: SqlDatabase
+    @Inject lateinit var mutationDispatcher: SuiteMutationDispatcher
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private lateinit var syncToggleCoordinator: SyncToggleCoordinator
@@ -61,7 +65,10 @@ class CalWidgetApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        AppGraph.install(this, credentialStore, settingsRepository, syncCoordinator, events, series, snoozes, fired, calendars, outbox, calDavClient)
+        AppGraph.install(
+            this, credentialStore, settingsRepository, syncCoordinator, events, series, snoozes, fired, calendars, outbox, calDavClient,
+            todos = TodoRepository(db), todoEditor = VTodoEditor(),
+        )
         syncToggleCoordinator = SyncToggleCoordinator(this)
         reconcileContactsSystemAccount()
         syncStatusObserverHandle = syncToggleCoordinator.registerObserver {
@@ -70,10 +77,12 @@ class CalWidgetApplication : Application() {
         installContactsSyncRunner()
         SyncScheduler.ensurePeriodic(this)
         // 本地数据变化后的统一回传入口：挂件重绘 + 提醒链重算 + 定时重绘
-        AppGraph.widgetRerender = {
+        val rerender: () -> Unit = {
             WidgetUpdater.update(this)
             ReminderScheduler.rescheduleAll(this)
         }
+        AppGraph.widgetRerender = rerender
+        mutationDispatcher.onMutated = rerender
         ReminderScheduler.rescheduleAll(this)
     }
 

@@ -16,12 +16,14 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import cn.vectory.calwidget.core.caldav.CalDavClient
+import cn.vectory.calwidget.core.ical.VTodoEditor
 import cn.vectory.calwidget.core.storage.CalendarRepository
 import cn.vectory.calwidget.core.storage.EventRepository
 import cn.vectory.calwidget.core.storage.FiredReminderRepository
 import cn.vectory.calwidget.core.storage.SeriesRepository
 import cn.vectory.calwidget.core.storage.SnoozeRepository
 import cn.vectory.calwidget.core.storage.OutboxRepository
+import cn.vectory.calwidget.core.storage.TodoRepository
 import cn.vectory.calwidget.core.sync.SyncCoordinator
 import cn.vectory.calwidget.core.sync.SyncReport
 import cn.vectory.calwidget.data.credential.CredentialStore
@@ -50,6 +52,37 @@ object AppGraph {
     lateinit var calendars: CalendarRepository; private set
     lateinit var outbox: OutboxRepository; private set
     lateinit var calDavClient: CalDavClient; private set
+    lateinit var todos: TodoRepository; private set
+    lateinit var todoEditor: VTodoEditor; private set
+
+    fun installTodos(todos: TodoRepository, todoEditor: VTodoEditor) {
+        this.todos = todos
+        this.todoEditor = todoEditor
+    }
+
+    internal data class ReminderDeps(
+        val series: SeriesRepository,
+        val snoozes: SnoozeRepository,
+        val fired: FiredReminderRepository,
+        val calendars: CalendarRepository,
+        val todos: TodoRepository?,
+        val todoEditor: VTodoEditor?,
+    )
+
+    internal fun reminderDeps(): ReminderDeps = ReminderDeps(
+        series = series,
+        snoozes = snoozes,
+        fired = fired,
+        calendars = calendars,
+        todos = if (::todos.isInitialized) todos else null,
+        todoEditor = if (::todoEditor.isInitialized) todoEditor else null,
+    )
+
+    internal fun noticeOwnerCalendarId(eventId: String?, todoId: String?): String? = when {
+        todoId != null -> if (::todos.isInitialized) todos.get(todoId)?.calendarId else null
+        eventId != null -> events.get(eventId)?.calendarId
+        else -> null
+    }
 
     private val _clockChanges = MutableStateFlow(0L)
     val clockChanges = _clockChanges.asStateFlow()
@@ -73,6 +106,8 @@ object AppGraph {
         calendars: CalendarRepository,
         outbox: OutboxRepository,
         calDavClient: CalDavClient,
+        todos: TodoRepository? = null,
+        todoEditor: VTodoEditor? = null,
     ) {
         this.credentialStore = credentialStore
         this.settingsRepository = settingsRepository
@@ -84,6 +119,9 @@ object AppGraph {
         this.calendars = calendars
         this.outbox = outbox
         this.calDavClient = calDavClient
+        if (todos != null && todoEditor != null) {
+            installTodos(todos, todoEditor)
+        }
         connectivity = context.getSystemService(ConnectivityManager::class.java)
         connectivity.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
             override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
