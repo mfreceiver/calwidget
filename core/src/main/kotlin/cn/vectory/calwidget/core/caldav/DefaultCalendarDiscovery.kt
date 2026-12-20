@@ -8,6 +8,7 @@ import kotlinx.coroutines.CancellationException
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import cn.vectory.calwidget.core.model.CalendarColor
+import org.w3c.dom.Element
 
 private const val WELL_KNOWN_CALDAV_PATH = "/.well-known/caldav"
 
@@ -17,14 +18,52 @@ private const val PRINCIPAL_PROPFIND =
 private const val HOME_SET_PROPFIND =
     """<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><c:calendar-home-set/></d:prop></d:propfind>"""
 
-/** 同时请求 CalDAV 与 Apple 命名空间的颜色、CalendarServer 的 getctag 与 DAV sync-token；缺失的属性由 404 propstat 表达。 */
+/**
+ * 同时请求 CalDAV 与 Apple 命名空间的颜色、CalendarServer 的 getctag 与 DAV sync-token、以及 CalDAV 的
+ * `supported-calendar-component-set`（RFC 4791 §5.2.3，声明日历集合支持 VEVENT / VTODO）；缺失的属性由 404 propstat 表达。
+ */
 private const val CALENDAR_PROPS_PROPFIND =
-    """<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:cs="http://calendarserver.org/ns/" xmlns:ical="http://apple.com/ns/ical/"><d:prop><d:displayname/><d:resourcetype/><d:current-user-privilege-set/><c:calendar-color/><ical:calendar-color/><cs:getctag/><d:sync-token/></d:prop></d:propfind>"""
+    """<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:cs="http://calendarserver.org/ns/" xmlns:ical="http://apple.com/ns/ical/"><d:prop><d:displayname/><d:resourcetype/><d:current-user-privilege-set/><c:calendar-color/><ical:calendar-color/><cs:getctag/><d:sync-token/><c:supported-calendar-component-set/></d:prop></d:propfind>"""
 
 /** 出现任一即视为远端可写的权限 local name。 */
 private val WRITABLE_PRIVILEGES = listOf("write", "write-content", "all")
 /** 把远端 `calendar-color` 归一化为大写 `#RRGGBB`（规则见 [CalendarColor.fromCalDav]，那是唯一来源）。 */
 fun normalizeCalendarColor(raw: String?): String? = CalendarColor.fromCalDav(raw)
+
+/**
+ * 解析 `supported-calendar-component-set`（RFC 4791 §5.2.3）：只看属性元素的**直接** `comp` 子元素
+ * （CalDAV 命名空间；前缀未声明时 [DavXml] 退化为非命名空间解析，命名空间为空，此时按 local name 匹配），
+ * `name` 属性转大写。
+ * 属性缺失、没有任何 `comp`、或声明的组件里不含 `VEVENT` / `VTODO`（如只有 `VJOURNAL`）一律为 [RemoteCalendarComponents.UNKNOWN]：
+ * 服务器没有显式声明就不能默认按 VEVENT 处理。
+ */
+internal fun parseDeclaredComponents(prop: DavProp?): RemoteCalendarComponents {
+    if (prop == null) return RemoteCalendarComponents.UNKNOWN
+    if (!prop.namespace.isNullOrEmpty() && prop.namespace != DavXml.NS_CALDAV) return RemoteCalendarComponents.UNKNOWN
+    val declared = HashSet<String>()
+    val children = prop.element.childNodes
+    for (i in 0 until children.length) {
+        val child = children.item(i) as? Element ?: continue
+        if (!child.isCalDavComp()) continue
+        child.getAttribute("name").trim().uppercase().takeIf { it.isNotEmpty() }?.let(declared::add)
+    }
+    val events = "VEVENT" in declared
+    val todos = "VTODO" in declared
+    return when {
+        events && todos -> RemoteCalendarComponents.BOTH
+        events -> RemoteCalendarComponents.VEVENT
+        todos -> RemoteCalendarComponents.VTODO
+        else -> RemoteCalendarComponents.UNKNOWN
+    }
+}
+
+/** 是否为 CalDAV 命名空间的 `comp`（local name 大小写不敏感；命名空间为空视为未声明前缀的非命名空间解析结果）。 */
+private fun Element.isCalDavComp(): Boolean {
+    val name = localName ?: nodeName.substringAfter(':', nodeName)
+    if (!name.equals("comp", ignoreCase = true)) return false
+    val namespace = namespaceURI
+    return namespace.isNullOrEmpty() || namespace == DavXml.NS_CALDAV
+}
 
 /** 账户向导与同步引擎共用日历发现链。 */
 class DefaultCalendarDiscovery(
@@ -171,6 +210,7 @@ private class DiscoverySearch(private val client: CalDavClient, private val base
                 normalizeCalendarColor(element.prop("calendar-color")?.text()),
                 element.prop("getctag")?.text(), element.prop("sync-token")?.text(),
                 permission == RemoteCalendarPermission.WRITABLE, permission,
+                parseDeclaredComponents(element.prop("supported-calendar-component-set")),
             )
         }.distinctBy { it.href }
     }

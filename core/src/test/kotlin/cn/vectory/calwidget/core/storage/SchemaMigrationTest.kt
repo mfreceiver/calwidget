@@ -22,6 +22,16 @@ class SchemaMigrationTest {
         "idx_put_attempts_event",
         "sync_tag_pairs",
         "sync_move_cohorts",
+        // v7 套件化演进对象（§13.3）
+        "collection_resource_index",
+        "todos", "uniq_todos_cal_href", "idx_todos_cal_status_due", "idx_todos_parent_uid",
+        "todo_outbox", "todo_put_attempts", "idx_todo_put_attempts",
+        "todo_tag_pairs", "todo_recreate_baselines", "todo_shared_paths", "todo_recurrence_ops",
+        "addressbooks",
+        "contacts", "uniq_contacts_ab_href", "idx_contacts_ab_name",
+        "contact_outbox", "contact_put_attempts", "idx_contact_put_attempts",
+        "contact_tag_pairs", "contact_recreate_baselines", "contact_shared_paths",
+        "system_contact_links", "contact_pending_system_ops",
     )
 
     private fun objects(db: SqlDatabase): Set<String> =
@@ -490,13 +500,26 @@ class SchemaMigrationTest {
 
     private fun seedV1(db: SqlDatabase) {
         SchemaMigrator.migrate(db, Schema.MIGRATIONS.take(1))
-        AccountRepository(db).upsert(account())
-        CalendarRepository(db).upsert(calendar(CAL_A, URL_A))
+        val acc = account()
+        val cal = calendar(CAL_A, URL_A)
         val plain = "BEGIN:VEVENT\r\nUID:main\r\nDTSTART:20260105T090000\r\nSUMMARY:RDATE: text\r\nEND:VEVENT\r\n"
         val detached = "BEGIN:VEVENT\r\nUID:main\r\nRECURRENCE-ID:20260105T090000\r\nDTSTART:20260106T100000\r\nEND:VEVENT\r\n"
         val folded = detached.replace("END:VEVENT", "rDa\r\n\tTe;X-EXAMPLE=\"foo:bar\";VALUE=DATE:20260109\r\nEND:VEVENT")
         fun resource(body: String) = "BEGIN:VCALENDAR\r\n${body}END:VCALENDAR\r\n"
         db.transaction { tx ->
+            // v1 库尚无 v7 列，直接按 v1 DDL 插入账户与日历
+            tx.exec(
+                """INSERT INTO accounts (id, server_url, username, display_name, principal_url, home_set_url, created_at_ms, updated_at_ms)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                acc.id, acc.serverUrl, acc.username, acc.displayName, acc.principalUrl, acc.homeSetUrl, acc.createdAtMs, acc.updatedAtMs,
+            )
+            tx.exec(
+                """INSERT INTO calendars (id, account_id, remote_url, display_name, remote_color, local_color, is_visible, is_local_readonly,
+                        remote_readonly, supports_sync_token, ctag, sync_token, sort_order, updated_at_ms)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                cal.id, cal.accountId, cal.remoteUrl, cal.displayName, cal.remoteColor, cal.localColor, cal.isVisible,
+                cal.isLocalReadonly, cal.remoteReadonly, cal.supportsSyncToken, cal.ctag, cal.syncToken, cal.sortOrder, cal.updatedAtMs,
+            )
             for ((id, ics) in mapOf(
                 "plain" to resource(plain), "folded" to resource(plain + folded), "detached" to resource(detached),
                 "malformed" to "UID:other", "mismatched" to resource(plain.replace("END:VEVENT", "END:VTODO")),

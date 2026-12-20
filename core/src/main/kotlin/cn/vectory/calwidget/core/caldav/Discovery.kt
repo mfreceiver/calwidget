@@ -2,6 +2,14 @@ package cn.vectory.calwidget.core.caldav
 
 enum class RemoteCalendarPermission { WRITABLE, READ_ONLY, UNKNOWN }
 
+/** 远端 `supported-calendar-component-set` 声明的组件能力（缺失或未含 VEVENT/VTODO 时为 [UNKNOWN]）。 */
+enum class RemoteCalendarComponents(val storageKey: String) {
+    UNKNOWN("UNKNOWN"),
+    VEVENT("VEVENT"),
+    VTODO("VTODO"),
+    BOTH("VEVENT,VTODO"),
+}
+
 /** 日历发现结果中的一个远端日历集合。 */
 data class DiscoveredCalendar(
     /** 规范化 origin-relative 路径（如 `/user/cal/work/`）。 */
@@ -14,6 +22,8 @@ data class DiscoveredCalendar(
     /** 远端是否可写（current-user-privilege-set 含 write/write-content）。 */
     val remoteWritable: Boolean,
     val permission: RemoteCalendarPermission = if (remoteWritable) RemoteCalendarPermission.WRITABLE else RemoteCalendarPermission.READ_ONLY,
+    /** 远端 `supported-calendar-component-set` 声明的组件类型；未返回或不含 VEVENT/VTODO 时为 [RemoteCalendarComponents.UNKNOWN]。 */
+    val declaredComponents: RemoteCalendarComponents = RemoteCalendarComponents.UNKNOWN,
 )
 
 data class DiscoveryResult(

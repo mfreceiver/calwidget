@@ -37,7 +37,14 @@ data class AppSettings(
     val weekStart: WeekStart = WeekStart.MONDAY,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val dynamicColor: Boolean = false,
+    val calendarServerSyncEnabled: Boolean = true,
+    val contactsServerSyncEnabled: Boolean = false,
+    val contactsSystemSyncEnabled: Boolean = false,
+    val todosServerSyncEnabled: Boolean = false,
 ) {
+    /** 通讯录写入系统通讯录的前提是先与服务器同步：服务器同步关闭时系统同步开关不得单独生效。 */
+    val effectiveContactsSystemSyncEnabled: Boolean get() = contactsServerSyncEnabled && contactsSystemSyncEnabled
+
     companion object {
         val DEFAULT = AppSettings()
     }

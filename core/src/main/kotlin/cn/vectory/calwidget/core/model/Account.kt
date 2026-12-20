@@ -10,6 +10,7 @@ data class Account(
     val homeSetUrl: String?,
     val createdAtMs: Long,
     val updatedAtMs: Long,
+    val accountGeneration: Int = 1,
 ) {
     companion object {
         const val SINGLE_ACCOUNT_ID = "default"

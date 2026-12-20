@@ -3,6 +3,8 @@ package cn.vectory.calwidget.core.model
 /**
  * 日历集合（远端 CalDAV collection 的本地镜像 + 本地覆盖项）。
  * 颜色字符串统一为 `#AARRGGBB` 或 `#RRGGBB`；[effectiveColor] 依次取有效的本地覆盖、远端色、默认色。
+ * [eventsEnabled] / [todosEnabled] 是用户对某一组件类型的本地同步开关；[eventsInitialized] / [todosInitialized]
+ * 记录该类型是否已完成过一次初始同步。
  */
 data class Calendar(
     val id: String,
@@ -19,12 +21,39 @@ data class Calendar(
     val syncToken: String?,
     val sortOrder: Int,
     val updatedAtMs: Long,
+    val declaredComponents: DeclaredComponents = DeclaredComponents.UNKNOWN,
+    val eventsEnabled: Boolean = true,
+    val todosEnabled: Boolean = false,
+    val eventsInitialized: Boolean = false,
+    val todosInitialized: Boolean = false,
+    val channelRevision: Long = 0L,
 ) {
+    /**
+     * 远端日历集合通过 `supported-calendar-component-set`（RFC 4791 §5.2.3）声明的组件类型。
+     * [UNKNOWN] 表示服务器未返回该属性、或声明中不含 `VEVENT` / `VTODO`：没有显式声明就不能默认按 VEVENT 处理。
+     */
+    enum class DeclaredComponents(val storageKey: String) {
+        UNKNOWN("UNKNOWN"),
+        VEVENT("VEVENT"),
+        VTODO("VTODO"),
+        BOTH("VEVENT,VTODO");
+
+        companion object {
+            fun fromStorageKey(key: String?): DeclaredComponents =
+                entries.firstOrNull { it.storageKey == key } ?: UNKNOWN
+        }
+    }
     /** 只读：本地标记只读，或远端不支持写。 */
     val isReadonly: Boolean get() = isLocalReadonly || remoteReadonly
 
     /** 可编辑：可见且非只读（快捷创建/完整编辑的候选日历判定）。 */
     val isEditable: Boolean get() = isVisible && !isReadonly
+
+    /** 事件可编辑：可编辑且事件同步已开启。 */
+    val isEventEditable: Boolean get() = isEditable && eventsEnabled
+
+    /** 待办可编辑：可编辑且待办同步已开启（默认关闭，所以默认不可写待办）。 */
+    val isTodoEditable: Boolean get() = isEditable && todosEnabled
 
     val effectiveColor: String get() = CalendarColor.effectiveHex(localColor, remoteColor)
 

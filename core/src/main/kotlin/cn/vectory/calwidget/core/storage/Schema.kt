@@ -1,5 +1,9 @@
 package cn.vectory.calwidget.core.storage
 
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.CodingErrorAction
+
 /**
  * 一次 `user_version` 迁移：[apply] 在独立事务内执行，成功后同一事务写入 `PRAGMA user_version = [to]`
  * （`PRAGMA user_version` 的写入是事务性的，崩溃时 DDL 与版本号一起回滚）。
@@ -12,7 +16,7 @@ class Migration(val from: Int, val to: Int, val apply: (SqlTx) -> Unit)
  * 生产端 `AndroidSqlDatabase` 与测试端 `JdbcSqlDatabase` 共用同一份 DDL 与迁移链，禁止在 app 模块另写 SQL 建表。
  */
 object Schema {
-    const val VERSION = 6
+    const val VERSION = 7
 
     /** v1 全部 DDL（docs/DESIGN.md §4.1 逐字拷贝；执行时按 `;` 拆成单条语句，因为 SQLite 的 exec 一次只跑一条）。 */
     val V1_DDL: String = """
@@ -217,7 +221,13 @@ object Schema {
             tx.addColumnIfMissing("sync_recreate_baselines", "kind", "kind TEXT NOT NULL DEFAULT 'LEGACY'")
             // v6 修订（未发布，直接并入同一条迁移）：标签配对与源删除阶段。已停留在 v6 的库由 [SchemaMigrator] 在迁移链之后
             // 调用 [ensureStructure] 补齐同样的结构（幂等）。
-            ensureStructure(tx)
+            ensureV6Structure(tx)
+        },
+        Migration(6, 7) { tx ->
+            // 先兜底补齐旧 v6 开发库可能缺失的附加表/列，再一次性创建全部 v7 DDL，最后做存量回填。
+            ensureV6Structure(tx)
+            ensureV7Structure(tx)
+            backfillV6ToV7(tx)
         },
     )
 
@@ -240,7 +250,13 @@ object Schema {
      *   已先完成自己清理（源已删、outbox 已清）的成员仍留在其余成员的复核集合里。不设指向 `events` 的外键——
      *   成员行被拉取对账删掉时记录必须保留，才能对其余成员触发整组冻结。
      */
+    /** 幂等补齐当前版本（v6 兜底 + v7 全量）追加的表、列与索引。 */
     internal fun ensureStructure(tx: SqlTx) {
+        ensureV6Structure(tx)
+        ensureV7Structure(tx)
+    }
+
+    private fun ensureV6Structure(tx: SqlTx) {
         tx.exec(
             """CREATE TABLE IF NOT EXISTS sync_tag_pairs (
                 event_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
@@ -271,6 +287,427 @@ object Schema {
         tx.addColumnIfMissing("sync_tag_pairs", "content_fp", "content_fp TEXT NOT NULL DEFAULT ''")
         tx.addColumnIfMissing("sync_tag_pairs", "source", "source TEXT NOT NULL DEFAULT ''")
         tx.addColumnIfMissing("sync_tag_pairs", "generation", "generation INTEGER NOT NULL DEFAULT 0")
+    }
+
+    /**
+     * v7 全量 DDL（docs/DESIGN.md §13.3，幂等）：覆盖账户代次、集合能力/通道开关/初始化状态、
+     * 混合集合资源类型索引、待办与恢复表、`todo_recurrence_ops`（无外键级联）、通讯录与联系人及恢复表、
+     * 系统联系人基线表与跨库待确认操作表。
+     */
+    private fun ensureV7Structure(tx: SqlTx) {
+        // 0. 账户代次
+        tx.addColumnIfMissing("accounts", "account_generation", "account_generation INTEGER NOT NULL DEFAULT 1")
+
+        // 1. 集合能力、启用开关与各通道初始化状态
+        tx.addColumnIfMissing("calendars", "declared_components", "declared_components TEXT NOT NULL DEFAULT 'UNKNOWN'")
+        tx.addColumnIfMissing("calendars", "events_enabled", "events_enabled INTEGER NOT NULL DEFAULT 1")
+        tx.addColumnIfMissing("calendars", "todos_enabled", "todos_enabled INTEGER NOT NULL DEFAULT 0")
+        tx.addColumnIfMissing("calendars", "events_initialized", "events_initialized INTEGER NOT NULL DEFAULT 0")
+        tx.addColumnIfMissing("calendars", "todos_initialized", "todos_initialized INTEGER NOT NULL DEFAULT 0")
+        tx.addColumnIfMissing("calendars", "channel_revision", "channel_revision INTEGER NOT NULL DEFAULT 0")
+
+        // 2. 混合集合统一资源类型索引
+        tx.exec(
+            """CREATE TABLE IF NOT EXISTS collection_resource_index (
+                calendar_id TEXT NOT NULL REFERENCES calendars(id) ON DELETE CASCADE,
+                remote_href TEXT NOT NULL,
+                component_kind TEXT NOT NULL,
+                etag TEXT,
+                updated_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (calendar_id, remote_href)
+            )""",
+        )
+
+        // 3. 待办表（uid 可空供缺 UID 异常资源隔离）
+        tx.exec(
+            """CREATE TABLE IF NOT EXISTS todos (
+                id TEXT PRIMARY KEY,
+                calendar_id TEXT NOT NULL REFERENCES calendars(id) ON DELETE CASCADE,
+                uid TEXT,
+                remote_href TEXT,
+                etag TEXT,
+                version INTEGER NOT NULL DEFAULT 1,
+                icalendar_data TEXT NOT NULL,
+                summary TEXT NOT NULL DEFAULT '',
+                description TEXT,
+                status TEXT NOT NULL DEFAULT 'NEEDS-ACTION',
+                percent_complete INTEGER,
+                priority INTEGER NOT NULL DEFAULT 0,
+                dtstart_is_all_day INTEGER NOT NULL DEFAULT 0,
+                dtstart_epoch_ms INTEGER,
+                dtstart_date TEXT,
+                duration_spec TEXT,
+                due_is_all_day INTEGER NOT NULL DEFAULT 0,
+                due_epoch_ms INTEGER,
+                due_date TEXT,
+                effective_due_epoch_ms INTEGER,
+                timezone_id TEXT,
+                is_floating INTEGER NOT NULL DEFAULT 0,
+                completed_at_ms INTEGER,
+                parent_uid TEXT,
+                rrule TEXT,
+                reminder_minutes INTEGER,
+                quarantine_reason TEXT,
+                sync_status TEXT NOT NULL DEFAULT 'CLEAN',
+                conflict_remote_ics TEXT,
+                conflict_remote_etag TEXT,
+                conflict_remote_href TEXT,
+                conflict_remote_deleted INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                deleted_at_ms INTEGER,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            )""",
+        )
+        tx.exec("CREATE UNIQUE INDEX IF NOT EXISTS uniq_todos_cal_href ON todos(calendar_id, remote_href) WHERE remote_href IS NOT NULL")
+        tx.exec("CREATE INDEX IF NOT EXISTS idx_todos_cal_status_due ON todos(calendar_id, status, effective_due_epoch_ms)")
+        tx.exec("CREATE INDEX IF NOT EXISTS idx_todos_parent_uid ON todos(calendar_id, parent_uid) WHERE parent_uid IS NOT NULL")
+
+        // 4. 待办 Outbox 与等价恢复不变量表（todo_tag_pairs 只存 content_fp 指纹不存全文）
+        tx.exec(
+            """CREATE TABLE IF NOT EXISTS todo_outbox (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                todo_id TEXT NOT NULL UNIQUE REFERENCES todos(id) ON DELETE CASCADE,
+                generation INTEGER NOT NULL DEFAULT 1,
+                op_kind TEXT NOT NULL,
+                target_calendar_id TEXT NOT NULL,
+                target_href TEXT,
+                old_calendar_id TEXT,
+                old_remote_href TEXT,
+                old_etag TEXT,
+                confirmed_target_href TEXT,
+                confirmed_target_ics TEXT,
+                confirmed_target_etag TEXT,
+                source_deleted INTEGER NOT NULL DEFAULT 0,
+                source_delete_etag TEXT,
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                next_attempt_at_ms INTEGER,
+                created_at_ms INTEGER NOT NULL
+            )""",
+        )
+        tx.exec(
+            """CREATE TABLE IF NOT EXISTS todo_put_attempts (
+                attempt_no INTEGER PRIMARY KEY AUTOINCREMENT,
+                todo_id TEXT NOT NULL REFERENCES todos(id) ON DELETE CASCADE,
+                generation INTEGER NOT NULL,
+                op_kind TEXT NOT NULL,
+                calendar_id TEXT NOT NULL,
+                href TEXT NOT NULL,
+                icalendar_data TEXT NOT NULL,
+                entity_version INTEGER NOT NULL,
+                cond_kind TEXT NOT NULL,
+                cond_etag TEXT,
+                result TEXT NOT NULL,
+                direct_etag TEXT,
+                created_at_ms INTEGER NOT NULL
+            )""",
+        )
+        tx.exec("CREATE INDEX IF NOT EXISTS idx_todo_put_attempts ON todo_put_attempts(todo_id, generation)")
+        tx.exec(
+            """CREATE TABLE IF NOT EXISTS todo_tag_pairs (
+                todo_id TEXT NOT NULL REFERENCES todos(id) ON DELETE CASCADE,
+                href TEXT NOT NULL,
+                etag TEXT NOT NULL,
+                content_fp TEXT NOT NULL,
+                source TEXT NOT NULL,
+                generation INTEGER NOT NULL,
+                observed_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (todo_id, href, etag)
+            )""",
+        )
+        tx.exec(
+            """CREATE TABLE IF NOT EXISTS todo_recreate_baselines (
+                todo_id TEXT NOT NULL REFERENCES todos(id) ON DELETE CASCADE,
+                href TEXT NOT NULL,
+                icalendar_data TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'CONFIRMED',
+                PRIMARY KEY (todo_id, href, icalendar_data)
+            )""",
+        )
+        tx.exec(
+            """CREATE TABLE IF NOT EXISTS todo_shared_paths (
+                calendar_id TEXT NOT NULL REFERENCES calendars(id) ON DELETE CASCADE,
+                path_key TEXT NOT NULL,
+                PRIMARY KEY (calendar_id, path_key)
+            )""",
+        )
+
+        // 5. 重复待办「归档 + 推进」两步幂等操作日志（严禁加 ON DELETE CASCADE 外键）
+        tx.exec(
+            """CREATE TABLE IF NOT EXISTS todo_recurrence_ops (
+                master_todo_id TEXT NOT NULL,
+                slot_key TEXT NOT NULL,
+                origin_calendar_id TEXT NOT NULL,
+                master_uid TEXT NOT NULL,
+                master_href TEXT,
+                master_etag TEXT,
+                master_generation INTEGER NOT NULL,
+                origin_rrule TEXT NOT NULL,
+                expected_next_due TEXT,
+                expected_next_rrule TEXT,
+                archive_uid TEXT NOT NULL,
+                archive_href TEXT NOT NULL,
+                archive_todo_id TEXT,
+                archive_etag TEXT,
+                archive_content_fp TEXT,
+                state TEXT NOT NULL,
+                last_error TEXT,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (master_todo_id, slot_key)
+            )""",
+        )
+
+        // 6. 通讯录集合与联系人表（uid 可空供异常隔离）
+        tx.exec(
+            """CREATE TABLE IF NOT EXISTS addressbooks (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                remote_url TEXT NOT NULL UNIQUE,
+                display_name TEXT NOT NULL,
+                is_local_readonly INTEGER NOT NULL DEFAULT 0,
+                remote_readonly INTEGER NOT NULL DEFAULT 0,
+                supports_sync_token INTEGER NOT NULL DEFAULT 0,
+                ctag TEXT,
+                sync_token TEXT,
+                initialized INTEGER NOT NULL DEFAULT 0,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                updated_at_ms INTEGER NOT NULL
+            )""",
+        )
+        tx.exec(
+            """CREATE TABLE IF NOT EXISTS contacts (
+                id TEXT PRIMARY KEY,
+                addressbook_id TEXT NOT NULL REFERENCES addressbooks(id) ON DELETE CASCADE,
+                uid TEXT,
+                remote_href TEXT,
+                etag TEXT,
+                version INTEGER NOT NULL DEFAULT 1,
+                vcard_data TEXT NOT NULL,
+                vcard_version TEXT NOT NULL DEFAULT '3.0',
+                quarantine_reason TEXT,
+                display_name TEXT NOT NULL DEFAULT '',
+                structured_name TEXT,
+                phones_json TEXT,
+                emails_json TEXT,
+                org TEXT,
+                title TEXT,
+                bday TEXT,
+                note TEXT,
+                sync_status TEXT NOT NULL DEFAULT 'CLEAN',
+                conflict_remote_vcard TEXT,
+                conflict_remote_etag TEXT,
+                conflict_remote_href TEXT,
+                conflict_remote_deleted INTEGER NOT NULL DEFAULT 0,
+                system_conflict_snapshot_json TEXT,
+                system_conflict_version INTEGER,
+                last_error TEXT,
+                deleted_at_ms INTEGER,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            )""",
+        )
+        tx.exec("CREATE UNIQUE INDEX IF NOT EXISTS uniq_contacts_ab_href ON contacts(addressbook_id, remote_href) WHERE remote_href IS NOT NULL")
+        tx.exec("CREATE INDEX IF NOT EXISTS idx_contacts_ab_name ON contacts(addressbook_id, display_name)")
+
+        // 7. 联系人 Outbox 与等价恢复不变量表（contact_tag_pairs 只存 content_fp 指纹不存全文）
+        tx.exec(
+            """CREATE TABLE IF NOT EXISTS contact_outbox (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                contact_id TEXT NOT NULL UNIQUE REFERENCES contacts(id) ON DELETE CASCADE,
+                generation INTEGER NOT NULL DEFAULT 1,
+                op_kind TEXT NOT NULL,
+                target_addressbook_id TEXT NOT NULL,
+                target_href TEXT,
+                old_addressbook_id TEXT,
+                old_remote_href TEXT,
+                old_etag TEXT,
+                confirmed_target_href TEXT,
+                confirmed_target_vcard TEXT,
+                confirmed_target_etag TEXT,
+                source_deleted INTEGER NOT NULL DEFAULT 0,
+                source_delete_etag TEXT,
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                next_attempt_at_ms INTEGER,
+                created_at_ms INTEGER NOT NULL
+            )""",
+        )
+        tx.exec(
+            """CREATE TABLE IF NOT EXISTS contact_put_attempts (
+                attempt_no INTEGER PRIMARY KEY AUTOINCREMENT,
+                contact_id TEXT NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+                generation INTEGER NOT NULL,
+                op_kind TEXT NOT NULL,
+                addressbook_id TEXT NOT NULL,
+                href TEXT NOT NULL,
+                vcard_data TEXT NOT NULL,
+                entity_version INTEGER NOT NULL,
+                cond_kind TEXT NOT NULL,
+                cond_etag TEXT,
+                result TEXT NOT NULL,
+                direct_etag TEXT,
+                created_at_ms INTEGER NOT NULL
+            )""",
+        )
+        tx.exec("CREATE INDEX IF NOT EXISTS idx_contact_put_attempts ON contact_put_attempts(contact_id, generation)")
+        tx.exec(
+            """CREATE TABLE IF NOT EXISTS contact_tag_pairs (
+                contact_id TEXT NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+                href TEXT NOT NULL,
+                etag TEXT NOT NULL,
+                content_fp TEXT NOT NULL,
+                source TEXT NOT NULL,
+                generation INTEGER NOT NULL,
+                observed_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (contact_id, href, etag)
+            )""",
+        )
+        tx.exec(
+            """CREATE TABLE IF NOT EXISTS contact_recreate_baselines (
+                contact_id TEXT NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+                href TEXT NOT NULL,
+                vcard_data TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'CONFIRMED',
+                PRIMARY KEY (contact_id, href, vcard_data)
+            )""",
+        )
+        tx.exec(
+            """CREATE TABLE IF NOT EXISTS contact_shared_paths (
+                addressbook_id TEXT NOT NULL REFERENCES addressbooks(id) ON DELETE CASCADE,
+                path_key TEXT NOT NULL,
+                PRIMARY KEY (addressbook_id, path_key)
+            )""",
+        )
+
+        // 8. 通讯录已确认系统基线表
+        tx.exec(
+            """CREATE TABLE IF NOT EXISTS system_contact_links (
+                contact_id TEXT PRIMARY KEY REFERENCES contacts(id) ON DELETE CASCADE,
+                account_generation INTEGER NOT NULL,
+                system_raw_contact_id INTEGER NOT NULL,
+                system_source_id TEXT NOT NULL,
+                last_system_version INTEGER,
+                last_aligned_system_snapshot_json TEXT NOT NULL,
+                last_aligned_vcard_data TEXT NOT NULL,
+                last_aligned_etag TEXT,
+                synced_at_ms INTEGER NOT NULL,
+                UNIQUE (account_generation, system_raw_contact_id),
+                UNIQUE (account_generation, system_source_id)
+            )""",
+        )
+
+        // 9. 联系人跨库待确认操作日志
+        tx.exec(
+            """CREATE TABLE IF NOT EXISTS contact_pending_system_ops (
+                contact_id TEXT PRIMARY KEY REFERENCES contacts(id) ON DELETE CASCADE,
+                account_generation INTEGER NOT NULL,
+                op_kind TEXT NOT NULL,
+                target_raw_contact_id INTEGER,
+                target_source_id TEXT,
+                expected_version INTEGER,
+                local_generation INTEGER,
+                input_system_snapshot_json TEXT,
+                candidate_system_snapshot_json TEXT,
+                candidate_vcard_data TEXT,
+                candidate_etag TEXT,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            )""",
+        )
+    }
+
+    /**
+     * v6 → v7 存量回填（防升级后增量拉取漏删）：
+     * 1) 对现有 `events` 中符合规范 origin-relative 路径规约的 `remote_href` 幂等回填 `collection_resource_index(component_kind = 'VEVENT')`；
+     * 2) 仅当某日历全部 `CLEAN` 事件均具规范 `remote_href` 且已有非空 `sync_token` 时置 `events_initialized = 1`，
+     *    否则置 `0` 并清空 `ctag` / `sync_token` 强制下一轮完整重对账。
+     */
+    private fun backfillV6ToV7(tx: SqlTx) {
+        val eventRows = tx.query(
+            """SELECT calendar_id, remote_href, etag, updated_at_ms
+               FROM events
+               WHERE remote_href IS NOT NULL""",
+        ) { arrayOf<Any?>(it.string(0), it.string(1), it.stringOrNull(2), it.long(3)) }
+        for (row in eventRows) {
+            val calId = row[0] as String
+            val href = row[1] as String
+            if (!isCanonicalOriginRelativeHref(href)) continue
+            tx.exec(
+                """INSERT OR IGNORE INTO collection_resource_index (calendar_id, remote_href, component_kind, etag, updated_at_ms)
+                   VALUES (?, ?, 'VEVENT', ?, ?)""",
+                calId, href, row[2], row[3],
+            )
+        }
+        val calendars = tx.query("SELECT id, sync_token FROM calendars") { it.string(0) to it.stringOrNull(1) }
+        for ((calId, syncToken) in calendars) {
+            val cleanHrefs = tx.query(
+                "SELECT remote_href FROM events WHERE calendar_id = ? AND sync_status = 'CLEAN'",
+                calId,
+            ) { it.stringOrNull(0) }
+            val hasInvalidCleanHref = cleanHrefs.any { it == null || !isCanonicalOriginRelativeHref(it) }
+            val hasSyncToken = !syncToken.isNullOrBlank()
+            if (!hasInvalidCleanHref && hasSyncToken) {
+                tx.exec("UPDATE calendars SET events_initialized = 1 WHERE id = ?", calId)
+            } else {
+                tx.exec("UPDATE calendars SET events_initialized = 0, ctag = NULL, sync_token = NULL WHERE id = ?", calId)
+            }
+        }
+    }
+
+    /** 校验 `remote_href` 是否为安全的已编码 ASCII origin-relative 路径（遵循 Astra P1-6 裁决；无依赖 core.caldav）。 */
+    private fun isCanonicalOriginRelativeHref(href: String): Boolean {
+        if (href.isEmpty() || !href.startsWith("/") || href.startsWith("//")) return false
+        if (href.contains("://") || href.contains('?') || href.contains('#') || href.contains('\\')) return false
+        for (ch in href) {
+            // 仅允许 ASCII 0x21..0x7E，拒绝字面中文、孤立代理项、空白、控制字符及 OkHttp 需编码的字面字符
+            if (ch < '\u0021' || ch > '\u007e') return false
+            if (ch == '"' || ch == '<' || ch == '>' || ch == '^' || ch == '`' || ch == '{' || ch == '}') return false
+        }
+        // 允许内部连续斜杠与尾部斜杠（符合 encodedPath 保留行为），逐段严格解码一次后校验
+        for (raw in href.split('/')) {
+            val decoded = decodePercentSegment(raw) ?: return false
+            if (decoded == "." || decoded == ".." || decoded.contains('/') || decoded.contains('\\')) return false
+            if (decoded.any { it <= '\u001f' || it == '\u007f' }) return false
+        }
+        return true
+    }
+
+    /** 严格解码单个纯 ASCII 路径段的 `%XX` UTF-8 字节序列；非法转义或非法 UTF-8 字节序列返回 null。 */
+    private fun decodePercentSegment(segment: String): String? {
+        if (!segment.contains('%')) return segment
+        val bytes = ByteArray(segment.length)
+        var out = 0
+        var i = 0
+        while (i < segment.length) {
+            val ch = segment[i]
+            if (ch == '%') {
+                if (i + 2 >= segment.length) return null
+                val hi = asciiHexDigit(segment[i + 1]) ?: return null
+                val lo = asciiHexDigit(segment[i + 2]) ?: return null
+                bytes[out++] = ((hi shl 4) or lo).toByte()
+                i += 3
+            } else {
+                bytes[out++] = ch.code.toByte()
+                i++
+            }
+        }
+        val decoder = Charsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+        return try {
+            decoder.decode(ByteBuffer.wrap(bytes, 0, out)).toString()
+        } catch (_: CharacterCodingException) {
+            null
+        }
+    }
+
+    private fun asciiHexDigit(ch: Char): Int? = when (ch) {
+        in '0'..'9' -> ch - '0'
+        in 'a'..'f' -> ch - 'a' + 10
+        in 'A'..'F' -> ch - 'A' + 10
+        else -> null
     }
 
     /**
@@ -316,7 +753,7 @@ object SchemaMigrator {
             }
             applied = migration.to
         }
-        ensureCurrentOnOpen(db)
+        if (applied == Schema.VERSION) ensureCurrentOnOpen(db)
     }
 
     /**

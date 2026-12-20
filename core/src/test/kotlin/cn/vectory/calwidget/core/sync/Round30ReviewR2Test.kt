@@ -489,9 +489,22 @@ class Round30ReviewR2Test {
                     tx.exec("PRAGMA user_version = ${migration.to}")
                 }
             }
-            val accounts = AccountRepository(legacy) { now }
-            accounts.upsert(Account(Account.SINGLE_ACCOUNT_ID, fake.baseUrl, "mar", "mar", null, null, now, now))
-            CalendarRepository(legacy) { now }.upsert(calendars.get("home")!!)
+            val homeCal = calendars.get("home")!!
+            legacy.transaction { tx ->
+                tx.exec(
+                    """INSERT INTO accounts (id, server_url, username, display_name, principal_url, home_set_url, created_at_ms, updated_at_ms)
+                       VALUES (?, ?, 'mar', 'mar', NULL, NULL, ?, ?)""",
+                    Account.SINGLE_ACCOUNT_ID, fake.baseUrl, now, now,
+                )
+                tx.exec(
+                    """INSERT INTO calendars (id, account_id, remote_url, display_name, remote_color, local_color, is_visible, is_local_readonly,
+                            remote_readonly, supports_sync_token, ctag, sync_token, sort_order, updated_at_ms)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    homeCal.id, homeCal.accountId, homeCal.remoteUrl, homeCal.displayName, homeCal.remoteColor, homeCal.localColor,
+                    homeCal.isVisible, homeCal.isLocalReadonly, homeCal.remoteReadonly, homeCal.supportsSyncToken, homeCal.ctag, homeCal.syncToken,
+                    homeCal.sortOrder, homeCal.updatedAtMs,
+                )
+            }
             val text = ics("Legacy pending local draft")
             val snapshot = ics("Legacy snapshot")
             legacy.transaction { tx ->
@@ -502,9 +515,10 @@ class Round30ReviewR2Test {
             }
             SchemaMigrator.migrate(legacy)
             SchemaMigrator.migrate(legacy)
+            val legacyCalendars = CalendarRepository(legacy) { now }
             val legacyOutbox = OutboxRepository(legacy) { now }
             val legacyEvents = EventRepository(legacy, editor, zone, { now }, { "new-id" }, legacyOutbox)
-            assertEquals(6, legacy.userVersion())
+            assertEquals(cn.vectory.calwidget.core.storage.Schema.VERSION, legacy.userVersion())
             assertEquals(text to snapshot, legacyEvents.get("legacy")?.icalendarData to legacyEvents.get("legacy")?.conflictRemoteIcs)
             assertEquals(home + name, legacyOutbox.get("legacy")?.targetHref)
             assertFalse(legacyEvents.isPairedTag("legacy", home + name, "legacy-opaque"))
@@ -590,9 +604,22 @@ class Round30ReviewR2Test {
                     tx.exec("PRAGMA user_version = ${migration.to}")
                 }
             }
-            AccountRepository(legacy) { now }.upsert(Account(Account.SINGLE_ACCOUNT_ID, fake.baseUrl, "mar", "mar", null, null, now, now))
-            val legacyCalendars = CalendarRepository(legacy) { now }
-            legacyCalendars.upsert(calendars.get("home")!!)
+            val homeCal = calendars.get("home")!!
+            legacy.transaction { tx ->
+                tx.exec(
+                    """INSERT INTO accounts (id, server_url, username, display_name, principal_url, home_set_url, created_at_ms, updated_at_ms)
+                       VALUES (?, ?, 'mar', 'mar', NULL, NULL, ?, ?)""",
+                    Account.SINGLE_ACCOUNT_ID, fake.baseUrl, now, now,
+                )
+                tx.exec(
+                    """INSERT INTO calendars (id, account_id, remote_url, display_name, remote_color, local_color, is_visible, is_local_readonly,
+                            remote_readonly, supports_sync_token, ctag, sync_token, sort_order, updated_at_ms)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    homeCal.id, homeCal.accountId, homeCal.remoteUrl, homeCal.displayName, homeCal.remoteColor, homeCal.localColor,
+                    homeCal.isVisible, homeCal.isLocalReadonly, homeCal.remoteReadonly, homeCal.supportsSyncToken, homeCal.ctag, homeCal.syncToken,
+                    homeCal.sortOrder, homeCal.updatedAtMs,
+                )
+            }
             legacy.transaction { tx ->
                 tx.exec("""INSERT INTO events (id,calendar_id,uid,icalendar_data,summary,start_epoch_ms,end_epoch_ms,sync_status,deleted_at_ms,created_at_ms,updated_at_ms)
                     VALUES ('legacy-tomb','home',?,?,'Legacy probe',0,0,'DELETED_LOCAL',1,1,1)""", uid, body)
@@ -601,6 +628,7 @@ class Round30ReviewR2Test {
                 tx.exec("INSERT INTO sync_put_submissions (event_id,href,icalendar_data,event_version,rejected) VALUES ('legacy-tomb',?,?,1,0)", path, body)
             }
             SchemaMigrator.migrate(legacy)
+            val legacyCalendars = CalendarRepository(legacy) { now }
             val legacyOutbox = OutboxRepository(legacy) { now }
             val legacyEvents = EventRepository(legacy, editor, zone, { now }, { "new-legacy-id" }, legacyOutbox)
             fake.clearLog()

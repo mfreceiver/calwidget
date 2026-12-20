@@ -1,5 +1,6 @@
 package cn.vectory.calwidget.data.settings
 
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.mutablePreferencesOf
 import cn.vectory.calwidget.core.domain.AllDayDurationOption
 import cn.vectory.calwidget.core.domain.QuickDurationOption
@@ -38,9 +39,18 @@ class SettingsCodecTest {
             weekStart = WeekStart.SUNDAY,
             themeMode = ThemeMode.DARK,
             dynamicColor = true,
+            calendarServerSyncEnabled = false,
+            contactsServerSyncEnabled = true,
+            contactsSystemSyncEnabled = true,
+            todosServerSyncEnabled = true,
         )
+        assertTrue(settings.effectiveContactsSystemSyncEnabled)
         val prefs = mutablePreferencesOf()
         SettingsCodec.encode(prefs, settings)
+        assertTrue(prefs[booleanPreferencesKey("calendar_server_sync_enabled")] == false)
+        assertTrue(prefs[booleanPreferencesKey("contacts_server_sync_enabled")] == true)
+        assertTrue(prefs[booleanPreferencesKey("contacts_system_sync_enabled")] == true)
+        assertTrue(prefs[booleanPreferencesKey("todos_server_sync_enabled")] == true)
         assertEquals(settings, SettingsCodec.decode(prefs))
     }
 
@@ -63,6 +73,49 @@ class SettingsCodecTest {
         assertNull(SettingsCodec.decodeAllDayReminder("custom:x:y"))
         assertEquals(ThemeMode.SYSTEM, ThemeMode.fromStorageKey("nope"))
         assertEquals(WeekStart.MONDAY, WeekStart.fromStorageKey(null))
+    }
+
+    // ---- 服务器同步开关：缺省保留 0.7.2 行为；通讯录系统同步依赖通讯录服务器同步，编解码两侧都强制联动 ----
+
+    @Test
+    fun `同步开关键缺失时按旧版缺省解码`() {
+        val decoded = SettingsCodec.decode(mutablePreferencesOf())
+        assertTrue(decoded.calendarServerSyncEnabled)
+        assertFalse(decoded.contactsServerSyncEnabled)
+        assertFalse(decoded.contactsSystemSyncEnabled)
+        assertFalse(decoded.effectiveContactsSystemSyncEnabled)
+        assertFalse(decoded.todosServerSyncEnabled)
+    }
+
+    @Test
+    fun `解码时通讯录服务器同步已关闭则联动清除系统同步`() {
+        // 存储里残留 system = true（旧版本或其他写入方），但服务器同步已关：必须解码为关闭
+        val prefs = mutablePreferencesOf(
+            booleanPreferencesKey("contacts_server_sync_enabled") to false,
+            booleanPreferencesKey("contacts_system_sync_enabled") to true,
+        )
+        val decoded = SettingsCodec.decode(prefs)
+        assertFalse(decoded.contactsServerSyncEnabled)
+        assertFalse(decoded.contactsSystemSyncEnabled)
+        assertFalse(decoded.effectiveContactsSystemSyncEnabled)
+    }
+
+    @Test
+    fun `编码时通讯录服务器同步已关闭则联动落盘清除系统同步`() {
+        val prefs = mutablePreferencesOf()
+        SettingsCodec.encode(prefs, AppSettings(contactsServerSyncEnabled = false, contactsSystemSyncEnabled = true))
+        assertTrue(prefs[booleanPreferencesKey("contacts_server_sync_enabled")] == false)
+        assertTrue(prefs[booleanPreferencesKey("contacts_system_sync_enabled")] == false)
+        assertFalse(SettingsCodec.decode(prefs).contactsSystemSyncEnabled)
+    }
+
+    @Test
+    fun `联动只向下关闭不会把未开启的系统同步打开`() {
+        val prefs = mutablePreferencesOf(booleanPreferencesKey("contacts_server_sync_enabled") to true)
+        val decoded = SettingsCodec.decode(prefs)
+        assertTrue(decoded.contactsServerSyncEnabled)
+        assertFalse(decoded.contactsSystemSyncEnabled)
+        assertFalse(decoded.effectiveContactsSystemSyncEnabled)
     }
 
     @Test

@@ -2,6 +2,7 @@
   "_comment": "架构守卫棘轮基线，由 scripts/verify_arch_guard.py 读取。layer_order 为分层顺序（低 -> 高），只允许高层依赖低层；edges 是历史遗留的逆向边/环内边及其引用数上限；cycles 是历史遗留的强连通分量；app_graph / ignored_catch / run_catching 是逐文件的出现次数上限；run_catching_cancellation_guarded 是 :app 中重抛 CancellationException 的 runCatching 链的下限。只允许收紧：用 --write-baseline 在通过门禁的源码树上重新生成，禁止手工放宽。",
   "layer_order": [
     "core.model",
+    "core.vcard",
     "core.ical.syntax",
     "core.ical",
     "core.ical.edit",
@@ -12,8 +13,10 @@
     "core.read",
     "core.dav",
     "core.caldav",
+    "core.carddav",
     "core.sync",
     "app.data",
+    "app.syncadapter",
     "app.di",
     "app.reminder",
     "app.widget",

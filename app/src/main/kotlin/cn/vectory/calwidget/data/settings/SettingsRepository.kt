@@ -97,6 +97,10 @@ object SettingsCodec {
     private val KEY_WEEK_START = stringPreferencesKey("week_start")
     private val KEY_THEME = stringPreferencesKey("theme")
     private val KEY_DYNAMIC_COLOR = booleanPreferencesKey("dynamic_color")
+    private val KEY_CALENDAR_SERVER_SYNC_ENABLED = booleanPreferencesKey("calendar_server_sync_enabled")
+    private val KEY_CONTACTS_SERVER_SYNC_ENABLED = booleanPreferencesKey("contacts_server_sync_enabled")
+    private val KEY_CONTACTS_SYSTEM_SYNC_ENABLED = booleanPreferencesKey("contacts_system_sync_enabled")
+    private val KEY_TODOS_SERVER_SYNC_ENABLED = booleanPreferencesKey("todos_server_sync_enabled")
     val KEY_LAST_SYNC_MS = longPreferencesKey("last_sync_ms")
     val KEY_LAST_SYNC_PROBLEMS = booleanPreferencesKey("last_sync_problems")
 
@@ -177,6 +181,10 @@ object SettingsCodec {
         // 键缺失（首次启动）→ 默认提前 15 分钟；显式 "none" → 不提醒
         val timed = if (prefs.contains(KEY_TIMED_REMINDER)) prefs[KEY_TIMED_REMINDER]?.let(::decodeTimedReminder) else ReminderOptions.DEFAULT_TIMED_MINUTES
         val allDay = prefs[KEY_ALLDAY_REMINDER]?.let(::decodeAllDayReminder)
+        // 键缺失（升级自 0.7.2）→ 日历服务器同步保持开启，通讯录 / 待办服务器同步与通讯录系统同步保持关闭。
+        // 通讯录系统同步依赖服务器同步：服务器同步已关闭时，无论存储值如何都视为关闭。
+        val contactsServerSync = prefs[KEY_CONTACTS_SERVER_SYNC_ENABLED] ?: false
+        val contactsSystemSync = contactsServerSync && (prefs[KEY_CONTACTS_SYSTEM_SYNC_ENABLED] ?: false)
         return AppSettings(
             defaultCalendarId = calendarId,
             defaultDuration = duration,
@@ -187,6 +195,10 @@ object SettingsCodec {
             weekStart = WeekStart.fromStorageKey(prefs[KEY_WEEK_START]),
             themeMode = ThemeMode.fromStorageKey(prefs[KEY_THEME]),
             dynamicColor = prefs[KEY_DYNAMIC_COLOR] ?: false,
+            calendarServerSyncEnabled = prefs[KEY_CALENDAR_SERVER_SYNC_ENABLED] ?: true,
+            contactsServerSyncEnabled = contactsServerSync,
+            contactsSystemSyncEnabled = contactsSystemSync,
+            todosServerSyncEnabled = prefs[KEY_TODOS_SERVER_SYNC_ENABLED] ?: false,
         )
     }
 
@@ -200,6 +212,11 @@ object SettingsCodec {
         prefs[KEY_WEEK_START] = settings.weekStart.storageKey
         prefs[KEY_THEME] = settings.themeMode.storageKey
         prefs[KEY_DYNAMIC_COLOR] = settings.dynamicColor
+        prefs[KEY_CALENDAR_SERVER_SYNC_ENABLED] = settings.calendarServerSyncEnabled
+        prefs[KEY_CONTACTS_SERVER_SYNC_ENABLED] = settings.contactsServerSyncEnabled
+        // 联动：服务器同步关闭时系统同步无从生效，一并落盘为 false，避免日后重新开启服务器同步时悄悄恢复系统同步。
+        prefs[KEY_CONTACTS_SYSTEM_SYNC_ENABLED] = settings.contactsServerSyncEnabled && settings.contactsSystemSyncEnabled
+        prefs[KEY_TODOS_SERVER_SYNC_ENABLED] = settings.todosServerSyncEnabled
     }
 
     /** 定时提醒：`none` / `on_time` / `minutes:N`。 */

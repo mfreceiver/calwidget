@@ -469,3 +469,499 @@ CREATE UNIQUE INDEX uniq_events_cal_href ON events(calendar_id, remote_href) WHE
 | 5 | **链式精确闹钟、同刻双提醒身份与 Snooze 去重**：提醒身份 `AlarmId(occurrenceId, index, trigger)` 使同一实例上同偏移 / 同绝对时刻的两个提醒各自可触发；已触发主键为 `f1.<alarmKey>.<expectedEpochSecond>`；计划按 `triggerAt` + 完整提醒键排序，单条提醒链只预约链头；投递与「稍后提醒」在同一快照重验可见性、规格与到期，并按（提醒键、原到期、稍后到期）去重。 | `core/domain/ReminderPlanner.kt`（`PlannedAlarm` / `plan` / `triggerAt`）、`core/domain/AlarmIdCodec.kt`（`AlarmId`）、`core/domain/FiredKeyCodec.kt`、`core/storage/SnoozeRepository.kt`（`Snooze`）、`core/storage/ReminderCandidateLookup.kt`、`core/storage/LegacyFiredEvidence.kt`、`app/reminder/ReminderScheduler.kt`（`scheduleExactOrBestEffort`）、`app/reminder/ReminderReceiver.kt`、`app/reminder/ReminderDelivery.kt`、`app/reminder/BootAndTimeReceiver.kt` | ★ `app/test/reminder/ReminderIdentityTest.kt`（F7：`twoAbsoluteAndTwoEqualOffsetAlarmsKeepTheirOwnIdentityAndEffectivePayload`、`snoozeReplacementRestoreReplayAndVisibilityAreCheckedAgainstStoredTuple`、`legacySnoozeActionsUseDedicatedEvidenceAndReplayWithoutAlarmSelection`）、★ `core/test/series/EffectiveOccurrenceTest.kt`（F7）、`core/test/domain/ProjectionsTest.kt`（`ReminderPlannerTest`：`skipped and following civil days use separate alarm keys at the same instant`、`同一最终起点但原始身份不同的定时实例使用不同提醒键`）、`app/test/reminder/ReminderSchedulerTest.kt`、`app/test/reminder/SnoozeTargetTest.kt`、`app/test/reminder/ReminderMatchingTest.kt`、`app/test/reminder/AlarmTriggerTest.kt`、`app/test/reminder/AlarmComponentTest.kt` |
 | 6 | **桌面挂件投影、行稳定 ID 与渲染隔离**：2×2 / 4×2 两个规格从同一七天查询投影；挂件行点击通过 PendingIntent 模板与 fill-in Intent 的 `EXTRA_TOKEN` 直接启动 `WidgetEventDetailActivity`，主界面通过 `detail-v1/{token}` 导航，二者共享同一 `OccurrenceIdCodec` token；行 ID 以完整 token（UTF-8）的 FNV-1a 64 位哈希（清符号位）为候选，`AgendaRowIds` 在 `onDataSetChanged` 批内按 `OccurrenceId` 规范序为新 token 注册、候选碰撞时从初值起线性探测（+1，环绕）分配未用值，因此仅在同一个宿主工厂生命期内稳定且单射（工厂重建后重新分配，至多丢滚动锚点），只用于列表位置恢复、不作数据库键；行与点击数据在 `onDataSetChanged` 一起替换为不可变快照，过期位置返回空白并清除点击。 | `core/domain/WidgetAgendaProjector.kt`（`WidgetAgendaV2`、`projectAll` / `project`）、`app/widget/AgendaRow.kt`（`AgendaRowIds`、`AgendaRowDisplay`）、`app/widget/WidgetAgendaLoader.kt`、`app/widget/AgendaListService.kt`（`renderRow`）、`app/widget/WidgetEventDetailActivity.kt`、`app/widget/AgendaWidgetRenderer.kt`（`build`）、`app/widget/WidgetReceivers.kt`（`refreshAll`） | `app/test/widget/AgendaWidgetTest.kt`（`AgendaWidgetTest` + `WidgetDimensTest`：`同一宿主工厂刷新换序保留实例的稳定行号`、`String hashCode 碰撞的两个事件同起点时行号仍不同`、`分配冲突环绕且移出窗口后仍保留`、`复用行切换样式及越界空行时覆盖全部标签`）、★ `app/test/ui/detail/OccurrenceConsumerTest.kt`（F2：`dayRowsAndBothWidgetsUseTheSameSingleRouteAndDeletionChoices`、`forcedHashCollisionAndIdenticalSpansStillOpenDistinctCalendars`）、`core/test/domain/ProjectionsTest.kt`（`WidgetAgendaProjectorTest`） |
 | 7 | **发版与门禁校验**：发版唯一入口 `scripts/release_build.sh <X.Y.Z>`；`release-blockers.txt` 任一有效行即 fail-closed；`verify_release_gate.py` 核对主任务实际执行、各模块 JUnit 报告、`REPORTS` 固定套件逐一套件有用例实际执行、lint 无 Error / Fatal；`verify_arch_guard.py` 作为**规范形式词法棘轮（fail-closed）**，核对包依赖强连通分量棘轮、`AppGraph` 直接访问棘轮（禁止别名/逃逸）、异常模式零新增与规范形式取消重抛守卫及文档链接（复杂语义与取消运行时行为由测试套件负责证明）；`release_assert_apk.sh` 断言签名、包名、版本与 `arm64-v8a`；`versionCode` 公式的唯一来源在 `app/build.gradle.kts`，缺省 `0.1.0` / `100` 不可发出；`build-logic` 约定插件统一 JVM 17 字节码并禁止模块私自下调。 | `scripts/release_build.sh`、`scripts/release-blockers.txt`、`scripts/verify_release_gate.py`、`scripts/verify_arch_guard.py`、`scripts/arch-baseline.json`、`scripts/release_assert_apk.sh`、`app/build.gradle.kts`、`build-logic/src/main/kotlin/calw-jvm-library.gradle.kts` | `scripts/test_verify_release_gate.py`（19 项门禁自测）、`scripts/test_verify_arch_guard.py`（架构守卫自测）、★ `build-logic/src/test/kotlin/CalwJvmLibraryConventionTest.kt`（TestKit：`./gradlew -p build-logic test -DbuildLogicDir=<仓库绝对路径>/build-logic`）、`app/test/BuildIdentityTest.kt`（`版本号为严格语义化版本且 versionCode 等于公式值`） |
+
+---
+
+## 13. 套件化演进设计（CardDAV、VTODO、通讯录 SyncAdapter 与新挂件）
+
+> 本节对应 [`REQUIREMENTS.md`](./REQUIREMENTS.md) §9 的技术方案蓝图（已吸收架构评审 P0/P1/P2 修正并简化为「系统同步仅限通讯录」；不改动 §§1–12 的 `0.7.2` 现行事实描述）。
+
+### 13.1 总体架构与数据流
+
+```mermaid
+flowchart LR
+    R["Radicale<br/>(CalDAV VEVENT / VTODO + CardDAV)"]
+    subgraph Core[":core（纯 JVM，零 Android 依赖）"]
+        DAV["OkHttpCalDavClient<br/>+ CalDAV/CardDAV 协议层与资源原语"]
+        CODEC["IcsDocument(VEVENT/VTODO)<br/>+ VcardDocument(3.0)"]
+        SYNC["SyncCoordinator(按类别合并请求)<br/>EventEngine / TodoSync / ContactSync"]
+        DB["SQLite v7<br/>(events / todos / contacts / 恢复表 / 基线表)"]
+        PROJ["Calendar / Todo / Fusion<br/>Projector & 统一 AlarmIdentity 提醒链"]
+    end
+    subgraph App[":app"]
+        UI["Compose UI<br/>(日历 / 待办 / 按需通讯录 / 引导 / 设置)"]
+        W["5 个原生 RemoteViews 挂件<br/>(日程2×2/4×2, 待办2×2/4×2, 融合4×2)"]
+        ALM["链式 AlarmManager<br/>(a1/f1 事件 + ta1/tf1 待办)"]
+        SA["AccountAuthenticator + ContactsSyncAdapter<br/>(仅 ContactsContract，按需启用)"]
+    end
+    SYS["Android 系统 ContactsContract<br/>(RawContacts)"]
+
+    R <--> DAV <--> SYNC <--> DB
+    CODEC --- SYNC
+    DB --> PROJ
+    PROJ --> UI
+    PROJ --> W
+    PROJ --> ALM
+    SYNC <--> SA <--> SYS
+```
+
+关键隔离与裁剪原则：
+- **日历完全不碰系统 `CalendarContract`**：保留 `0.7.2` 的 `events`、`sync_outbox`、既有 `VEVENT` 资源处理与恢复语义及回归测试不变；不声明 `READ_CALENDAR` / `WRITE_CALENDAR` 权限；彻底消除系统日历隐藏删行竞态、无 `VERSION` 断言、HyperOS 日历兼容性与双响闹钟风险。
+- **不引入新重型依赖**：vCard 3.0 与 `VTODO` 延续纯 Kotlin 无损行保留自研引擎，零外部 iCalendar / vCard 库；桌面挂件延续原生 `RemoteViews` + `RemoteViewsService`。
+- **先抽资源级安全原语，保留 `VEVENT` 恢复语义**：新通道（待办、通讯录）补齐与现行 `Schema v6` 等价的尝试留痕、强 ETag 配对指纹、重建基线、共享路径与 `MOVE` 源清理门禁；现有 `VEVENT` 资源处理与冲突恢复继续作为回归基准，**仅允许**把物理集合级拉取与游标提交编排提取出来以支持混合集合统一游标，避免两套拉取循环竞态。
+- **架构守卫从 S0 起每阶段必跑**：S0 须同步修改 `scripts/verify_arch_guard.py` 默认顺序**与** `scripts/arch-baseline.json` 的 `layer_order`（登记 `core.vcard`、`core.carddav`、`app.syncadapter`，并将 `core.vcard` 置于 `core.domain` 下层以供 `ContactThreeWayMerger` 依赖），不在 `core.ical` 下新建无必要直接子包，不扩张既有依赖环、`AppGraph` 引用数、`catch (_: Exception)` 与无取消保护的 `runCatching` 棘轮。
+
+### 13.2 模块与职责划分
+
+- **`:core` 新增 / 扩展**：
+  - `core/vcard/`：`VcardDocument`、`VcardParser`、`VcardEditor`、`VcardFolding`（无损物理行保留 + 兼容未折行长行 + UTF-8 安全折行 + `TYPE=`/`X-ABLabel` 分组）。
+  - `core/ical/`（保持扁平包，避免新增 `core.ical.*` 守卫节点）：
+    - 复用现有 `IcsDocument` 通用组件树（已支持 `findComponents("VTODO")`），仅防御性收紧 `IcsEditor.removeComponents()`，禁止在畸形混合资源中误删 `VTODO`；
+    - 现状勘误：当前仓库**不存在**独立 `ValarmCodec` 文件，现有提醒编解码位于 `DefaultIcsEditor.kt`；S2 先拆出共享 VALARM 语法辅助类，再分别处理 `VEVENT`（`DTSTART` 锚点）与 `VTODO`（`DUE`/`DTSTART` 锚点）；
+    - 新增 `ParsedVTodo`、`VTodoEditor`、`VTodoSemantic`。
+  - `core/carddav/`：`AddressBookDiscovery`、`CardDavXml`（`urn:ietf:params:xml:ns:carddav`、`addressbook-home-set`、`addressbook-query`、`addressbook-multiget`、`sync-collection`，正文读取禁止 `trim()`）。
+  - `core/caldav/`：扩展 `DefaultCalendarDiscovery` 与 `DavXml` 解析 `supported-calendar-component-set`（区分服务器宣告能力与 `UNKNOWN`）；复用 `OkHttpCalDavClient`（已支持 `put` 自定义 `contentType`，`report()` 显式传 `depth = 0` 给 `multiget`）。
+  - `core/storage/`：新增 Schema `v6 → v7` 迁移（保留 `SchemaMigrator.ensureCurrentOnOpen` / `Schema.ensureStructure` 幂等补结构机制）与 `TodoRepository`、`TodoOutboxRepository`、`ContactRepository`、`AddressBookRepository`、`ContactSyncLinkRepository`、`CollectionResourceIndexRepository`。
+  - `core/sync/`：
+    - 贯穿改造 `SyncContracts.kt`：`SyncRequest` **与** `SyncEngine` 执行入口均携带 `categories: Set<SyncCategory>` 与 `triggerReason`，返回按类别拆分的 `SyncReport`（避免联系人请求被事件请求吞并，或事件错误污染联系人结果），并在执行时刻重检开关；
+    - 抽取资源级恢复原语（`ResourcePutAttemptStore`、`ResourceTagPairStore`、`ResourceRecreateBaselineStore`、`ResourceSharedPathStore`、`MoveSourceGuard`），供 `TodoSyncEngine`、`ContactSyncEngine` 使用；
+    - 从 `DefaultSyncEngine` 提取物理集合级统一拉取与游标提交编排，结合 `collection_resource_index` 分发并在全部启用通道完成后原子推进游标（保留 `VEVENT` 资源处理、冲突与恢复语义）。
+  - `core/domain/`：
+    - 改造 `AlarmIdCodec`、`FiredKeyCodec`、`ReminderPlanner`：定义密封类型 `AlarmIdentity`（`EventAlarm` 保留 `a1.`/`f1.` 原语义；`TodoAlarm` 使用 `ta1.`/`tf1.` 含 `(todoId, slotKey, alarmKey)`）；
+    - 新增 `WidgetTodoProjector`、`WidgetFusionProjector`、`VTodoRecurrenceAdvancer`、`ContactThreeWayMerger`。
+- **`:app` 新增 / 扩展**：
+  - `syncadapter/`：`CalWidgetAccountService`、`ContactsSyncAdapterService`、`SystemContactsBridge`、`SyncToggleCoordinator`（绑定 `ContentResolver.setIsSyncable`/`setSyncAutomatically`、`SyncStatusObserver`、主进程共享同一 `SyncCoordinator`）。**无 `CalendarSyncAdapterService`。**
+  - `reminder/`：全面适配 `AlarmIdentity`（修复 `ReminderDelivery.kt` 遇非 `a1.` snooze 直接删除的行为、`ReminderReceiver.kt` 通知/取消/重建、`ReminderScheduler.kt` 混合链头选取与分类有效性重验）。
+  - `widget/`：新增 `TodoWidget2x2Receiver`、`TodoWidget4x2Receiver`、`FusionWidget4x2Receiver`、`TodoListService`、`FusionListService`、`WidgetTodoDetailActivity`、类型路由入口；抽取 `AgendaRowIds` 为带类型前缀（`ev:`/`td:` + 槽位身份）的通用稳定 ID 分配器；扩展 `WidgetQuickCreateActivity`（`EVENT | TODO | SWITCHABLE` + 双模式独立草稿）；扩展 `WidgetRerenderScheduler` 覆盖全部 5 挂件与逾期时刻。
+  - `ui/`：新增 `ui/onboarding/`、`ui/todo/`、`ui/contacts/`（仅在「通讯录服务器同步=开 且 同步到系统=关」时展示），以及设置页「同步类别与系统接管」卡片；全量排查 `QuickCreateViewModel` 等选集合兜底逻辑，严格按 `events_enabled = 1` / `todos_enabled = 1` 过滤。
+
+### 13.3 SQLite Schema 演进设计（`v6 → v7`，全部 DDL 在 S0 一次落库）
+
+基于现行 `Schema.VERSION = 6`（见 §4.1）通过 `Migration(6, 7)` 在 **S0 阶段一次性创建全部 v7 表与列**（S1/S2 仅实现仓储、引擎与测试，不再漂移 `Schema.VERSION`）；`SchemaMigrator.ensureCurrentOnOpen` 必须继续覆盖**全新安装、标准 v6 正式库、曾缺附加列的旧 v6 开发库**三种路径。
+
+```sql
+-- 0. 账户表增加代次（账户重建/重绑时递增，防旧系统映射串绑）
+ALTER TABLE accounts ADD COLUMN account_generation INTEGER NOT NULL DEFAULT 1;
+
+-- 1. 集合表：区分「服务器宣告能力」「应用启用用途」「各通道初始化状态」
+ALTER TABLE calendars ADD COLUMN declared_components TEXT NOT NULL DEFAULT 'UNKNOWN';
+  -- UNKNOWN | VEVENT | VTODO | VEVENT,VTODO（RFC 4791 §5.2.3：缺失视为支持全部）
+ALTER TABLE calendars ADD COLUMN events_enabled INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE calendars ADD COLUMN todos_enabled INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE calendars ADD COLUMN events_initialized INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE calendars ADD COLUMN todos_initialized INTEGER NOT NULL DEFAULT 0;
+-- 迁移回填规约（防 P0-B 升级漏删增量）：
+-- 1) 对现有 events 表中 remote_href 非空的记录回填 collection_resource_index（component_kind='VEVENT'）
+-- 2) 仅当某日历所有 CLEAN 事件均具规范 remote_href 且已有 sync_token 时置 events_initialized=1；否则置 0 并清空 ctag/sync_token 触发重对账
+
+-- 2. 混合集合统一资源类型索引（解决 RFC 6578 集合级 sync-token 漏增量与无正文删除分类）
+CREATE TABLE collection_resource_index (
+    calendar_id TEXT NOT NULL REFERENCES calendars(id) ON DELETE CASCADE,
+    remote_href TEXT NOT NULL,
+    component_kind TEXT NOT NULL,                 -- VEVENT | VTODO | MIXED_UNSUPPORTED | UNKNOWN
+    etag TEXT,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (calendar_id, remote_href)
+);
+
+-- 3. 待办表（补齐 version/DTSTART/DURATION/有效截止；uid 可空供缺 UID 异常资源隔离）
+CREATE TABLE todos (
+    id TEXT PRIMARY KEY,
+    calendar_id TEXT NOT NULL REFERENCES calendars(id) ON DELETE CASCADE,
+    uid TEXT,                                     -- 缺 UID 畸形资源为 NULL 并置 quarantine_reason
+    remote_href TEXT,
+    etag TEXT,
+    version INTEGER NOT NULL DEFAULT 1,           -- 每次本地修改递增，供 put_attempts.entity_version 引用
+    icalendar_data TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    description TEXT,
+    status TEXT NOT NULL DEFAULT 'NEEDS-ACTION',  -- NEEDS-ACTION | COMPLETED | IN-PROCESS | CANCELLED
+    percent_complete INTEGER,
+    priority INTEGER NOT NULL DEFAULT 0,          -- 0=无, 1-4=高, 5=中, 6-9=低
+    dtstart_is_all_day INTEGER NOT NULL DEFAULT 0,
+    dtstart_epoch_ms INTEGER,
+    dtstart_date TEXT,
+    duration_spec TEXT,                           -- 原 DURATION 字面值（仅无 DUE 时推导有效截止）
+    due_is_all_day INTEGER NOT NULL DEFAULT 0,
+    due_epoch_ms INTEGER,                         -- 显式 DUE（NULL=无显式截止）
+    due_date TEXT,                                -- 全天截止 YYYY-MM-DD
+    effective_due_epoch_ms INTEGER,               -- 排序、逾期与提醒判定用（DUE 优先，否则 DTSTART+DURATION，否则 NULL）
+    timezone_id TEXT,
+    is_floating INTEGER NOT NULL DEFAULT 0,
+    completed_at_ms INTEGER,
+    parent_uid TEXT,                              -- RELATED-TO;RELTYPE=PARENT
+    rrule TEXT,
+    reminder_minutes INTEGER,                     -- 主 VALARM 偏移分钟，NULL=不提醒
+    quarantine_reason TEXT,                       -- 非空表示畸形/缺UID/COUNT=0/不支持混合资源，只读隔离
+    sync_status TEXT NOT NULL DEFAULT 'CLEAN',
+    conflict_remote_ics TEXT,
+    conflict_remote_etag TEXT,
+    conflict_remote_href TEXT,
+    conflict_remote_deleted INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    deleted_at_ms INTEGER,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX uniq_todos_cal_href ON todos(calendar_id, remote_href) WHERE remote_href IS NOT NULL;
+CREATE INDEX idx_todos_cal_status_due ON todos(calendar_id, status, effective_due_epoch_ms);
+CREATE INDEX idx_todos_parent_uid ON todos(calendar_id, parent_uid) WHERE parent_uid IS NOT NULL;
+
+-- 4. 待办 Outbox 与等价恢复不变量表（只存 content_fp 指纹，不冗余复制整份正文）
+CREATE TABLE todo_outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    todo_id TEXT NOT NULL UNIQUE REFERENCES todos(id) ON DELETE CASCADE,
+    generation INTEGER NOT NULL DEFAULT 1,
+    op_kind TEXT NOT NULL,                        -- CREATE | UPDATE | MOVE | DELETE
+    target_calendar_id TEXT NOT NULL,
+    target_href TEXT,
+    old_calendar_id TEXT,
+    old_remote_href TEXT,
+    old_etag TEXT,
+    confirmed_target_href TEXT,
+    confirmed_target_ics TEXT,
+    confirmed_target_etag TEXT,
+    source_deleted INTEGER NOT NULL DEFAULT 0,
+    source_delete_etag TEXT,
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    next_attempt_at_ms INTEGER,
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE todo_put_attempts (
+    attempt_no INTEGER PRIMARY KEY AUTOINCREMENT,
+    todo_id TEXT NOT NULL REFERENCES todos(id) ON DELETE CASCADE,
+    generation INTEGER NOT NULL,
+    op_kind TEXT NOT NULL,
+    calendar_id TEXT NOT NULL,
+    href TEXT NOT NULL,
+    icalendar_data TEXT NOT NULL,
+    entity_version INTEGER NOT NULL,              -- 对应 todos.version
+    cond_kind TEXT NOT NULL,                      -- IF_NONE_MATCH_ANY | IF_MATCH | NONE
+    cond_etag TEXT,
+    result TEXT NOT NULL,                         -- UNKNOWN | REJECTED | CONFIRMED
+    direct_etag TEXT,
+    created_at_ms INTEGER NOT NULL
+);
+CREATE INDEX idx_todo_put_attempts ON todo_put_attempts(todo_id, generation);
+
+CREATE TABLE todo_tag_pairs (
+    todo_id TEXT NOT NULL REFERENCES todos(id) ON DELETE CASCADE,
+    href TEXT NOT NULL,
+    etag TEXT NOT NULL,
+    content_fp TEXT NOT NULL,                     -- 规范表示 SHA-256（与 EventRepository 一致，不冗余存全文）
+    source TEXT NOT NULL,                         -- PULL | GET | PUT | MOVE_TARGET | RESTORE
+    generation INTEGER NOT NULL,
+    observed_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (todo_id, href, etag)
+);
+
+CREATE TABLE todo_recreate_baselines (
+    todo_id TEXT NOT NULL REFERENCES todos(id) ON DELETE CASCADE,
+    href TEXT NOT NULL,
+    icalendar_data TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'CONFIRMED',       -- CONFIRMED | LEGACY
+    PRIMARY KEY (todo_id, href, icalendar_data)
+);
+
+CREATE TABLE todo_shared_paths (
+    calendar_id TEXT NOT NULL REFERENCES calendars(id) ON DELETE CASCADE,
+    path_key TEXT NOT NULL,
+    PRIMARY KEY (calendar_id, path_key)
+);
+
+-- 5. 重复待办「归档 + 推进」两步幂等操作日志（不设级联删，活跃期间禁止硬删丢失恢复证据）
+CREATE TABLE todo_recurrence_ops (
+    master_todo_id TEXT NOT NULL,
+    slot_key TEXT NOT NULL,                       -- 原始周期槽位（如 D:2026-12-20 或 T:20261220T090000Z）
+    origin_calendar_id TEXT NOT NULL,
+    master_uid TEXT NOT NULL,
+    master_href TEXT,
+    master_etag TEXT,
+    master_generation INTEGER NOT NULL,
+    origin_rrule TEXT NOT NULL,
+    expected_next_due TEXT,                       -- 预期推进后锚点，供 412 收敛核对（防误认手工改期）
+    expected_next_rrule TEXT,                     -- 含递减后的 COUNT
+    archive_uid TEXT NOT NULL,                    -- 确定性生成，防双端并发重复归档
+    archive_href TEXT NOT NULL,                   -- 确定性归档路径 <calPath>/<archiveUid>.ics
+    archive_todo_id TEXT,
+    archive_etag TEXT,
+    archive_content_fp TEXT,                      -- 归档语义指纹（忽略 DTSTAMP/COMPLETED 等易变时间）
+    state TEXT NOT NULL,                          -- PENDING | ARCHIVE_CONFIRMED | MASTER_CONFIRMED | DONE | CONFLICT
+    last_error TEXT,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (master_todo_id, slot_key)
+);
+
+-- 6. 通讯录集合与联系人表（补齐 version，uid 可空供异常隔离，独立系统冲突快照）
+CREATE TABLE addressbooks (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    remote_url TEXT NOT NULL UNIQUE,
+    display_name TEXT NOT NULL,
+    is_local_readonly INTEGER NOT NULL DEFAULT 0,
+    remote_readonly INTEGER NOT NULL DEFAULT 0,
+    supports_sync_token INTEGER NOT NULL DEFAULT 0,
+    ctag TEXT,
+    sync_token TEXT,
+    initialized INTEGER NOT NULL DEFAULT 0,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE contacts (
+    id TEXT PRIMARY KEY,
+    addressbook_id TEXT NOT NULL REFERENCES addressbooks(id) ON DELETE CASCADE,
+    uid TEXT,                                     -- 缺 UID 畸形资源为 NULL 并置 quarantine_reason
+    remote_href TEXT,
+    etag TEXT,
+    version INTEGER NOT NULL DEFAULT 1,           -- 每次本地修改递增，供 put_attempts.entity_version 引用
+    vcard_data TEXT NOT NULL,                     -- 完整 vCard 原文（未编辑行物理保留）
+    vcard_version TEXT NOT NULL DEFAULT '3.0',
+    quarantine_reason TEXT,                       -- 非空表示 vCard 4.0 / 缺UID / 重复SOURCE_ID / 无法解析，只读隔离
+    display_name TEXT NOT NULL DEFAULT '',
+    structured_name TEXT,
+    phones_json TEXT,
+    emails_json TEXT,
+    org TEXT,
+    title TEXT,
+    bday TEXT,
+    note TEXT,
+    sync_status TEXT NOT NULL DEFAULT 'CLEAN',
+    conflict_remote_vcard TEXT,
+    conflict_remote_etag TEXT,
+    conflict_remote_href TEXT,
+    conflict_remote_deleted INTEGER NOT NULL DEFAULT 0,
+    system_conflict_snapshot_json TEXT,           -- 独立于远端冲突快照，支持三方分叉完整保留
+    system_conflict_version INTEGER,
+    last_error TEXT,
+    deleted_at_ms INTEGER,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX uniq_contacts_ab_href ON contacts(addressbook_id, remote_href) WHERE remote_href IS NOT NULL;
+CREATE INDEX idx_contacts_ab_name ON contacts(addressbook_id, display_name);
+
+-- 7. 联系人 Outbox 与等价恢复不变量表（tag_pairs 只存指纹，防止含大 PHOTO 的 vCard 膨胀）
+CREATE TABLE contact_outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    contact_id TEXT NOT NULL UNIQUE REFERENCES contacts(id) ON DELETE CASCADE,
+    generation INTEGER NOT NULL DEFAULT 1,
+    op_kind TEXT NOT NULL,                        -- CREATE | UPDATE | MOVE | DELETE
+    target_addressbook_id TEXT NOT NULL,
+    target_href TEXT,
+    old_addressbook_id TEXT,
+    old_remote_href TEXT,
+    old_etag TEXT,
+    confirmed_target_href TEXT,
+    confirmed_target_vcard TEXT,
+    confirmed_target_etag TEXT,
+    source_deleted INTEGER NOT NULL DEFAULT 0,
+    source_delete_etag TEXT,
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    next_attempt_at_ms INTEGER,
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE contact_put_attempts (
+    attempt_no INTEGER PRIMARY KEY AUTOINCREMENT,
+    contact_id TEXT NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+    generation INTEGER NOT NULL,
+    op_kind TEXT NOT NULL,
+    addressbook_id TEXT NOT NULL,
+    href TEXT NOT NULL,
+    vcard_data TEXT NOT NULL,
+    entity_version INTEGER NOT NULL,              -- 对应 contacts.version
+    cond_kind TEXT NOT NULL,
+    cond_etag TEXT,
+    result TEXT NOT NULL,                         -- UNKNOWN | REJECTED | CONFIRMED
+    direct_etag TEXT,
+    created_at_ms INTEGER NOT NULL
+);
+CREATE INDEX idx_contact_put_attempts ON contact_put_attempts(contact_id, generation);
+
+CREATE TABLE contact_tag_pairs (
+    contact_id TEXT NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+    href TEXT NOT NULL,
+    etag TEXT NOT NULL,
+    content_fp TEXT NOT NULL,                     -- 规范表示 SHA-256（避免复制含大 PHOTO 原文）
+    source TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    observed_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (contact_id, href, etag)
+);
+
+CREATE TABLE contact_recreate_baselines (
+    contact_id TEXT NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+    href TEXT NOT NULL,
+    vcard_data TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'CONFIRMED',
+    PRIMARY KEY (contact_id, href, vcard_data)
+);
+
+CREATE TABLE contact_shared_paths (
+    addressbook_id TEXT NOT NULL REFERENCES addressbooks(id) ON DELETE CASCADE,
+    path_key TEXT NOT NULL,
+    PRIMARY KEY (addressbook_id, path_key)
+);
+
+-- 8. 通讯录已确认系统基线表（仅存已确认共同祖先，绝不提前写入未确认改动）
+CREATE TABLE system_contact_links (
+    contact_id TEXT PRIMARY KEY REFERENCES contacts(id) ON DELETE CASCADE,
+    account_generation INTEGER NOT NULL,
+    system_raw_contact_id INTEGER NOT NULL,       -- RawContacts._ID（严禁用聚合 Contacts._ID）
+    system_source_id TEXT NOT NULL,               -- RawContacts.SOURCE_ID（账户代次内唯一）
+    last_system_version INTEGER,                  -- 已确认对齐的 RawContacts.VERSION
+    last_aligned_system_snapshot_json TEXT NOT NULL, -- 已确认的系统可表达字段规范快照（含 prop_id）
+    last_aligned_vcard_data TEXT NOT NULL,        -- 已确认的完整 vCard 原文基线
+    last_aligned_etag TEXT,
+    synced_at_ms INTEGER NOT NULL,
+    UNIQUE (account_generation, system_raw_contact_id),
+    UNIQUE (account_generation, system_source_id)
+);
+
+-- 9. 联系人跨库待确认操作日志（与已确认基线严格分离，支撑崩溃恢复与条件重试）
+CREATE TABLE contact_pending_system_ops (
+    contact_id TEXT PRIMARY KEY REFERENCES contacts(id) ON DELETE CASCADE,
+    account_generation INTEGER NOT NULL,
+    op_kind TEXT NOT NULL,                        -- ACK_DIRTY | ACK_DELETE | MIRROR_CREATE | MIRROR_UPDATE | MIRROR_DELETE
+    target_raw_contact_id INTEGER,
+    target_source_id TEXT,
+    expected_version INTEGER,                     -- 断言用 RawContacts.VERSION
+    local_generation INTEGER,                     -- 关联的 contact_outbox.generation
+    input_system_snapshot_json TEXT,              -- 本次摄入时读到的系统快照
+    candidate_system_snapshot_json TEXT,          -- 确认生效后才晋升写入 last_aligned_*
+    candidate_vcard_data TEXT,
+    candidate_etag TEXT,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+```
+
+**资源级授权证据矩阵**（`todo_*` 与 `contact_*` 统一遵循与现行 `EventRepository` / `OutboxRepository` 等价的证据纪律）：
+
+| 证据类型 | 能否授权覆盖 (`If-Match`) | 能否授权删除 | 备注 |
+|---|---|---|---|
+| 强 ETag + `tag_pairs` 指纹匹配 | 可以 | 可以 | 与现行 `EventRepository` 强配对规则一致 |
+| 弱 ETag / 无标签 / 缺指纹旧配对 | **禁止** | **禁止** | 仅作路径提示，须重新 `GET` 核实并配对 |
+| `put_attempts.result = UNKNOWN` | 仅在 `GET` 匹配同一尝试内容时认领 | **禁止** | 未获确认的试探性写入不得删远端 |
+| `put_attempts.result = REJECTED` | **禁止** | **禁止** | 仅作失败残留路径提示 |
+| `recreate_baselines.kind = LEGACY` | **禁止** | **禁止** | 升级遗留基线只提示路径 |
+| 在途写入路径被墓碑接手 | — | 仅转移已确认尝试 | 与 `OutboxRepository` 墓碑尝试转移规则一致 |
+
+提醒表复用与分阶段启用：现有 `fired_reminders` 以 `reminder_key` 为主键，`snoozes` 仅外键引用 `calendars(id)`，表本身可复用；S2 完成 `AlarmIdCodec`（保留 `a1.` 并新增 `ta1.`）、`FiredKeyCodec`（保留 `f1.` 并新增 `tf1.`，`tf1.` 继续携带 `expectedAtS`）及 `ReminderPlanner` 改造，**直到 S4 完成 `ReminderDelivery`/`ReminderReceiver`/`ReminderScheduler` 全链投递改造前，严禁实际生成待办 snooze**。
+
+### 13.4 无损引擎扩展：vCard 3.0 与 `VTODO`
+1. **vCard 3.0 引擎（`core/vcard/`）**：
+   - **无损定义**：未修改的逻辑属性逐字保留其原始物理行（含原有折行形态）；仅被修改或新增的属性按 RFC 2426 / UTF-8 75 字节安全折行重新序列化（修改/新建行统一使用 `CRLF`）。
+   - 解析兼容 `CRLF`/`LF`、BOM、任意长度未折行长行、`[ \t]` 续行；参数解析大小写不敏感，完整支持 `TYPE=HOME,VOICE`、多组 `TYPE=`、带引号参数；完整保留属性组前缀与关联标签（如 `item1.TEL` + `item1.X-ABLabel`）、`N`/`ADR`/`ORG` 中转义分隔符与空槽位、重复电话号码及其顺序与 `PREF`、内联 Base64 `PHOTO` 及未知 `X-*`。
+   - **按实例定点编辑/删除**：系统端删除某一个电话或邮箱时，依据 `prop_id` 映射到对应 vCard 属性实例定点移除，禁止重建整个 `TEL`/`EMAIL` 列表导致未知参数丢失；编辑时更新 `REV`（若原卡存在或新建时写入时间戳）。
+   - **隔离策略**：vCard 4.0 或无法可靠解析的资源写入 `quarantine_reason`，UI 与 SyncAdapter 均保持只读，禁止转换覆盖原文。
+2. **`VTODO` 引擎（`core/ical/`）**：
+   - 复用 `IcsDocument` 通用组件树；收紧 `IcsEditor.removeComponents()` 防止异常资源误删 `VTODO`。
+   - **资源分类策略**：① 同一集合内的独立 `VEVENT` 与 `VTODO` 资源正常支持；② 单资源内异常混有 `VEVENT`+`VTODO` 或多个不同 UID → `quarantine_reason` 只读隔离；③ 同 UID 主任务含 `RECURRENCE-ID` 分离组件 → 整体保留、v1 标为只读不可破坏性修改。
+   - **VALARM 拆分**：将现行 `DefaultIcsEditor.kt` 中的提醒编解码逻辑抽为共享语法辅助，分别封装 `VEVENT`（`DTSTART` 锚点）与 `VTODO`（`DUE` / `DTSTART` / 绝对时刻锚点），保留多条提醒与未知 `ACTION` 原文；**没有有效截止时间**（`effective_due_epoch_ms == NULL`）的任务即使含 `VALARM` 也只保留原文、不触发到期提醒（`DTSTART + DURATION` 推导有效截止后正常提醒）。
+   - **时间模型边界**：
+
+     | 场景 | 存储与显示口径 |
+     |---|---|
+     | 仅 `DTSTART`、无 `DUE` | 保留原 `DTSTART`，`effective_due_epoch_ms = NULL`，按无截止任务展示且不发到期提醒 |
+     | `DTSTART + DURATION` | 推导 `effective_due_epoch_ms`（排序/逾期/提醒统一使用它），编辑时不与 `DUE` 同时写入 |
+     | `DTSTART + DUE` | 保持值类型与有效先后关系，重复推进时等跨度联动 |
+     | 全天 `DUE;VALUE=DATE` | 当日结束前可操作，次日本地午夜转逾期；提醒用默认墙钟时间（如 09:00） |
+     | 精确 `DUE` | `now >= due` 即转逾期 |
+     | 仅 `DUE` 重复任务 | 兼容读取时以 `DUE` 为推进锚点；新建标准重复任务统一写入 `DTSTART` + `DUE`（RFC 5545 §3.3.10） |
+
+3. **重复待办幂等归档与推进（`VTodoRecurrenceAdvancer`）**：
+   - **确定性归档 UID 与路径**：由 `(masterUid, slotKey)` 确定性推导 `archive_uid` 与 `archive_href`（`<calPath>/<archiveUid>.ics`），并在 `todo_recurrence_ops` 冻结 `origin_calendar_id`、`master_uid/href/etag/generation`、`origin_rrule`、`expected_next_due/rrule`、`archive_content_fp`。
+   - **并发归档与 `no-uid-conflict` 处理**：`PUT If-None-Match: *` 若命中 `412` 或 `403 no-uid-conflict`（RFC 4791 §5.3.2.1，他端使用了不同 href），按 UID 定位已有归档并比对**语义指纹**（忽略 `DTSTAMP`/`COMPLETED` 等易变时间）；若完全一致则收敛为 `ARCHIVE_CONFIRMED`；若已被他端编辑分叉则保留对方副本并置 `CONFLICT`，绝不盲覆。
+   - **`COUNT` / `UNTIL` 语义**：
+     - 若原 `RRULE` 含 `COUNT=N`：非法 `COUNT=0` 置 `quarantine_reason` 隔离；当 `N == 1` 时不再生成归档副本，直接将主任务设为 `STATUS:COMPLETED`、`PERCENT-COMPLETE:100`、`COMPLETED:<now>` 并保留原 `RRULE`（取消完成时清空状态回到活跃态）；当 `N > 1` 时推进后主任务写入 `COUNT=(N-1)`，**严禁原样保留旧 `COUNT`**；
+     - 若含 `UNTIL`：下一期超过 `UNTIL` 时直接收敛为已完成；
+     - 完整测试月末（31 号）、闰年 2 月 29 日、DST 边界及跨多期逾期。
+   - **两步远端恢复与互斥**：`todo_recurrence_ops` 持久化 `PENDING → ARCHIVE_CONFIRMED → MASTER_CONFIRMED → DONE`；活跃日志未收敛前**禁止**硬删主任务、**禁止**对主任务发起 `MOVE`、改写 `RRULE`/`COUNT` 或再次完成（UI 提示等待或先消解）；主任务更新遇 412 重读远端时，须核对远端符合 `expected_next_due` 与 `expected_next_rrule` 才判定他端已完成该期，**仅凭日期晚于 `slotKey` 不得视为完成**（防止手工改期被误吞）。
+   - **子任务规则**：v1 禁止单个带活跃父子关系的待办跨集合 `MOVE`（避免 `parent_uid` 跨集合断裂）；渲染层做环检测与孤儿任务根级展示；父任务推进下一期时子任务维持原 `parent_uid` 与自身状态，归档副本不继承活跃子任务。
+
+### 13.5 协议扩展：CardDAV、CalDAV `VTODO` 与混合集合游标
+- **HTTP 层复用**：`OkHttpCalDavClient` 保持不变，已支持 `put` 自定义 `contentType`（CardDAV 用 `text/vcard; charset=utf-8`）；`report()` 必须由调用方显式传 `depth = 0` 给 `addressbook-multiget`（默认仍为 `1`）。
+- **发现链**：
+  - `CalDAV`：`PROPFIND` 增查 `supported-calendar-component-set`（缺失存 `UNKNOWN`，按 RFC 4791 §5.2.3 视为支持全部）；
+  - `CardDAV`：独立 `/.well-known/carddav` → `current-user-principal` → `addressbook-home-set` → `PROPFIND Depth:1` 识别 `card:addressbook`（回退策略同 CalDAV），结果独立写入 `addressbooks`。
+- **混合集合统一游标（RFC 6578 安全性）**：
+  - `sync-collection` 与 `ctag` 是物理集合级游标，**禁止**由 `VEVENT` 与 `VTODO` 各自推进同一 token；
+  - 仅当该物理集合上**全部已启用通道**均满足 `*_initialized = 1` 时，才允许因 `ctag` / `sync_token` 未变而快速跳过；
+  - 统一按物理集合拉取增量变更，依正文组件类型或 `collection_resource_index` 分发；无正文删除响应依次查索引、现有 `events`/`todos`、Outbox 源目标路径，仍无法判定时**标记集合重对账**（禁止悄悄推进 token 漏删或永久卡死）；
+  - 新开启 `todos_enabled`（或停用后重开任一通道）时，置对应 `*_initialized = 0` 执行全量缺失对账，其间不得独立推进物理集合 token；仅当全部启用通道分页完整落盘且校验**原 `sync_token`、启用状态与初始化状态未在同步期间变更（CAS）**时，才原子推进集合游标。分页失败严禁推进游标或执行缺失删除对账，已落盘页面支持幂等重放。
+- **CardDAV 拉取、原文保真与超限降级**：
+  - 优先 `sync-collection`；全量兜底发无筛选 `addressbook-query`（仅取 href + etag），再发 `addressbook-multiget`（`Depth: 0`）；
+  - 批大小同时受**条数上限（50–100 条）**与预估字节预算约束；若因未知大 `PHOTO` 超限或失败，自动二分拆批直至单资源降级 `GET`（并配对强 ETag；若服务器对 XML 内联 `address-data` 做过换行规范化且需要严格原文表示，也允许通过 `GET` 校对）；单条失败、分页未尽或 DAV 属性错误时保留游标与旧数据；`.vcf` 路径生成与无 ETag 补查走独立 vCard 路径，绝不调用 ICS 解析器。
+
+### 13.6 通讯录 `ContactsContract` SyncAdapter 架构与三方冲突模型
+1. **组件与清单（无日历 SyncAdapter）**：
+   - `CalWidgetAccountService`：账户类型经 Gradle `resValue` 写入 `@string/account_type`（值为 `${applicationId}.account`），确保 `authenticator.xml`、`syncadapter_contacts.xml` 与代码同源（不假定普通 XML 自动展开 manifest placeholder）；凭据仅存 `EncryptedSharedPreferences`，不写入 `AccountManager` 明文密码；
+   - `ContactsSyncAdapterService`：`contentAuthority = "com.android.contacts"`、`supportsUploading = "true"`、`allowParallelSyncs = "false"`，与主应用同进程共享唯一 `SyncCoordinator`；
+   - 权限声明：仅新增 `READ_CONTACTS`、`WRITE_CONTACTS`、`READ_SYNC_SETTINGS`、`WRITE_SYNC_SETTINGS`（不声明 `READ_CALENDAR` / `WRITE_CALENDAR`）。
+2. **状态建模与开关同源绑定**：
+   - 独立跟踪 **7 项状态**：`serverSyncEnabled`、`systemSyncRequested`、`accountExists`、`isSyncable`（三态：`1` / `0` / `-1` 未知）、`systemSyncAuto`、`runtimePermissionGranted`、`masterSyncAuto`；
+   - `SyncToggleCoordinator` 注册 `SyncStatusObserver` 并在应用启动/回到前台时主动对账；关闭 `serverSyncEnabled` 时联动停用系统同步；后台 `onPerformSync` 发现无权限或已停用时立即安全退出（绝不弹窗）。
+3. **四阶段排他同步与跨库确认（严禁提前覆盖已确认基线）**：
+   1. **系统变更摄入**（仅查询本应用 `ACCOUNT_TYPE + ACCOUNT_NAME` 名下的 `RawContacts` `DIRTY=1` / `DELETED=1`，连同 `Data` 与 `VERSION`；导入/克隆导致 `SOURCE_ID` 重复时隔离核对）：
+      - **先恢复挂起的 `contact_pending_system_ops`**：重读对应 `RawContacts` 核实上一轮 `applyBatch` 是否已实际生效（若已生效则将 `candidate_*` 晋升为 `system_contact_links.last_aligned_*` 并清除 pending；若未生效且版本已变则丢弃旧 pending 重新合并）；
+      - 新建系统行先分配稳定 `contact.id` 与 `SOURCE_ID`（写回后**重读最新 `RawContacts.VERSION`**）；
+      - 与**已确认的** `system_contact_links.last_aligned_system_snapshot_json` 做属性级三方合并（准确区分「系统删号码 A」与「远端加号码 C」），基于 `last_aligned_vcard_data` 外科编辑并保留 `PHOTO`/`X-ABLabel`/`X-*`；
+      - **先提交 SQLite 事务**：写入 merged vCard、`contact_outbox` 并在 `contact_pending_system_ops` 写入 `ACK_DIRTY`/`ACK_DELETE`、`expected_version`、`input_system_snapshot_json` 与 `candidate_*`，**绝不提前覆盖 `last_aligned_*`**；
+      - **单次无 yield `applyBatch`**（带 `CALLER_IS_SYNCADAPTER=true`）：以 `ContentProviderOperation.newAssertQuery` 同时校验 `ACCOUNT_TYPE`、`ACCOUNT_NAME`、`RawContacts._ID`、`SOURCE_ID`、`VERSION == expected_version` 且命中行数 `== 1`，通过后才清除 `DIRTY`（或删除墓碑）；断言失败立即中止整批，保留旧 `last_aligned_*` 与 pending 等下轮重读合并；断言通过后再将 `candidate_*` 晋升写入 `last_aligned_*` 并清除 pending。
+   2. **Push `contact_outbox` → Radicale**：对存在未结算 `ACK_DIRTY` / `ACK_DELETE` pending 的联系人，**暂缓推送旧 Outbox 操作**（防止用户撤销/再改未摄入前推送过期数据）；其余按 §13.3 恢复原语正常推送。
+   3. **Pull Radicale → SQLite**（遇 412 分叉写入 `conflict_remote_*`）。
+   4. **SQLite → `ContactsContract` 镜像**（同样通过 `contact_pending_system_ops` 登记 `MIRROR_CREATE` / `MIRROR_UPDATE` / `MIRROR_DELETE` + **条件 `applyBatch` 断言 `VERSION`**，禁止先查 `VERSION` 再无条件写 `Data`；确认成功后再更新 `last_aligned_*` 与 `last_system_version`；跳过 `CONFLICT` 或存在未核实 pending 的实体）。
+4. **交叉状态矩阵（简表）**：
+
+   | 本地 SQLite \ 系统端 | 系统未改 | 系统新增 | 系统修改 | 系统删除 |
+   |---|---|---|---|---|
+   | `CLEAN` | 无操作 | 分配身份并入队 `CREATE` | 字段级合入并入队 `UPDATE` | 入队 `DELETE` |
+   | `NEW_LOCAL` | 镜像写入系统 | 按 `SOURCE_ID` 关联 | 标记 `system_conflict` | 取消未上传 `CREATE`（或入未知结果核实） |
+   | `MODIFIED_LOCAL` / `MOVE` | 待 Push 后镜像 | — | 三方字段合并；同字段分叉则置 `system_conflict` | 置 `system_conflict`（不静默删） |
+   | `DELETED_LOCAL` | 推送后清理系统行 | — | 置 `system_conflict`（不静默丢编辑） | 合并为单次远端 `DELETE` |
+   | `CONFLICT` / `ERROR` | 禁止镜像覆盖 | — | 保留独立 `system_conflict_snapshot_json` | 保留待人工消解 |
+
+5. **异常退出与 `SyncResult` 映射**：账户被移除、权限撤销、关闭开关均只清理/挂起映射状态（账户重建时递增 `accounts.account_generation`），绝不生成远端 `DELETE`；Android `SyncStats` 无取消/超时专用计数器——取消按协程取消退出（不累加错误计数），超时与网络故障归入 `stats.numIoExceptions`，401 鉴权归入 `stats.numAuthExceptions`，解析异常归入 `stats.numParseExceptions`，冲突计数归入 `stats.numConflictDetectedExceptions`；`SyncRequest` 合并 `categories: Set<SyncCategory>` 与 `triggerReason`。
+
+### 13.7 桌面挂件扩容、路由与调度
+- **5 个原生挂件**（保留 `Widget2x2Receiver`、`Widget4x2Receiver`）：
+  - 新增 `TodoWidget2x2Receiver`（2×2 可拉伸）、`TodoWidget4x2Receiver`（4×2 可拉伸）、`FusionWidget4x2Receiver`（4×2，可拉伸至 `4×4` / `500dp×400dp`）。
+- **投影与确定性排序（`:core/domain/`）**：
+  - `WidgetTodoProjector`：过滤隐藏清单、剔除已完成/已取消，输出 `逾期 → 今日 → 未来到期 → 无日期`；子任务保留最多 2 级缩进（更深层级附提示符）；
+  - `WidgetFusionProjector`：三段输出——① **逾期置顶区**（每条只出现一次，组头带逾期总数角标，支持滚动）→ ② **`[今日, 今日+6]` 混排区**（未结束日程与到期未完成待办，同日内全天置顶、其余按时刻升序）→ ③ **无日期置底区**。
+- **渲染、稳定 ID 与 `getViewTypeCount()`**：
+  - 新增 `TodoListService` / `FusionListService`，复用从 `AgendaRowIds` 抽出的通用稳定 ID 分配器（键加入 `ev:` / `td:` 前缀与槽位身份）；
+  - `FusionListService` 统一使用单一兼容行布局或精确声明 `getViewTypeCount()`（覆盖分组头、日程行、待办行、占位/空行）。
+- **点击路由与 `PendingIntent` 隔离（防串用）**：
+  - 顶栏 `+` 按钮按 `(widgetId, mode)` 使用独立 `requestCode` 与 `data` URI，**禁止**复用固定 `REQ_ADD` + `FLAG_UPDATE_CURRENT`；
+  - 融合挂件列表项使用类型化内部路由（`EVENT` → `WidgetEventDetailActivity`，`TODO` → `WidgetTodoDetailActivity`），校验实体类型与稳定身份；
+  - `WidgetQuickCreateActivity` 的 `onNewIntent` 同步处理模式切换与独立草稿恢复（切换「日程 / 待办」时保留已输入标题，隔离各自默认集合）。
+- **重绘调度边界**：
+  - `WidgetReceivers` 与 `WidgetRerenderScheduler` 统一注册与故障隔离刷新 5 个挂件；即使桌面只放待办挂件也继续预约重绘；
+  - 从**完整可见未截断数据集**计算 `min(下一条定时日程结束, 下一条待办跨入逾期, 次日 00:00)`；
+  - 明确现行机制使用 `AlarmManager.setAndAllowWhileIdle(RTC, ...)`（非精确、非唤醒），休眠期间存在系统调度容差，回到前台/解锁/手动刷新立即兜底重绘。
+
+### 13.8 首次引导、导航与设置页布局
+- **首次引导**：`欢迎与账户连接` → `发现集合（日历 / 待办 / 通讯录）` → `同步类别矩阵`（日历无系统同步；通讯录双层开关；任务「同步到系统」置灰附原因）→ `按需申请通讯录权限`（仅勾选开启系统接管时触发）。
+- **主界面导航**：`日历`（始终） / `待办`（开启任务服务器同步时） / `通讯录`（仅当「通讯录服务器同步=开 且 同步到系统=关」时显示）。
+- **设置页**：新增「同步类别与系统接管」卡片（含通讯录同源开关、账户与权限诊断、「打开系统账户设置」入口、冲突中心直达）；集合管理按「日历集合 / 待办清单 / 混合集合 / 通讯录集合」展示。
+
+### 13.9 演进里程碑（调整后 S0–S6）
+
+> 硬门禁：**每个里程碑 S0–S6** 都必须通过 `./gradlew :core:test :app:testDebugUnitTest :app:assembleDebug :app:lintDebug` 与 **`python3 scripts/verify_arch_guard.py`**；S1/S2/S3 必须附故障注入测试。
+
+| 里程碑 | 交付内容 | 关键验收 |
+|---|---|---|
+| **S0：一致性基线、分层守卫与全量 Schema v7** | 同步更新 `scripts/verify_arch_guard.py` 默认顺序与 `scripts/arch-baseline.json` `layer_order`（登记 `core.vcard` < `core.domain`、`core.carddav`、`app.syncadapter`）；**一次性落库全部 v7 DDL**（含 `account_generation`、`todos`/`contacts` 可空 `uid` 与 `version`、恢复表、`todo_recurrence_ops`、`collection_resource_index`、`system_contact_links` + `contact_pending_system_ops`）及存量回填与 `ensureCurrentOnOpen`；改造 `SyncContracts.kt` 执行接口携带 `categories`；提取物理集合级拉取编排与 CAS 游标提交；`QuickCreateViewModel` 过滤收口；`AppSettings` 开关模型 | 全量门禁 + 架构守卫 + 新库/正式 v6/遗留开发 v6 三路径迁移与索引回填测试 + 混合集合不漏删/不跳过及同步期开关关→开 ABA 并发测试 |
+| **S1：资源级恢复原语、CardDAV 与无损 vCard 3.0** | 抽取 `ResourcePutAttempt`/`TagPair`（仅指纹）/`RecreateBaseline`/`SharedPath`/`MoveSourceGuard`；`core/vcard/`、`core/carddav/`、`ContactRepository` 与授权证据矩阵实现 | `MockWebServer` 故障注入（丢响应、PUT 无 ETag、412 冲突、跨集合 MOVE、`multiget Depth:0`、按字节二分拆批与 `GET` 回退、长行/`TYPE=`/`X-ABLabel`/vCard 4.0 与缺 UID 隔离） |
+| **S2：`VTODO` 引擎、重复推进与提醒编解码** | 拆出共享 VALARM 语法辅助并保护 `IcsEditor.removeComponents()`；`VTodoEditor`、时间模型（`DTSTART`/`DURATION`/`DUE` 统一有效截止提醒口径）、子任务（环检测/禁跨集合移动）；`VTodoRecurrenceAdvancer` + `todo_recurrence_ops` 冻结版本与互斥规则；升级 `AlarmIdCodec`/`FiredKeyCodec`/`ReminderPlanner`（**暂不产生待办 snooze，待 S4 放行**） | `COUNT` 递减/`COUNT=1`/`COUNT=0`/月末闰年 DST、并发归档与 `no-uid-conflict`、两步写入崩溃续跑与活跃互斥（含普通字段编辑改 generation、归档后主任务远端删/改期冲突）、412 手工改期不误吞、混合集合隔离、`a1.`/`ta1.` 混合编码测试 |
+| **S3：通讯录 `ContactsContract` SyncAdapter 双向接管** | `CalWidgetAccountService`（`resValue` `@string/account_type`）、`ContactsSyncAdapterService`、`SystemContactsBridge`、`ContactThreeWayMerger`、`SyncToggleCoordinator`（7 项状态、`SyncStatusObserver`、按需权限、取消/超时 `SyncResult` 映射） | `emulator-5554` + 故障注入测试：条件 `applyBatch` 断言失败不覆盖已确认基线（含失败后用户撤销修改不得误推旧 Outbox）、`MIRROR_CREATE` 账户内 `SOURCE_ID` 不存在断言、删除成功按墓碑结算、`pending_system_ops` 崩溃核实、删号 vs 加号三方合并、账户移除/权限撤销不删远端、重绑递增代次对账（HyperOS 专项列待真机授权验收） |
+| **S4：引导、设置、待办 UI、按需通讯录 UI 与提醒投递** | Onboarding 矩阵、设置页接管与冲突入口、待办视图（缩进/折叠/已完成/移动限制）、按需基础通讯录 UI、`ReminderDelivery`/`ReminderReceiver`/`ReminderScheduler` 全链投递改造并开放待办 snooze | 全量门禁 + 混合 snooze 跨重启、完成后旧通知失效、重复推进旧槽位失效、旧版本升级兼容、`emulator-5554` 冒烟 |
+| **S5：待办 2×2/4×2 与融合 4×2 挂件** | `WidgetTodoProjector`、`WidgetFusionProjector`、**3 个新 Receiver + 2 个新 ListService**（精确 `getViewTypeCount()`）、稳定 ID 复用、独立 `PendingIntent`、类型化路由、`WidgetTodoDetailActivity`、`SWITCHABLE` 双草稿、`WidgetRerenderScheduler` 5 挂件扩展 | 全量门禁 + `emulator-5554` 实测五挂件并存、仅待办挂件重绘、混排/逾期置顶/无日期置底、模式切换不串草稿 |
+| **S6：综合回归与文档收口** | 端到端回归、升级恢复测试、性能/体积检查、更新 `CHANGELOG.md` 与 `AGENTS.md` 现行说明（真机 HyperOS 通讯录专项清单单独列出） | 全量门禁 + `verify_arch_guard.py` 全绿 + 模拟器回归报告 |

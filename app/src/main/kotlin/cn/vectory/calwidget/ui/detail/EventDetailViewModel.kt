@@ -64,7 +64,7 @@ data class EventDetailUiState(
     val zone: ZoneId = ZoneId.systemDefault(),
 ) {
     val title: String get() = (occurrence?.effective?.summary ?: parsed?.summary ?: event?.summary).orEmpty().ifBlank { "(无标题)" }
-    val writable: Boolean get() = calendar?.isVisible == true && calendar.isEditable && !mutating
+    val writable: Boolean get() = calendar?.isVisible == true && calendar.isEventEditable && !mutating
     val canDelete: Boolean get() = writable && occurrence != null && event?.syncStatus in EDITABLE_STATUSES && event?.deletedAtMs == null
     val editId: String? get() = masterEditorRowId?.takeIf { canDelete }
     val editableWithError: Boolean get() = resourceRecovery && writable && isError && event?.deletedAtMs == null && event?.recurrenceId == null
@@ -76,7 +76,7 @@ data class EventDetailUiState(
     /** 远端确有可恢复版本且仓库允许还原时才放开（步骤 1 残留、遗留无源清理记录及无快照异物场景均不允许）。 */
     val canRestoreRemote: Boolean get() = resourceRecovery && writable && restorableRemote != false &&
         event?.let { it.conflictRemoteIcs != null || (it.syncStatus == SyncStatus.CONFLICT && it.conflictRemoteDeleted) } == true
-    val readonly: Boolean get() = calendar?.isEditable != true || seriesSummary
+    val readonly: Boolean get() = calendar?.isEventEditable != true || seriesSummary
     val recurring: Boolean get() = occurrence?.id is OccurrenceId.Recurring
     val orphan: Boolean get() = recurring && occurrence?.master == null
 }

@@ -95,6 +95,7 @@ DETAILED_PACKAGES = {"core.ical"}
 # Lowest layer first. The baseline file is authoritative; this is only the bootstrap order.
 DEFAULT_LAYER_ORDER = [
     "core.model",
+    "core.vcard",
     "core.ical.syntax",
     "core.ical",
     "core.ical.edit",
@@ -105,8 +106,10 @@ DEFAULT_LAYER_ORDER = [
     "core.read",
     "core.dav",
     "core.caldav",
+    "core.carddav",
     "core.sync",
     "app.data",
+    "app.syncadapter",
     "app.di",
     "app.reminder",
     "app.widget",

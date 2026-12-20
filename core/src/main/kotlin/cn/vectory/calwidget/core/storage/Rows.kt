@@ -15,10 +15,12 @@ internal fun SqlRow.longOrNull(i: Int): Long? = if (isNull(i)) null else long(i)
 internal fun SqlRow.stringOrNull(i: Int): String? = if (isNull(i)) null else string(i)
 internal fun SqlRow.localDateOrNull(i: Int): LocalDate? = stringOrNull(i)?.let { LocalDate.parse(it) }
 
-internal const val ACCOUNT_COLUMNS = "id, server_url, username, display_name, principal_url, home_set_url, created_at_ms, updated_at_ms"
+internal const val ACCOUNT_COLUMNS =
+    "id, server_url, username, display_name, principal_url, home_set_url, created_at_ms, updated_at_ms, account_generation"
 internal const val CALENDAR_COLUMNS =
     "id, account_id, remote_url, display_name, remote_color, local_color, is_visible, is_local_readonly, remote_readonly, " +
-        "supports_sync_token, ctag, sync_token, sort_order, updated_at_ms"
+        "supports_sync_token, ctag, sync_token, sort_order, updated_at_ms, " +
+        "declared_components, events_enabled, todos_enabled, events_initialized, todos_initialized, channel_revision"
 internal const val EVENT_COLUMNS =
     "id, calendar_id, uid, remote_href, etag, icalendar_data, summary, description, location, is_all_day, start_epoch_ms, end_epoch_ms, " +
         "all_day_start_date, all_day_end_date_excl, timezone_id, is_floating, rrule, recurrence_id, reminder_minutes, sync_status, " +
@@ -41,6 +43,7 @@ internal fun SqlRow.toAccount(): Account = Account(
     homeSetUrl = stringOrNull(5),
     createdAtMs = long(6),
     updatedAtMs = long(7),
+    accountGeneration = long(8).toInt(),
 )
 
 internal fun SqlRow.toCalendar(): Calendar = Calendar(
@@ -58,6 +61,12 @@ internal fun SqlRow.toCalendar(): Calendar = Calendar(
     syncToken = stringOrNull(11),
     sortOrder = long(12).toInt(),
     updatedAtMs = long(13),
+    declaredComponents = Calendar.DeclaredComponents.fromStorageKey(stringOrNull(14)),
+    eventsEnabled = bool(15),
+    todosEnabled = bool(16),
+    eventsInitialized = bool(17),
+    todosInitialized = bool(18),
+    channelRevision = long(19),
 )
 
 internal fun SqlRow.toEvent(): Event = Event(

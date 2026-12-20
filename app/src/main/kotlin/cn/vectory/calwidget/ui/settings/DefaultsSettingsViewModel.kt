@@ -20,7 +20,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
-/** 默认值页可选的日历（仅可编辑日历：已显示且非只读）。 */
+/** 默认值页可选的日历（仅可编辑日程的日历：已显示、非只读且接收日程；不含仅待办的专用集合）。 */
 data class CalendarChoice(val id: String, val displayName: String, val color: String?)
 
 data class DefaultsUiState(
@@ -53,7 +53,7 @@ class DefaultsSettingsViewModel @Inject constructor(
     fun refreshCalendars() {
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                calendars.value = calendarRepository.list().filter { it.isEditable }.map { CalendarChoice(it.id, it.displayName, it.effectiveColor) }
+                calendars.value = calendarRepository.list().filter { it.isEventEditable }.map { CalendarChoice(it.id, it.displayName, it.effectiveColor) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

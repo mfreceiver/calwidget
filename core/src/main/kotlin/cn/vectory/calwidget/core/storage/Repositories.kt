@@ -18,18 +18,35 @@ class AccountRepository(
         val now = clock()
         return db.transaction { tx ->
             tx.exec(
-                """INSERT INTO accounts (id, server_url, username, display_name, principal_url, home_set_url, created_at_ms, updated_at_ms)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """INSERT INTO accounts (id, server_url, username, display_name, principal_url, home_set_url, created_at_ms, updated_at_ms, account_generation)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(id) DO UPDATE SET
                        server_url = excluded.server_url,
                        username = excluded.username,
                        display_name = excluded.display_name,
                        principal_url = excluded.principal_url,
                        home_set_url = excluded.home_set_url,
-                       updated_at_ms = excluded.updated_at_ms""",
-                account.id, account.serverUrl, account.username, account.displayName, account.principalUrl, account.homeSetUrl, now, now,
+                       updated_at_ms = excluded.updated_at_ms,
+                       account_generation = excluded.account_generation""",
+                account.id, account.serverUrl, account.username, account.displayName, account.principalUrl, account.homeSetUrl,
+                now, now, account.accountGeneration,
             )
             tx.query("$SELECT_ACCOUNT WHERE id = ? LIMIT 1", account.id) { it.toAccount() }.first()
+        }
+    }
+
+    /** 原子递增单账户代次（重建/重绑账户时调用，防旧系统映射串绑），返回递增后的代次。 */
+    fun incrementAccountGeneration(): Int {
+        val now = clock()
+        return db.transaction { tx ->
+            tx.exec(
+                "UPDATE accounts SET account_generation = account_generation + 1, updated_at_ms = ? WHERE id = ?",
+                now, SINGLE_ACCOUNT_ID,
+            )
+            check(tx.changes() == 1L) { "单账户记录不存在，无法递增 account_generation" }
+            tx.query("SELECT account_generation FROM accounts WHERE id = ? LIMIT 1", SINGLE_ACCOUNT_ID) {
+                it.long(0).toInt()
+            }.first()
         }
     }
 
@@ -61,8 +78,9 @@ class CalendarRepository(
         db.transaction { tx ->
             tx.exec(
                 """INSERT INTO calendars (id, account_id, remote_url, display_name, remote_color, local_color, is_visible, is_local_readonly,
-                        remote_readonly, supports_sync_token, ctag, sync_token, sort_order, updated_at_ms)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        remote_readonly, supports_sync_token, ctag, sync_token, sort_order, updated_at_ms,
+                        declared_components, events_enabled, todos_enabled, events_initialized, todos_initialized, channel_revision)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(id) DO UPDATE SET
                        account_id = excluded.account_id,
                        remote_url = excluded.remote_url,
@@ -76,9 +94,17 @@ class CalendarRepository(
                        ctag = excluded.ctag,
                        sync_token = excluded.sync_token,
                        sort_order = excluded.sort_order,
-                       updated_at_ms = excluded.updated_at_ms""",
+                       updated_at_ms = excluded.updated_at_ms,
+                       declared_components = excluded.declared_components,
+                       events_enabled = excluded.events_enabled,
+                       todos_enabled = excluded.todos_enabled,
+                       events_initialized = excluded.events_initialized,
+                       todos_initialized = excluded.todos_initialized,
+                       channel_revision = excluded.channel_revision""",
                 stored.id, stored.accountId, stored.remoteUrl, stored.displayName, stored.remoteColor, stored.localColor, stored.isVisible,
                 stored.isLocalReadonly, stored.remoteReadonly, stored.supportsSyncToken, stored.ctag, stored.syncToken, stored.sortOrder, stored.updatedAtMs,
+                stored.declaredComponents.storageKey, stored.eventsEnabled, stored.todosEnabled, stored.eventsInitialized, stored.todosInitialized,
+                stored.channelRevision,
             )
         }
         return stored
@@ -96,21 +122,151 @@ class CalendarRepository(
         }
     }
 
-    /** 发现阶段仅刷新集合名称、远端颜色与远端只读标记；绝不触碰 `ctag` 与 `sync_token`，避免覆盖并发还原刚清空的拉取游标。 */
+    /** 发现阶段仅刷新集合名称、远端颜色、远端只读标记及可选的宣告组件能力；绝不触碰 `ctag` 与 `sync_token`，避免覆盖并发还原刚清空的拉取游标。 */
     fun updateDiscoveredMeta(
         id: String,
         displayName: String,
         remoteColor: String?,
         remoteReadonly: Boolean,
+        declaredComponents: Calendar.DeclaredComponents? = null,
     ): Calendar? {
         val now = clock()
         return db.transaction { tx ->
+            if (declaredComponents != null) {
+                tx.exec(
+                    """UPDATE calendars SET display_name = ?, remote_color = ?, remote_readonly = ?, declared_components = ?, updated_at_ms = ?
+                       WHERE id = ?""",
+                    displayName, remoteColor, remoteReadonly, declaredComponents.storageKey, now, id,
+                )
+            } else {
+                tx.exec(
+                    """UPDATE calendars SET display_name = ?, remote_color = ?, remote_readonly = ?, updated_at_ms = ?
+                       WHERE id = ?""",
+                    displayName, remoteColor, remoteReadonly, now, id,
+                )
+            }
+            tx.selectCalendarById(id)
+        }
+    }
+
+    /**
+     * 原子更新集合的日程/待办通道启用开关。
+     * - 只要任一通道开关发生变更，即递增单调 `channel_revision`（防止关→开回到同组布尔值绕过 CAS 的 ABA 漏洞）；
+     * - 若某通道由关闭（0）切换为开启（1），同时把对应的 `*_initialized` 置 0 以触发完整重对账。
+     * 返回更新后的行（集合不存在返回 null）。
+     */
+    fun updateChannelFlags(id: String, eventsEnabled: Boolean, todosEnabled: Boolean): Calendar? {
+        val now = clock()
+        return db.transaction { tx ->
+            val current = tx.selectCalendarById(id) ?: return@transaction null
+            val changed = current.eventsEnabled != eventsEnabled || current.todosEnabled != todosEnabled
+            val nextRevision = if (changed) current.channelRevision + 1L else current.channelRevision
+            val nextEventsInitialized = if (!current.eventsEnabled && eventsEnabled) false else current.eventsInitialized
+            val nextTodosInitialized = if (!current.todosEnabled && todosEnabled) false else current.todosInitialized
             tx.exec(
-                """UPDATE calendars SET display_name = ?, remote_color = ?, remote_readonly = ?, updated_at_ms = ?
+                """UPDATE calendars SET events_enabled = ?, todos_enabled = ?, events_initialized = ?, todos_initialized = ?,
+                        channel_revision = ?, updated_at_ms = ?
                    WHERE id = ?""",
-                displayName, remoteColor, remoteReadonly, now, id,
+                eventsEnabled, todosEnabled, nextEventsInitialized, nextTodosInitialized, nextRevision, now, id,
             )
             tx.selectCalendarById(id)
+        }
+    }
+
+    /**
+     * 在单一事务内以 CAS 方式提交拉取游标与通道初始化状态。
+     * - 当原 `syncToken`、`ctag`、`eventsEnabled`、`todosEnabled`、`eventsInitialized`、`todosInitialized`、`channelRevision`
+     *   任一不符时，**保留并发写入状态**并直接返回 `false`；
+     * - 当 CAS 匹配且 [keepCursorResetIf] 返回 `true` 时（如拉取期释放了 owned 路径或存在删除探测墓碑），
+     *   在同一事务内**清空游标**（`ctag = NULL, sync_token = NULL`）并返回 `false`，确保下轮不会快速跳过重读；
+     * - 当 CAS 匹配且未触发重置时，原子写入新游标与目标初始化状态并返回 `true`。
+     */
+    fun commitPullCursorCas(
+        id: String,
+        expectedSyncToken: String?,
+        expectedCtag: String?,
+        expectedEventsEnabled: Boolean,
+        expectedTodosEnabled: Boolean,
+        expectedEventsInitialized: Boolean,
+        expectedTodosInitialized: Boolean,
+        newSupportsSyncToken: Boolean,
+        newCtag: String?,
+        newSyncToken: String?,
+        newEventsInitialized: Boolean,
+        newTodosInitialized: Boolean,
+        expectedChannelRevision: Long,
+        keepCursorResetIf: ((SqlTx) -> Boolean)? = null,
+    ): Boolean {
+        val now = clock()
+        return db.transaction { tx ->
+            val current = tx.selectCalendarById(id) ?: return@transaction false
+            val matches = current.syncToken == expectedSyncToken &&
+                current.ctag == expectedCtag &&
+                current.eventsEnabled == expectedEventsEnabled &&
+                current.todosEnabled == expectedTodosEnabled &&
+                current.eventsInitialized == expectedEventsInitialized &&
+                current.todosInitialized == expectedTodosInitialized &&
+                current.channelRevision == expectedChannelRevision
+            if (!matches) return@transaction false
+            if (keepCursorResetIf?.invoke(tx) == true) {
+                tx.exec(
+                    "UPDATE calendars SET supports_sync_token = ?, ctag = NULL, sync_token = NULL, updated_at_ms = ? WHERE id = ?",
+                    newSupportsSyncToken, now, id,
+                )
+                return@transaction false
+            }
+            tx.exec(
+                """UPDATE calendars SET supports_sync_token = ?, ctag = ?, sync_token = ?,
+                        events_initialized = ?, todos_initialized = ?, updated_at_ms = ?
+                   WHERE id = ?""",
+                newSupportsSyncToken, newCtag, newSyncToken, newEventsInitialized, newTodosInitialized, now, id,
+            )
+            tx.changes() == 1L
+        }
+    }
+
+    /** 仅当游标与通道修订号仍匹配快照时才清空 `sync_token`（403/409/412 失效恢复防覆盖并发写入）。 */
+    fun clearSyncTokenIfMatches(
+        id: String,
+        expectedSyncToken: String?,
+        expectedCtag: String?,
+        expectedChannelRevision: Long,
+    ): Boolean {
+        val now = clock()
+        return db.transaction { tx ->
+            val current = tx.selectCalendarById(id) ?: return@transaction false
+            if (current.syncToken != expectedSyncToken ||
+                current.ctag != expectedCtag ||
+                current.channelRevision != expectedChannelRevision
+            ) {
+                return@transaction false
+            }
+            tx.exec("UPDATE calendars SET sync_token = NULL, updated_at_ms = ? WHERE id = ?", now, id)
+            tx.changes() == 1L
+        }
+    }
+
+    /** 持久化标记集合需要完整重对账（如混合集合出现未知无正文删除）：原子清空游标并置 `events_initialized = 0`。 */
+    fun markNeedsFullReconcileIfMatches(
+        id: String,
+        expectedSyncToken: String?,
+        expectedCtag: String?,
+        expectedChannelRevision: Long,
+    ): Boolean {
+        val now = clock()
+        return db.transaction { tx ->
+            val current = tx.selectCalendarById(id) ?: return@transaction false
+            if (current.syncToken != expectedSyncToken ||
+                current.ctag != expectedCtag ||
+                current.channelRevision != expectedChannelRevision
+            ) {
+                return@transaction false
+            }
+            tx.exec(
+                "UPDATE calendars SET ctag = NULL, sync_token = NULL, events_initialized = 0, updated_at_ms = ? WHERE id = ?",
+                now, id,
+            )
+            tx.changes() == 1L
         }
     }
 
@@ -153,6 +309,22 @@ class CalendarRepository(
     fun clearSyncToken(id: String) {
         db.transaction { tx -> tx.exec("UPDATE calendars SET sync_token = NULL, updated_at_ms = ? WHERE id = ?", clock(), id) }
     }
+
+    /** 物理集合资源类型索引读写（委托同包 [CollectionResourceIndexRepository]，供同步引擎保持窄依赖）。 */
+    fun getIndexedResourceKind(calendarId: String, remoteHref: String): String? =
+        CollectionResourceIndexRepository(db, clock).get(calendarId, remoteHref)?.componentKind?.storageKey
+
+    fun upsertIndexedResource(calendarId: String, remoteHref: String, componentKindKey: String, etag: String?) {
+        val kind = ResourceComponentKind.fromStorageKey(componentKindKey)
+        CollectionResourceIndexRepository(db, clock).upsert(calendarId, remoteHref, kind, etag)
+    }
+
+    fun deleteIndexedResource(calendarId: String, remoteHref: String) {
+        CollectionResourceIndexRepository(db, clock).delete(calendarId, remoteHref)
+    }
+
+    fun listIndexedResourceHrefs(calendarId: String): List<String> =
+        CollectionResourceIndexRepository(db, clock).listByCalendar(calendarId).map { it.remoteHref }
 
     /** 删除日历；`ON DELETE CASCADE` 连带删除其事件与 outbox。 */
     fun delete(id: String) {

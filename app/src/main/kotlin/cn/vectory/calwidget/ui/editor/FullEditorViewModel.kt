@@ -178,9 +178,9 @@ class FullEditorViewModel @Inject constructor(
                 _state.value = _state.value.copy(loading = false, eventId = eventIdArg, eventMissing = true)
                 return@launch
             }
-            deleteSnapshot = detail?.takeIf { validMaster && it.calendar?.isEditable == true }
+            deleteSnapshot = detail?.takeIf { validMaster && it.calendar?.isEventEditable == true }
             deleteZone = zone
-            val editable = allCalendars.filter { it.isEditable }
+            val editable = allCalendars.filter { it.isEventEditable }
             val form = savedStateHandle.get<Bundle>(KEY_FORM)
             val restored = if (existing != null) {
                 val sourceEvent = occurrence?.seriesMasterEvent?.takeIf { validMaster } ?: existing
@@ -194,8 +194,8 @@ class FullEditorViewModel @Inject constructor(
                 form?.let { _state.value.restoreForm(it) }
                     ?: loadNew(handoff, prefs.timedReminderMinutes, prefs.allDayReminder)
             }
-            // 已有事件所属日历若已不可编辑（被隐藏或变为只读），仍保留在候选里，保存时不静默挪到别的日历。
-            val own = if (existing != null) allCalendars.firstOrNull { it.id == restored.calendarId }?.takeIf { !it.isEditable } else null
+            // 已有事件所属日历若已不可编辑日程（被隐藏、变为只读或不接收日程），仍保留在候选里，保存时不静默挪到别的日历。
+            val own = if (existing != null) allCalendars.firstOrNull { it.id == restored.calendarId }?.takeIf { !it.isEventEditable } else null
             val choices = editable + listOfNotNull(own)
             val selected = listOfNotNull(restored.calendarId, prefs.defaultCalendarId)
                 .firstOrNull { id -> choices.any { it.id == id } } ?: editable.firstOrNull()?.id

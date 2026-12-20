@@ -7,7 +7,7 @@
 - **包名 / ApplicationId**：`cn.vectory.calwidget`（`debug` 构建后缀 `.debug`；`namespace = "cn.vectory.calwidget"`）。
 - **目标平台**：小米 HyperOS 4 手机（Android 14+，`minSdk = 34`，`targetSdk = 34`，`compileSdk = 35`，真机 ABI 为 `arm64-v8a`，模拟器调试 ABI 为 `x86_64`）。
 - **语言**：纯中文单语言 UI，不引入多语言切换器。
-- **核心架构**：本地优先 SQLite（不依赖 Android 系统 `CalendarProvider`）+ 直连单账户 Radicale CalDAV 双向同步 + 原生 AppWidget 桌面挂件（`RemoteViews` + `RemoteViewsService`，2×2、4×2；不用 Jetpack Glance，其列表在 HyperOS 上不渲染）+ 链式 `AlarmManager` 本地提醒。
+- **核心架构**：`0.7.2` 现行基线为本地优先 SQLite（不依赖 Android 系统 `CalendarProvider`）+ 直连单账户 Radicale CalDAV 双向同步 + 原生 AppWidget 桌面挂件（`RemoteViews` + `RemoteViewsService`，2×2、4×2；不用 Jetpack Glance，其列表在 HyperOS 上不渲染）+ 链式 `AlarmManager` 本地提醒。已确认的套件化演进目标（见 [`docs/REQUIREMENTS.md`](docs/REQUIREMENTS.md) §9 与 [`docs/DESIGN.md`](docs/DESIGN.md) §13）：日历继续保持私有 SQLite（**不接入**系统 `CalendarProvider`），扩展通讯录 CardDAV 与仅限通讯录的真双向 `SyncAdapter`（`ContactsContract`）、优先独立集合并兼容混合集合的待办 `VTODO`（任务不同步到系统）及待办/融合原生挂件（共 5 个）。
 - **唯一事实源**：需求以 [`docs/REQUIREMENTS.md`](docs/REQUIREMENTS.md) 为准，技术方案与里程碑以 [`docs/DESIGN.md`](docs/DESIGN.md) 为准。
 
 ## 2. 环境与依赖基线（对齐 `dshdroid`）

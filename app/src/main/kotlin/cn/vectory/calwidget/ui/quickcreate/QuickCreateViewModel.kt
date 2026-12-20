@@ -202,7 +202,8 @@ internal class QuickCreateViewModel(
         viewModelScope.launch {
             val prefs = settings.settings.first()
             val all = withContext(Dispatchers.IO) { calendars.list() }
-            val editable = all.filter { it.isEditable }
+            // 只接收日程的集合才能作为候选：未来启用仅待办（todos_enabled = 1）的专用集合不得混入选择器，也不得被兜底选中。
+            val editable = all.filter { it.isEventEditable }
             val now = ZonedDateTime.now(zone)
             val date = dateArg?.let { runCatching { LocalDate.parse(it) }.getOrNull() } ?: now.toLocalDate()
             val presetTime = timeArg?.let { runCatching { LocalTime.parse(it) }.getOrNull() }

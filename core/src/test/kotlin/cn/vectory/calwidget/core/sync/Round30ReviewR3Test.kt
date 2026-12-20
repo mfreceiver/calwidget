@@ -342,8 +342,19 @@ class Round30ReviewR3Test {
         JdbcSqlDatabase(path).use { old ->
             cn.vectory.calwidget.core.storage.Round30EarlierSchemaMigrator.migrate(old)
             assertEquals(6, old.userVersion())
-            AccountRepository(old).upsert(Account(Account.SINGLE_ACCOUNT_ID, "http://localhost", "local", "", null, null, 1, 1))
-            CalendarRepository(old).upsert(Calendar("home", Account.SINGLE_ACCOUNT_ID, home, "home", null, null, true, false, false, true, null, null, 0, 1))
+            old.transaction { tx ->
+                tx.exec(
+                    """INSERT INTO accounts (id, server_url, username, display_name, principal_url, home_set_url, created_at_ms, updated_at_ms)
+                       VALUES (?, 'http://localhost', 'local', '', NULL, NULL, 1, 1)""",
+                    Account.SINGLE_ACCOUNT_ID,
+                )
+                tx.exec(
+                    """INSERT INTO calendars (id, account_id, remote_url, display_name, remote_color, local_color, is_visible, is_local_readonly,
+                            remote_readonly, supports_sync_token, ctag, sync_token, sort_order, updated_at_ms)
+                       VALUES ('home', ?, ?, 'home', NULL, NULL, 1, 0, 0, 1, NULL, NULL, 0, 1)""",
+                    Account.SINGLE_ACCOUNT_ID, home,
+                )
+            }
             old.transaction { tx ->
                 tx.exec("INSERT INTO events (id,calendar_id,uid,remote_href,icalendar_data,start_epoch_ms,end_epoch_ms,created_at_ms,updated_at_ms) VALUES ('event','home',?,?,?,0,0,1,1)", uid, home + name, body)
                 tx.exec("INSERT INTO sync_outbox (event_id,op_kind,target_calendar_id,old_remote_href,created_at_ms) VALUES ('event','MOVE','home',?,1)", home + name)
@@ -473,9 +484,22 @@ class Round30ReviewR3Test {
                     tx.exec("PRAGMA user_version = ${migration.to}")
                 }
             }
-            AccountRepository(legacy) { now }.upsert(Account(Account.SINGLE_ACCOUNT_ID, fake.baseUrl, "mar", "mar", null, null, now, now))
-            val legacyCalendars = CalendarRepository(legacy) { now }
-            legacyCalendars.upsert(checkNotNull(calendars.get("home")))
+            val homeCal = checkNotNull(calendars.get("home"))
+            legacy.transaction { tx ->
+                tx.exec(
+                    """INSERT INTO accounts (id, server_url, username, display_name, principal_url, home_set_url, created_at_ms, updated_at_ms)
+                       VALUES (?, ?, 'mar', 'mar', NULL, NULL, ?, ?)""",
+                    Account.SINGLE_ACCOUNT_ID, fake.baseUrl, now, now,
+                )
+                tx.exec(
+                    """INSERT INTO calendars (id, account_id, remote_url, display_name, remote_color, local_color, is_visible, is_local_readonly,
+                            remote_readonly, supports_sync_token, ctag, sync_token, sort_order, updated_at_ms)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    homeCal.id, homeCal.accountId, homeCal.remoteUrl, homeCal.displayName, homeCal.remoteColor, homeCal.localColor,
+                    homeCal.isVisible, homeCal.isLocalReadonly, homeCal.remoteReadonly, homeCal.supportsSyncToken, homeCal.ctag, homeCal.syncToken,
+                    homeCal.sortOrder, homeCal.updatedAtMs,
+                )
+            }
             legacy.transaction { tx ->
                 val insertEvent = "INSERT INTO events (id,calendar_id,uid,remote_href,etag,icalendar_data,summary,start_epoch_ms,end_epoch_ms,sync_status,deleted_at_ms,created_at_ms,updated_at_ms) VALUES (?, 'home', ?, ?, ?, ?, '旧库', 0, 0, 'DELETED_LOCAL', 1, 1, 1)"
                 tx.exec(insertEvent, "probe", "v5-probe", null, null, probeBody)
@@ -486,6 +510,7 @@ class Round30ReviewR3Test {
                 tx.exec("INSERT INTO sync_put_submissions (event_id,href,icalendar_data,event_version,rejected) VALUES ('probe',?,?,1,0)", probePath, probeBody)
             }
             SchemaMigrator.migrate(legacy)
+            val legacyCalendars = CalendarRepository(legacy) { now }
             val legacyOutbox = OutboxRepository(legacy) { now }
             var nextId = 0
             val legacyEvents = EventRepository(legacy, editor, zone, { now }, { "fresh-${++nextId}" }, legacyOutbox)

@@ -17,6 +17,25 @@ data class CalDavCredentials(
     val password: String,
 )
 
+/** 同步类别（日历事件 / 待办 / 通讯录）。 */
+enum class SyncCategory {
+    EVENTS,
+    TODOS,
+    CONTACTS;
+
+    companion object {
+        val ALL: Set<SyncCategory> = entries.toSet()
+    }
+}
+
+/** 单一同步类别的执行结果摘要。 */
+data class SyncCategoryResult(
+    val attempted: Boolean = false,
+    val skipped: Boolean = false,
+    val pulled: Int = 0,
+    val issues: List<SyncIssue> = emptyList(),
+)
+
 /** 一轮同步的结果摘要（供 UI 状态条与诊断页展示）。 */
 data class SyncReport(
     /** 阶段 A：远端发现到的日历数、其中新入库的数量。 */
@@ -39,6 +58,8 @@ data class SyncReport(
     val startedAtMs: Long = 0,
     val finishedAtMs: Long = 0,
     val issues: List<SyncIssue> = emptyList(),
+    /** 按同步类别拆分的结果摘要（未请求类别可省略或标为 `skipped = true`）。 */
+    val categoryResults: Map<SyncCategory, SyncCategoryResult> = emptyMap(),
 ) {
     val duration: Duration get() = Duration.ofMillis((finishedAtMs - startedAtMs).coerceAtLeast(0))
     val hasConflicts: Boolean get() = pushConflicts + pulledConflicts > 0
@@ -60,6 +81,12 @@ interface SyncEngine {
      * 单个日历或事件的失败以 [SyncReport.issues] 返回。
      */
     suspend fun sync(credentials: CalDavCredentials, forceFullPull: Boolean = false): SyncReport
+
+    /**
+     * 按完整 [SyncRequest] 执行一轮同步（携带 [SyncRequest.categories] 与触发来源 [SyncRequest.source]）。
+     * 默认实现转发至双参 [sync] 以兼容既有简化替身。
+     */
+    suspend fun sync(request: SyncRequest): SyncReport = sync(request.credentials, request.forceFullPull || request.reset)
 }
 
 enum class SyncRunState { IDLE, SYNCING, RESETTING }
@@ -70,6 +97,7 @@ data class SyncRequest(
     val forceFullPull: Boolean = false,
     val reset: Boolean = false,
     val source: SyncSource = SyncSource.LOCAL_CHANGE,
+    val categories: Set<SyncCategory> = SyncCategory.ALL,
 )
 
 /** 同一临界区管理排队、升级与退出；排他锁同时保护账户切换和每轮同步。 */
@@ -100,7 +128,8 @@ class SyncCoordinator(
         forceFullPull: Boolean = false,
         source: SyncSource = SyncSource.MANUAL,
         reset: Boolean = false,
-    ): SyncReport = enqueue(SyncRequest(credentials, forceFullPull, reset, source)).await()
+        categories: Set<SyncCategory> = SyncCategory.ALL,
+    ): SyncReport = enqueue(SyncRequest(credentials, forceFullPull, reset, source, categories)).await()
 
     fun requestSync(
         credentials: CalDavCredentials,
@@ -108,8 +137,9 @@ class SyncCoordinator(
         source: SyncSource = SyncSource.LOCAL_CHANGE,
         reset: Boolean = false,
         onlyIfIdle: Boolean = false,
+        categories: Set<SyncCategory> = SyncCategory.ALL,
     ) {
-        enqueue(SyncRequest(credentials, forceFullPull, reset, source), onlyIfIdle)
+        enqueue(SyncRequest(credentials, forceFullPull, reset, source, categories), onlyIfIdle)
     }
 
     private fun enqueue(request: SyncRequest, onlyIfIdle: Boolean = false): CompletableDeferred<SyncReport> {
@@ -126,6 +156,7 @@ class SyncCoordinator(
                         previous.source == SyncSource.MANUAL -> SyncSource.MANUAL
                         else -> request.source
                     },
+                    categories = previous.categories + request.categories,
                 )
                 return existing.result
             }
@@ -165,7 +196,7 @@ class SyncCoordinator(
                     val report = try {
                         request = prepare(request) ?: return@withLock SyncReport()
                         if (request.reset) _state.value = SyncRunState.RESETTING
-                        engine.sync(request.credentials, request.forceFullPull || request.reset)
+                        engine.sync(request.copy(forceFullPull = request.forceFullPull || request.reset))
                     } catch (e: Exception) {
                         val issue = syncIssue(SyncPhase.SYNC, e)
                         SyncReport(errors = listOf(issue.message), issues = listOf(issue))
