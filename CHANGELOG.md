@@ -31,6 +31,7 @@
 ### Fixed
 
 - 发版 tag 注释丢失 `### Changed` 等小节标题：`git tag -a` 默认的 `strip` 清理把以 `#` 开头的行当注释删除，而 release 正文取自 tag 注释；改为 `--cleanup=whitespace` 只修剪首尾空行。
+- 发版 APK 断言脚本 `scripts/release_assert_apk.sh` 只识别旧版 apksigner 的「`Signer #1 certificate DN:`」输出，build-tools 37 起改为按签名方案逐行输出（「`V2 Signer: certificate DN:`」），导致签名正确的产物被误判为「签名者数量 0」；现按「所有已验证方案的签名者证书去重后恰为 1 张」断言，兼容新旧格式，Source Stamp 不计入。
 - **模拟器（`emulator-5554` / API 35，对接本地 Radicale）全套功能回归发现并修复**：
   - **待办页始终为空**：账户添加与服务器发现两条集合入库路径都不按集合宣告的 `supported-calendar-component-set` 推导通道，仅含 `VTODO` 或混合集合的待办通道保持关闭；现按宣告能力与「同步类别与系统接管」开关推导默认通道，未分类集合再次发现时自动修正分类。
   - **通讯录服务器同步从不拉取**：`DefaultSyncEngine` 没有通讯录分支，仅系统 `SyncAdapter` 被调度时才同步；现接入可选 `contactSync`（仅请求通讯录时不再触发日历发现），应用内「立即同步」、同步类别开关变更与本地写入都会同步通讯录并请求系统 `SyncAdapter` 立即运行。

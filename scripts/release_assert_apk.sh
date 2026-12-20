@@ -42,22 +42,34 @@ AAPT2=$BT_DIR/aapt2
 pass "apksigner verify 通过"
 
 CERTS=$("$APKSIGNER" verify --print-certs "$APK_PATH" 2>/dev/null) || fail "apksigner --print-certs 失败"
-SIGNER_LINES=$(grep -c '^Signer #[0-9]* certificate DN:' <<< "$CERTS" || true)
-[[ "$SIGNER_LINES" -eq 1 ]] || fail "签名者数量必须恰为 1，实际: $SIGNER_LINES"
+# apksigner 的 --print-certs 输出格式随 build-tools 版本变化：≤36 为「Signer #1 certificate DN: ...」，
+# ≥37 按已验证的签名方案逐行输出（「V2 Signer: certificate DN: ...」「V3.0 Signer: (minSdkVersion=..) certificate DN: ...」）。
+# 两种格式都以「<标签> certificate DN: <主体>」「<标签> certificate SHA-256 digest: <hex>」描述每一个签名者，
+# 因此按「所有已验证方案的签名者证书去重后恰为 1 张」断言单一签名者（Source Stamp 不是 APK 签名者，不计入）。
+SIGNER_DN_LINES=$(grep -E ' certificate DN: ' <<< "$CERTS" | grep -v '^Source Stamp' || true)
+SIGNER_LINES=$(grep -c . <<< "$SIGNER_DN_LINES" || true)
+[[ "$SIGNER_LINES" -ge 1 ]] || fail "未输出任何签名者证书"
+# 同一方案内出现第 2 个及以上签名者（旧格式「Signer #2 certificate DN:」、新格式「V2 Signer #2: certificate DN:」）即拒绝
+MULTI_LINES=$(grep -E 'Signer #[0-9]+' <<< "$SIGNER_DN_LINES" | grep -vE 'Signer #1[ :]' || true)
+[[ -z "$MULTI_LINES" ]] || fail "签名者数量必须恰为 1，实际多于 1：
+$MULTI_LINES"
 
-DN=$(sed -nE "s/^Signer #1 certificate DN: (.*)\$/\1/p" <<< "$CERTS")
-DN_LC=${DN,,}
+CERT_SHA_LIST=$(grep -E ' certificate SHA-256 digest: ' <<< "$CERTS" | grep -v '^Source Stamp' \
+  | sed -E 's/^.* certificate SHA-256 digest: //' | tr 'A-F' 'a-f' | sort -u || true)
+CERT_SHA_COUNT=$(grep -c . <<< "$CERT_SHA_LIST" || true)
+[[ "$CERT_SHA_COUNT" -eq 1 ]] \
+  || fail "签名者证书必须恰为 1 张，实际: $CERT_SHA_COUNT（$(paste -sd, <<< "$CERT_SHA_LIST")）"
+CERT_SHA=$(head -1 <<< "$CERT_SHA_LIST")
+
+DN_LIST=$(sed -E 's/^.* certificate DN: //' <<< "$SIGNER_DN_LINES" | sort -u)
+DN_LC=${DN_LIST,,}
 if [[ "$DN_LC" == *"cn=android debug"* ]]; then
-  fail "拒绝 debug 签名主体: $DN"
+  fail "拒绝 debug 签名主体: $DN_LIST"
 fi
 
-CERT_SHA=$(sed -nE 's/^Signer #1 certificate SHA-256 digest: ([0-9a-fA-F]+)$/\1/p' <<< "$CERTS" | tr 'A-F' 'a-f')
-[[ -n "$CERT_SHA" ]] || fail "无法提取签名证书 SHA256"
-SHA_COUNT=$(grep -c '^Signer #1 certificate SHA-256 digest:' <<< "$CERTS" || true)
-[[ "$SHA_COUNT" -eq 1 ]] || fail "SHA256 digest 行必须恰为 1，实际: $SHA_COUNT"
 [[ "$CERT_SHA" == "${EXPECT_SHA,,}" ]] \
   || fail "签名证书 SHA256 不一致（实际 $CERT_SHA，期望 $EXPECT_SHA）"
-pass "单一签名者、非 debug 主体、证书 SHA256 一致"
+pass "单一签名者（$DN_LIST）、非 debug 主体、证书 SHA256 一致"
 
 # ─── 2. badging 断言 ─────────────────────────────────────────────────────
 BADGING=$("$AAPT2" dump badging "$APK_PATH" 2>/dev/null) || fail "aapt2 dump badging 失败"
