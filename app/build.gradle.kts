@@ -88,6 +88,9 @@ android {
         versionName = appVersionName
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
+        // S3 通讯录系统接管：账户类型经 resValue 注入 @string/account_type，使 authenticator.xml / syncadapter_contacts.xml
+        // 与代码同源（不假定普通 XML 会展开 manifest placeholder，见 DESIGN §13.6）
+        resValue("string", "account_type", "cn.vectory.calwidget.account")
     }
 
     buildTypes {
@@ -95,6 +98,8 @@ android {
             // 模拟器调试包：独立包名 + x86_64 ABI，可与 release 共存
             applicationIdSuffix = ".debug"
             ndk { abiFilters += setOf("x86_64") }
+            // 调试包使用独立账户类型，避免与 release 包的账户在系统账户列表里混淆
+            resValue("string", "account_type", "cn.vectory.calwidget.debug.account")
         }
         release {
             vcsInfo { include = false }
@@ -128,6 +133,7 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+        resValues = true
     }
 
     packaging {

@@ -119,6 +119,11 @@ class SyncCoordinator(
         block()
     }
 
+    /** 在与账户切换及常规同步相同的排他锁内执行跨库任务（供同进程 `ContactsSyncAdapterService` 复用）。 */
+    suspend fun runExclusive(block: suspend () -> Unit) = exclusive.withLock {
+        block()
+    }
+
     suspend fun syncNow(
         credentials: CalDavCredentials,
         forceFullPull: Boolean = false,

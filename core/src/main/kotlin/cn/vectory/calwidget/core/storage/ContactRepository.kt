@@ -722,6 +722,113 @@ class ContactRepository(
         }
     }
 
+    /**
+     * 回滚一次因系统端条件 `applyBatch` 断言失败而未获确认的 `ACK_DIRTY` 本地合并：
+     * 仅当 `contact_outbox.generation == expectedGeneration`、版本未发生合并后的并发本地编辑（[expectedVersion]）、
+     * 且当前状态仍为可回滚的 `MODIFIED_LOCAL`/`NEW_LOCAL` 时，精确恢复合并前的 vCard、字段、etag、状态与 outbox，
+     * 绝不覆盖合并前已拉取的远端变更或合并前已有的本地待推修改。
+     */
+    fun rollbackUnconfirmedSystemEdit(
+        id: String,
+        expectedGeneration: Long,
+        restoredVcard: String,
+        restoredFields: ContactFields,
+        restoredEtag: String?,
+        restoredStatus: ResourceSyncStatus = ResourceSyncStatus.CLEAN,
+        restoredOutbox: ContactOutboxRecord? = null,
+        expectedVersion: Int? = null,
+        restoredVcardVersion: String? = null,
+    ): Boolean {
+        val now = clock()
+        return db.transaction { tx ->
+            val currentOutbox = tx.selectContactOutbox(id) ?: return@transaction false
+            if (currentOutbox.generation != expectedGeneration) return@transaction false
+            val existing = tx.selectContactById(id) ?: return@transaction false
+            if (expectedVersion != null && existing.version != expectedVersion) return@transaction false
+            if (existing.syncStatus != ResourceSyncStatus.MODIFIED_LOCAL && existing.syncStatus != ResourceSyncStatus.NEW_LOCAL) {
+                return@transaction false
+            }
+            val nextVcardVersion = restoredVcardVersion ?: existing.vcardVersion
+            tx.exec(
+                """UPDATE contacts
+                   SET vcard_data = ?, vcard_version = ?, display_name = ?, structured_name = ?, phones_json = ?, emails_json = ?,
+                       org = ?, title = ?, bday = ?, note = ?, etag = ?, sync_status = ?, updated_at_ms = ?
+                   WHERE id = ?""",
+                restoredVcard,
+                nextVcardVersion,
+                restoredFields.displayName,
+                restoredFields.structuredName,
+                restoredFields.phonesJson,
+                restoredFields.emailsJson,
+                restoredFields.org,
+                restoredFields.title,
+                restoredFields.bday,
+                restoredFields.note,
+                restoredEtag,
+                restoredStatus.storageKey,
+                now,
+                id,
+            )
+            when {
+                restoredStatus == ResourceSyncStatus.CLEAN && restoredOutbox == null -> {
+                    tx.exec("DELETE FROM contact_outbox WHERE contact_id = ? AND generation = ?", id, expectedGeneration)
+                }
+                restoredOutbox != null -> {
+                    tx.exec(
+                        """UPDATE contact_outbox
+                           SET op_kind = ?, target_addressbook_id = ?, target_href = ?,
+                               old_addressbook_id = ?, old_remote_href = ?, old_etag = ?,
+                               confirmed_target_href = ?, confirmed_target_vcard = ?, confirmed_target_etag = ?,
+                               source_deleted = ?, source_delete_etag = ?,
+                               attempt_count = ?, last_error = ?, next_attempt_at_ms = ?
+                           WHERE contact_id = ? AND generation = ?""",
+                        restoredOutbox.opKind.storageKey,
+                        restoredOutbox.targetAddressbookId,
+                        restoredOutbox.targetHref,
+                        restoredOutbox.oldAddressbookId,
+                        restoredOutbox.oldRemoteHref,
+                        restoredOutbox.oldEtag,
+                        restoredOutbox.confirmedTargetHref,
+                        restoredOutbox.confirmedTargetVcard,
+                        restoredOutbox.confirmedTargetEtag,
+                        if (restoredOutbox.sourceDeleted) 1 else 0,
+                        restoredOutbox.sourceDeleteEtag,
+                        restoredOutbox.attemptCount,
+                        restoredOutbox.lastError,
+                        restoredOutbox.nextAttemptAtMs,
+                        id,
+                        expectedGeneration,
+                    )
+                }
+            }
+            true
+        }
+    }
+
+    /**
+     * 回滚一次因系统端条件 `applyBatch` 断言失败而未获确认的 `NEW_LOCAL` 系统新增摄入：
+     * 仅当 `contact_outbox.generation == expectedGeneration`、`op_kind == CREATE`、尚未绑定 `remote_href`
+     * 且无未拒 `PUT` 尝试时删除本地临时行与 outbox。
+     */
+    fun rollbackUnconfirmedSystemCreate(id: String, expectedGeneration: Long): Boolean = db.transaction { tx ->
+        val currentOutbox = tx.selectContactOutbox(id) ?: return@transaction false
+        if (currentOutbox.generation != expectedGeneration || currentOutbox.opKind != ResourceOpKind.CREATE) {
+            return@transaction false
+        }
+        val existing = tx.selectContactById(id) ?: return@transaction false
+        if (existing.syncStatus != ResourceSyncStatus.NEW_LOCAL || !existing.remoteHref.isNullOrBlank()) {
+            return@transaction false
+        }
+        val hasPutAttempts = tx.query(
+            "SELECT 1 FROM contact_put_attempts WHERE contact_id = ? AND result != ? LIMIT 1",
+            id, ResourcePutResult.REJECTED.name,
+        ) { it.long(0) }.isNotEmpty()
+        if (hasPutAttempts) return@transaction false
+        tx.exec("DELETE FROM contact_outbox WHERE contact_id = ? AND generation = ?", id, expectedGeneration)
+        tx.exec("DELETE FROM contacts WHERE id = ?", id)
+        true
+    }
+
     /** 物理删除联系人行（外键级联清理 outbox、尝试、配对、基线与系统映射）。 */
     fun deleteHard(id: String): Boolean = db.transaction { tx ->
         tx.exec("DELETE FROM contacts WHERE id = ?", id)

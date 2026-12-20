@@ -12,6 +12,12 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
+    <!-- S3：通讯录 ContactsContract SyncAdapter（仅通讯录；绝不声明 READ_CALENDAR / WRITE_CALENDAR） -->
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
+    <uses-permission android:name="android.permission.WRITE_CONTACTS" />
+    <uses-permission android:name="android.permission.READ_SYNC_SETTINGS" />
+    <uses-permission android:name="android.permission.WRITE_SYNC_SETTINGS" />
+
     <!--
       M0：仅声明启动 Activity 所需最小内容。
       allowBackup=false + dataExtractionRules 全排除：CalDAV 凭据仅存于 Android Keystore 加密的 EncryptedSharedPreferences，
@@ -86,6 +92,31 @@
             android:name=".widget.AgendaListService"
             android:exported="true"
             android:permission="android.permission.BIND_REMOTEVIEWS" />
+
+        <!-- S3 通讯录系统接管 · 账户认证器：由框架（system_server）绑定，故必须 exported；凭据不经过 AccountManager
+             （见 CalWidgetAuthenticator）。不设 android:process，与主应用同进程共享唯一 SyncCoordinator -->
+        <service
+            android:name=".syncadapter.CalWidgetAccountService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.accounts.AccountAuthenticator" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accounts.AccountAuthenticator"
+                android:resource="@xml/authenticator" />
+        </service>
+
+        <!-- S3 通讯录系统接管 · SyncAdapter：仅接管 com.android.contacts（见 @xml/syncadapter_contacts），不注册日历 SyncAdapter -->
+        <service
+            android:name=".syncadapter.ContactsSyncAdapterService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.content.SyncAdapter" />
+            </intent-filter>
+            <meta-data
+                android:name="android.content.SyncAdapter"
+                android:resource="@xml/syncadapter_contacts" />
+        </service>
 
         <!-- 挂件定时重绘（下一条日程结束 / 下一个 0 点） -->
         <receiver

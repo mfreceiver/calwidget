@@ -128,7 +128,11 @@ class ContactSyncEngine(
         )
     }
 
-    suspend fun sync(credentials: CalDavCredentials, forceFullPull: Boolean = false): ContactSyncReport {
+    suspend fun sync(
+        credentials: CalDavCredentials,
+        forceFullPull: Boolean = false,
+        blockedContactIds: Set<String> = emptySet(),
+    ): ContactSyncReport {
         val p = Progress()
         val account = accounts.get()
         if (account == null) {
@@ -174,8 +178,8 @@ class ContactSyncEngine(
             }
         }
 
-        // 阶段 B：推送本地 outbox
-        pushDue(p)
+        // 阶段 B：推送本地 outbox（跳过存在未结算 ACK_DIRTY / ACK_DELETE pending 的联系人，防止推送过期数据）
+        pushDue(p, blockedContactIds)
 
         // 阶段 C：逐通讯录拉取
         for (ab in addressBooks.list()) {
@@ -226,9 +230,10 @@ class ContactSyncEngine(
 
     // ---------------------------------------------------------------- Phase B: Push
 
-    private suspend fun pushDue(p: Progress) {
+    private suspend fun pushDue(p: Progress, blockedContactIds: Set<String>) {
         val due = outbox.listDue(clock())
         for (op in due) {
+            if (op.contactId in blockedContactIds) continue
             val contact = contacts.get(op.contactId)
             if (contact == null) {
                 outbox.complete(op.contactId, op.generation)
