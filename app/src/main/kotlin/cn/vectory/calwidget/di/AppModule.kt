@@ -124,7 +124,8 @@ object AppModule {
         events: EventRepository,
         outbox: OutboxRepository,
         icsEditor: IcsEditor,
-    ): SyncEngine = SyncEngineFactory.create(client, calendars, events, outbox, icsEditor)
+        db: SqlDatabase,
+    ): SyncEngine = SyncEngineFactory.create(client, calendars, events, outbox, icsEditor, db)
 
     @Provides
     @Singleton

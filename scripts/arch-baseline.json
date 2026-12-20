@@ -214,7 +214,7 @@
     "core": {
       "core/src/main/kotlin/cn/vectory/calwidget/core/caldav/DavXml.kt": 7,
       "core/src/main/kotlin/cn/vectory/calwidget/core/caldav/HrefNormalizer.kt": 1,
-      "core/src/main/kotlin/cn/vectory/calwidget/core/ical/DefaultIcsEditor.kt": 2,
+      "core/src/main/kotlin/cn/vectory/calwidget/core/ical/DefaultIcsEditor.kt": 1,
       "core/src/main/kotlin/cn/vectory/calwidget/core/ical/IcsSemantic.kt": 2,
       "core/src/main/kotlin/cn/vectory/calwidget/core/ical/Rrule.kt": 1,
       "core/src/main/kotlin/cn/vectory/calwidget/core/ical/RruleSummaryFormatter.kt": 1,

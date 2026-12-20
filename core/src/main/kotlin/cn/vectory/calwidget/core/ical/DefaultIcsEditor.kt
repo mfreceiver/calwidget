@@ -249,8 +249,13 @@ class DefaultIcsEditor(
             val endExcl = if (node.hasEnd) node.end + 1 else node.end
             removed.fill(true, node.begin, endExcl)
         }
-        if (events.all { removed[it.begin] }) return null
-        return IcsDocument(doc.lines.filterIndexed { index, _ -> !removed[index] }).serialize(preserveFolding = true)
+        val remainingDoc = IcsDocument(doc.lines.filterIndexed { index, _ -> !removed[index] })
+        val hasRemainingComponents =
+            remainingDoc.findComponents("VEVENT").isNotEmpty() ||
+                remainingDoc.findComponents("VTODO").isNotEmpty() ||
+                remainingDoc.findComponents("VJOURNAL").isNotEmpty()
+        if (!hasRemainingComponents) return null
+        return remainingDoc.serialize(preserveFolding = true)
     }
 
     // ---------------------------------------------------------------- 定位与解析
@@ -325,31 +330,7 @@ class DefaultIcsEditor(
     }
 
     internal fun parseAlarms(node: IcsNode, systemZone: ZoneId, zoneOfTzid: (String) -> ZoneId): List<ParsedValarm> =
-        snapshotList(node.children.filter { IcsText.nameEquals(it.name, "VALARM") }.map {
-            parseValarm(it, systemZone, zoneOfTzid)
-        })
-
-    private fun parseValarm(node: IcsNode, systemZone: ZoneId, zoneOfTzid: (String) -> ZoneId): ParsedValarm =
-        ParsedValarm(
-            action = node.prop("ACTION")?.value?.trim()?.takeIf { it.isNotEmpty() },
-            trigger = node.prop("TRIGGER")?.let { parseTrigger(it, systemZone, zoneOfTzid) },
-            description = node.prop("DESCRIPTION")?.value?.let(IcsText::unescape),
-        )
-
-    private fun parseTrigger(line: IcsContentLine, systemZone: ZoneId, zoneOfTzid: (String) -> ZoneId): AlarmTrigger? {
-        val value = line.value.trim()
-        if (value.isEmpty()) return null
-        val relatedStart = !line.hasParam("RELATED", "END")
-        val valueParam = line.paramValue("VALUE")?.uppercase()
-        val isDuration = valueParam == "DURATION" || (valueParam == null && DURATION_LIKE.containsMatchIn(value))
-        if (isDuration) {
-            val duration = runCatching { IcsDuration.parse(value) }.getOrNull() ?: return null
-            return AlarmTrigger.Relative(duration, relatedStart)
-        }
-        val dt = parseDateTime(line) ?: return null
-        val resolved = resolveOrNull(dt, systemZone, zoneOfTzid) as? ResolvedDateTime.AtInstant ?: return null
-        return AlarmTrigger.Absolute(resolved.instant, resolved.zone)
-    }
+        ValarmSyntax.parseAlarms(node, systemZone, zoneOfTzid)
 
     // ---------------------------------------------------------------- 索引：时间语义
 
@@ -597,36 +578,12 @@ class DefaultIcsEditor(
             .sortedBy { it.second }
             .map { it.first }
 
-    private fun alarmBlock(description: String, duration: Duration, explicitRelated: Boolean): List<IcsContentLine> = listOf(
-        IcsContentLine.of("ACTION", "DISPLAY"),
-        IcsContentLine.of("DESCRIPTION", IcsText.escape(description)),
-        IcsContentLine.of("TRIGGER", IcsDuration.format(duration), if (explicitRelated) ";RELATED=START" else ""),
-    )
+    private fun alarmBlock(description: String, duration: Duration, explicitRelated: Boolean): List<IcsContentLine> =
+        ValarmSyntax.alarmBlock(description, duration, explicitRelated)
 
     /** 原位复用完全相同的 DISPLAY 块（保留其原始折行），其余删除；多出的新块追加到 VEVENT 末尾。非 DISPLAY VALARM 一律不动。 */
     private fun applyDisplayAlarms(editor: ComponentEditor, wanted: List<List<IcsContentLine>>) {
-        fun isDisplay(node: IcsNode) = node.prop("ACTION")?.value?.trim()?.equals("DISPLAY", ignoreCase = true) == true
-        val display = editor.structure().children.filter(::isDisplay)
-        for (i in display.indices.reversed()) {
-            val node = display[i]
-            val rangeStart = node.begin
-            val rangeEnd = if (node.hasEnd) node.end else editor.body.size - 1
-            val w = wanted.getOrNull(i)
-            if (w != null && node.bodyLines.map { it.raw } == w.map { it.raw }) continue
-            editor.body.subList(rangeStart, rangeEnd + 1).clear()
-            if (w != null) {
-                val block = ArrayList<IcsContentLine>(w.size + 2)
-                block += IcsContentLine.begin("VALARM")
-                block += w
-                block += IcsContentLine.end("VALARM")
-                editor.body.addAll(rangeStart, block)
-            }
-        }
-        for (i in display.size until wanted.size) {
-            editor.body += IcsContentLine.begin("VALARM")
-            editor.body += wanted[i]
-            editor.body += IcsContentLine.end("VALARM")
-        }
+        ValarmSyntax.applyDisplayAlarms(editor.body, wanted)
     }
 
     // ---------------------------------------------------------------- 编辑：版本戳
@@ -642,9 +599,6 @@ class DefaultIcsEditor(
 
     companion object {
         const val PRODID = "-//CalWidget//Android Calendar//ZH"
-
-        private val DURATION_LIKE = Regex("^[+-]?P", RegexOption.IGNORE_CASE)
-
 
         private val DATE_TOKEN = Regex("[0-9]{8}")
         private val TIME_TOKEN = Regex("[0-9]{8}T[0-9]{6}Z?", RegexOption.IGNORE_CASE)

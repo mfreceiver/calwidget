@@ -18,6 +18,9 @@ import java.time.ZoneId
  *   实例共用的精确时长，`DURATION` 是逐实例重新施加的名义时长；证明不了时按原行比较）；`DTSTART;VALUE=DATE` 与同日期的 `DTSTART` 视为等价；
  * - 任一输入无法解析、或找不到该 UID 的主 VEVENT ⇒ `false`。
  */
+internal fun resolveIcsZone(vtimezones: Map<String, String>, tzid: String): ZoneId =
+    ResourceZoneResolver(vtimezones).resolve(tzid)
+
 object IcsSemantic {
 
     /** 比较时忽略的属性名（大小写不敏感）。 */

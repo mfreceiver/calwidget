@@ -1,0 +1,1461 @@
+package cn.vectory.calwidget.core.storage
+
+import java.util.UUID
+
+/** `todos` 表派生索引字段快照。 */
+data class TodoFields(
+    val summary: String = "",
+    val description: String? = null,
+    val status: String = "NEEDS-ACTION",
+    val percentComplete: Int? = null,
+    val priority: Int = 0,
+    val dtstartIsAllDay: Boolean = false,
+    val dtstartEpochMs: Long? = null,
+    val dtstartDate: String? = null,
+    val durationSpec: String? = null,
+    val dueIsAllDay: Boolean = false,
+    val dueEpochMs: Long? = null,
+    val dueDate: String? = null,
+    val effectiveDueEpochMs: Long? = null,
+    val timezoneId: String? = null,
+    val isFloating: Boolean = false,
+    val completedAtMs: Long? = null,
+    val parentUid: String? = null,
+    val rrule: String? = null,
+    val reminderMinutes: Int? = null,
+)
+
+/** `todos` 行记录（完整映射全部 36 列）。 */
+data class TodoRecord(
+    val id: String,
+    val calendarId: String,
+    val uid: String?,
+    val remoteHref: String?,
+    val etag: String?,
+    val version: Int,
+    val icalendarData: String,
+    val summary: String,
+    val description: String?,
+    val status: String,
+    val percentComplete: Int?,
+    val priority: Int,
+    val dtstartIsAllDay: Boolean,
+    val dtstartEpochMs: Long?,
+    val dtstartDate: String?,
+    val durationSpec: String?,
+    val dueIsAllDay: Boolean,
+    val dueEpochMs: Long?,
+    val dueDate: String?,
+    val effectiveDueEpochMs: Long?,
+    val timezoneId: String?,
+    val isFloating: Boolean,
+    val completedAtMs: Long?,
+    val parentUid: String?,
+    val rrule: String?,
+    val reminderMinutes: Int?,
+    val quarantineReason: String?,
+    val syncStatus: ResourceSyncStatus,
+    val conflictRemoteIcs: String?,
+    val conflictRemoteEtag: String?,
+    val conflictRemoteHref: String?,
+    val conflictRemoteDeleted: Boolean,
+    val lastError: String?,
+    val deletedAtMs: Long?,
+    val createdAtMs: Long,
+    val updatedAtMs: Long,
+) {
+    val isQuarantined: Boolean get() = !quarantineReason.isNullOrBlank()
+    val isDeleted: Boolean get() = deletedAtMs != null || syncStatus == ResourceSyncStatus.DELETED_LOCAL
+}
+
+/** 远端拉取待办落库结果分类。 */
+sealed interface TodoUpsertResult {
+    val todo: TodoRecord
+
+    data class Inserted(override val todo: TodoRecord) : TodoUpsertResult
+    data class UpdatedClean(override val todo: TodoRecord) : TodoUpsertResult
+    data class Unchanged(override val todo: TodoRecord) : TodoUpsertResult
+    data class SkippedDirty(override val todo: TodoRecord) : TodoUpsertResult
+    data class MarkedConflict(override val todo: TodoRecord) : TodoUpsertResult
+}
+
+/** 冲突「另存副本」消解结果。 */
+data class TodoCopyResult(
+    val resolvedOriginal: TodoRecord,
+    val copy: TodoRecord,
+)
+
+/**
+ * `todos` 表仓储：零外部解析器与 `core.model` 耦合（直接接受 `icalendarData` / `contentFp` 基础类型）。
+ *
+ * - 远端更新绝不静默覆盖脏行，分叉时标记 `CONFLICT` 并保留独立远端快照；
+ * - 异常资源（无 UID、混合组件、非法 `COUNT=0`、解析失败）通过 [quarantineFromRemote] 只读隔离，绝不覆盖脏行；
+ * - 子任务防环（自环与多跳环）、活跃父子关系禁止单个跨集合 `MOVE`、支持孤儿父 UID 查询；
+ * - 主任务存在活跃 `todo_recurrence_ops` 时禁止硬删、本地删除、跨集合 `MOVE` 与改写 `RRULE`/`COUNT`，
+ *   但允许普通字段编辑并正常递增 `version`（不篡改冻结的 `master_generation`）。
+ */
+class TodoRepository(
+    private val db: SqlDatabase,
+    private val clock: () -> Long = System::currentTimeMillis,
+    private val ids: () -> String = { UUID.randomUUID().toString() },
+    private val safety: ResourceSafetyStore = ResourceSafetyStore(db, ResourceTableSet.TODO, clock),
+    private val outbox: TodoOutboxRepository = TodoOutboxRepository(db, clock),
+    private val recurrenceOps: TodoRecurrenceOpRepository = TodoRecurrenceOpRepository(db, clock),
+) {
+
+    fun get(id: String): TodoRecord? = db.transaction { tx -> tx.selectTodoById(id) }
+
+    fun getByHref(calendarId: String, href: String): TodoRecord? = db.transaction { tx ->
+        tx.selectTodoByHref(calendarId, href)
+    }
+
+    fun listByCalendar(calendarId: String, includeDeleted: Boolean = false): List<TodoRecord> =
+        db.transaction { tx ->
+            if (includeDeleted) {
+                tx.query(
+                    "$SELECT_TODO WHERE calendar_id = ? ORDER BY effective_due_epoch_ms IS NULL, effective_due_epoch_ms, priority DESC, id",
+                    calendarId,
+                ) { it.toTodoRecord() }
+            } else {
+                tx.query(
+                    """$SELECT_TODO
+                       WHERE calendar_id = ? AND deleted_at_ms IS NULL AND sync_status != ?
+                       ORDER BY effective_due_epoch_ms IS NULL, effective_due_epoch_ms, priority DESC, id""",
+                    calendarId,
+                    ResourceSyncStatus.DELETED_LOCAL.storageKey,
+                ) { it.toTodoRecord() }
+            }
+        }
+
+    /** 供提醒与桌面挂件查询：所有可见且启用了待办通道集合中未完成、未隔离、具备有效截止时间的待办。 */
+    fun listVisibleDueTodos(): List<TodoRecord> = db.transaction { tx ->
+        val cols = TODO_COLUMNS.split(", ").joinToString(", ") { "t.$it" }
+        tx.query(
+            """SELECT $cols
+               FROM todos t
+               INNER JOIN calendars c ON c.id = t.calendar_id
+               WHERE c.is_visible = 1
+                 AND c.todos_enabled = 1
+                 AND t.deleted_at_ms IS NULL
+                 AND t.sync_status != ?
+                 AND t.quarantine_reason IS NULL
+                 AND t.effective_due_epoch_ms IS NOT NULL
+                 AND t.status NOT IN ('COMPLETED', 'CANCELLED')
+               ORDER BY t.effective_due_epoch_ms ASC, t.priority DESC, t.id ASC""",
+            ResourceSyncStatus.DELETED_LOCAL.storageKey,
+        ) { it.toTodoRecord() }
+    }
+
+    /** 查询指定集合内 `parent_uid` 指向不存在或已删除父任务的孤儿待办（供 UI 根级展示与核对）。 */
+    fun listOrphanTodos(calendarId: String): List<TodoRecord> = db.transaction { tx ->
+        tx.query(
+            """$SELECT_TODO
+               WHERE calendar_id = ?
+                 AND deleted_at_ms IS NULL
+                 AND sync_status != ?
+                 AND parent_uid IS NOT NULL
+                 AND NOT EXISTS (
+                     SELECT 1 FROM todos p
+                     WHERE p.calendar_id = todos.calendar_id
+                       AND p.uid = todos.parent_uid
+                       AND p.deleted_at_ms IS NULL
+                       AND p.sync_status != ?
+                 )
+               ORDER BY effective_due_epoch_ms IS NULL, effective_due_epoch_ms, priority DESC, id""",
+            calendarId,
+            ResourceSyncStatus.DELETED_LOCAL.storageKey,
+            ResourceSyncStatus.DELETED_LOCAL.storageKey,
+        ) { it.toTodoRecord() }
+    }
+
+    /**
+     * 判断将 [todoUid] 的父任务设为 [candidateParentUid] 是否会在 [calendarId] 内形成自环或多跳环。
+     */
+    fun wouldCreateParentCycle(
+        calendarId: String,
+        todoUid: String,
+        candidateParentUid: String,
+    ): Boolean = db.transaction { tx ->
+        tx.wouldCreateParentCycleInTx(calendarId, todoUid, candidateParentUid)
+    }
+
+    /**
+     * 判断 [calendarId] 内给定 `(uid, parentUid)` 是否存在活跃（未删除）的父任务或子任务。
+     */
+    fun hasActiveParentOrChild(
+        calendarId: String,
+        uid: String?,
+        parentUid: String?,
+    ): Boolean = db.transaction { tx ->
+        tx.hasActiveParentOrChildInTx(calendarId, uid, parentUid)
+    }
+
+    /** 主任务被远端移除时将关联的活跃 `todo_recurrence_ops` 标为 `CONFLICT`（防止静默丢失归档核对）。 */
+    fun cancelActiveOpsOnRemoteDelete(
+        masterTodoId: String,
+        reason: String = DEFAULT_REMOTE_MASTER_DELETED_REASON,
+    ): Int = recurrenceOps.cancelByMasterDeleted(masterTodoId, reason)
+
+    fun insertLocal(
+        calendarId: String,
+        uid: String,
+        targetHref: String,
+        icalendarData: String,
+        fields: TodoFields = TodoFields(),
+        id: String = ids(),
+    ): TodoRecord {
+        require(uid.isNotBlank()) { "本地新建待办 UID 不能为空" }
+        require(targetHref.isNotBlank()) { "本地新建待办 targetHref 不能为空" }
+        val now = clock()
+        return db.transaction { tx ->
+            if (!fields.parentUid.isNullOrBlank() && tx.wouldCreateParentCycleInTx(calendarId, uid, fields.parentUid)) {
+                throw IllegalStateException("子任务关系成环：uid=$uid, parentUid=${fields.parentUid}")
+            }
+            val record = TodoRecord(
+                id = id,
+                calendarId = calendarId,
+                uid = uid,
+                remoteHref = null,
+                etag = null,
+                version = 1,
+                icalendarData = icalendarData,
+                summary = fields.summary,
+                description = fields.description,
+                status = fields.status,
+                percentComplete = fields.percentComplete,
+                priority = fields.priority,
+                dtstartIsAllDay = fields.dtstartIsAllDay,
+                dtstartEpochMs = fields.dtstartEpochMs,
+                dtstartDate = fields.dtstartDate,
+                durationSpec = fields.durationSpec,
+                dueIsAllDay = fields.dueIsAllDay,
+                dueEpochMs = fields.dueEpochMs,
+                dueDate = fields.dueDate,
+                effectiveDueEpochMs = fields.effectiveDueEpochMs,
+                timezoneId = fields.timezoneId,
+                isFloating = fields.isFloating,
+                completedAtMs = fields.completedAtMs,
+                parentUid = fields.parentUid,
+                rrule = fields.rrule,
+                reminderMinutes = fields.reminderMinutes,
+                quarantineReason = null,
+                syncStatus = ResourceSyncStatus.NEW_LOCAL,
+                conflictRemoteIcs = null,
+                conflictRemoteEtag = null,
+                conflictRemoteHref = null,
+                conflictRemoteDeleted = false,
+                lastError = null,
+                deletedAtMs = null,
+                createdAtMs = now,
+                updatedAtMs = now,
+            )
+            tx.insertTodo(record)
+            outbox.enqueueInTx(
+                tx = tx,
+                todoId = record.id,
+                currentCalendarId = calendarId,
+                currentRemoteHref = null,
+                currentEtag = null,
+                newOp = NewTodoOp.Create(calendarId, targetHref),
+                nowMs = now,
+            )
+            tx.selectTodoById(record.id) ?: record
+        }
+    }
+
+    fun updateLocal(
+        id: String,
+        icalendarData: String,
+        fields: TodoFields,
+        targetCalendarId: String? = null,
+        targetHref: String? = null,
+        rruleChanged: Boolean = false,
+    ): TodoRecord {
+        val now = clock()
+        return db.transaction { tx ->
+            val existing = tx.selectTodoById(id) ?: throw NoSuchElementException("待办不存在：$id")
+            check(!existing.isQuarantined) { "隔离待办只读，禁止修改：${existing.quarantineReason}" }
+            check(!existing.isDeleted) { "已删除待办禁止修改：$id" }
+            val nextCalendarId = targetCalendarId ?: existing.calendarId
+            val isMoving = nextCalendarId != existing.calendarId
+            val isRruleModified = rruleChanged || fields.rrule != existing.rrule
+
+            if (isMoving && tx.hasActiveParentOrChildInTx(existing.calendarId, existing.uid, existing.parentUid)) {
+                throw IllegalStateException("存在活跃父子关系的待办禁止单个跨集合移动：$id")
+            }
+            if (tx.hasActiveRecurrenceOp(existing.id)) {
+                check(!isMoving) { "主任务存在活跃重复推进操作，禁止跨集合移动：$id" }
+                check(!isRruleModified) { "主任务存在活跃重复推进操作，禁止改写 RRULE/COUNT：$id" }
+            }
+            if (!fields.parentUid.isNullOrBlank() &&
+                !existing.uid.isNullOrBlank() &&
+                fields.parentUid != existing.parentUid &&
+                tx.wouldCreateParentCycleInTx(nextCalendarId, existing.uid, fields.parentUid)
+            ) {
+                throw IllegalStateException("子任务关系成环：uid=${existing.uid}, parentUid=${fields.parentUid}")
+            }
+
+            if (existing.syncStatus == ResourceSyncStatus.CLEAN && !existing.remoteHref.isNullOrBlank()) {
+                safety.recordRecreateBaselineInTx(
+                    tx = tx,
+                    entityId = existing.id,
+                    href = existing.remoteHref,
+                    body = existing.icalendarData,
+                    kind = BaselineKind.CONFIRMED,
+                )
+            }
+            val mergedOutbox = checkNotNull(
+                outbox.enqueueInTx(
+                    tx = tx,
+                    todoId = existing.id,
+                    currentCalendarId = existing.calendarId,
+                    currentRemoteHref = existing.remoteHref,
+                    currentEtag = existing.etag,
+                    newOp = NewTodoOp.Update(nextCalendarId, targetHref),
+                    nowMs = now,
+                ),
+            )
+            val nextStatus = when (existing.syncStatus) {
+                ResourceSyncStatus.NEW_LOCAL -> ResourceSyncStatus.NEW_LOCAL
+                else -> ResourceSyncStatus.MODIFIED_LOCAL
+            }
+            val nextRemoteHref = when {
+                mergedOutbox.opKind == ResourceOpKind.UPDATE &&
+                    mergedOutbox.targetCalendarId == nextCalendarId &&
+                    existing.calendarId != nextCalendarId -> mergedOutbox.targetHref ?: existing.remoteHref
+                else -> existing.remoteHref
+            }
+            val nextVersion = existing.version + 1
+            tx.exec(
+                """UPDATE todos
+                   SET calendar_id = ?, remote_href = ?, version = ?, icalendar_data = ?,
+                       summary = ?, description = ?, status = ?, percent_complete = ?, priority = ?,
+                       dtstart_is_all_day = ?, dtstart_epoch_ms = ?, dtstart_date = ?, duration_spec = ?,
+                       due_is_all_day = ?, due_epoch_ms = ?, due_date = ?, effective_due_epoch_ms = ?,
+                       timezone_id = ?, is_floating = ?, completed_at_ms = ?, parent_uid = ?,
+                       rrule = ?, reminder_minutes = ?, sync_status = ?, updated_at_ms = ?
+                   WHERE id = ?""",
+                nextCalendarId,
+                nextRemoteHref,
+                nextVersion,
+                icalendarData,
+                fields.summary,
+                fields.description,
+                fields.status,
+                fields.percentComplete,
+                fields.priority,
+                if (fields.dtstartIsAllDay) 1 else 0,
+                fields.dtstartEpochMs,
+                fields.dtstartDate,
+                fields.durationSpec,
+                if (fields.dueIsAllDay) 1 else 0,
+                fields.dueEpochMs,
+                fields.dueDate,
+                fields.effectiveDueEpochMs,
+                fields.timezoneId,
+                if (fields.isFloating) 1 else 0,
+                fields.completedAtMs,
+                fields.parentUid,
+                fields.rrule,
+                fields.reminderMinutes,
+                nextStatus.storageKey,
+                now,
+                id,
+            )
+            tx.selectTodoById(id) ?: throw IllegalStateException("更新后读取待办失败：$id")
+        }
+    }
+
+    /**
+     * 本地标记删除（递增 `version`）。
+     * 主任务存在活跃 `todo_recurrence_ops` 时禁止删除并抛出 `IllegalStateException`。
+     * 若与尚未上云的 `CREATE` 抵消且无未拒 PUT 尝试，则物理删除 outbox 与待办行并返回 `null`。
+     */
+    fun markDeletedLocal(id: String): TodoRecord? {
+        val now = clock()
+        return db.transaction { tx ->
+            val existing = tx.selectTodoById(id) ?: return@transaction null
+            check(!tx.hasActiveRecurrenceOp(existing.id)) { "主任务存在活跃重复推进操作，禁止删除：$id" }
+            val merged = outbox.enqueueInTx(
+                tx = tx,
+                todoId = existing.id,
+                currentCalendarId = existing.calendarId,
+                currentRemoteHref = existing.remoteHref,
+                currentEtag = existing.etag,
+                newOp = NewTodoOp.Delete(existing.remoteHref, existing.etag),
+                nowMs = now,
+            ) ?: return@transaction null
+            tx.exec(
+                """UPDATE todos
+                   SET version = version + 1, sync_status = ?, deleted_at_ms = ?, updated_at_ms = ?
+                   WHERE id = ?""",
+                ResourceSyncStatus.DELETED_LOCAL.storageKey,
+                now,
+                now,
+                id,
+            )
+            tx.selectTodoById(id)?.also {
+                check(merged.opKind == ResourceOpKind.DELETE)
+            }
+        }
+    }
+
+    /** 远端拉取待办落库：区分新增、干净更新、未变更、跳过脏行、标记冲突，并登记 `todo_tag_pairs` 指纹。 */
+    fun upsertFromRemote(
+        calendarId: String,
+        uid: String,
+        remoteHref: String,
+        etag: String?,
+        icalendarData: String,
+        contentFp: String,
+        fields: TodoFields = TodoFields(),
+        source: TagPairSource = TagPairSource.PULL,
+        markConflictWhenDirty: Boolean = true,
+    ): TodoUpsertResult {
+        require(uid.isNotBlank()) { "正常远端待办 UID 不能为空；无 UID 资源请使用 quarantineFromRemote" }
+        require(remoteHref.isNotBlank()) { "remoteHref 不能为空" }
+        val now = clock()
+        return db.transaction { tx ->
+            val existing = tx.selectTodoByHref(calendarId, remoteHref)
+            if (existing == null) {
+                val created = TodoRecord(
+                    id = ids(),
+                    calendarId = calendarId,
+                    uid = uid,
+                    remoteHref = remoteHref,
+                    etag = etag,
+                    version = 1,
+                    icalendarData = icalendarData,
+                    summary = fields.summary,
+                    description = fields.description,
+                    status = fields.status,
+                    percentComplete = fields.percentComplete,
+                    priority = fields.priority,
+                    dtstartIsAllDay = fields.dtstartIsAllDay,
+                    dtstartEpochMs = fields.dtstartEpochMs,
+                    dtstartDate = fields.dtstartDate,
+                    durationSpec = fields.durationSpec,
+                    dueIsAllDay = fields.dueIsAllDay,
+                    dueEpochMs = fields.dueEpochMs,
+                    dueDate = fields.dueDate,
+                    effectiveDueEpochMs = fields.effectiveDueEpochMs,
+                    timezoneId = fields.timezoneId,
+                    isFloating = fields.isFloating,
+                    completedAtMs = fields.completedAtMs,
+                    parentUid = fields.parentUid,
+                    rrule = fields.rrule,
+                    reminderMinutes = fields.reminderMinutes,
+                    quarantineReason = null,
+                    syncStatus = ResourceSyncStatus.CLEAN,
+                    conflictRemoteIcs = null,
+                    conflictRemoteEtag = null,
+                    conflictRemoteHref = null,
+                    conflictRemoteDeleted = false,
+                    lastError = null,
+                    deletedAtMs = null,
+                    createdAtMs = now,
+                    updatedAtMs = now,
+                )
+                tx.insertTodo(created)
+                if (!etag.isNullOrBlank() && contentFp.isNotBlank()) {
+                    safety.recordTagPairInTx(tx, created.id, remoteHref, etag, contentFp, source, 0L)
+                }
+                return@transaction TodoUpsertResult.Inserted(created)
+            }
+
+            if (existing.syncStatus == ResourceSyncStatus.CLEAN) {
+                if (existing.etag == etag && existing.icalendarData == icalendarData && existing.quarantineReason == null) {
+                    if (!etag.isNullOrBlank() && contentFp.isNotBlank()) {
+                        safety.recordTagPairInTx(tx, existing.id, remoteHref, etag, contentFp, source, 0L)
+                    }
+                    return@transaction TodoUpsertResult.Unchanged(existing)
+                }
+                if (etag != existing.etag) {
+                    safety.reclaimOtherTagPairsInTx(tx, existing.id, remoteHref, etag)
+                }
+                tx.exec(
+                    """UPDATE todos
+                       SET uid = ?, etag = ?, icalendar_data = ?, quarantine_reason = NULL,
+                           summary = ?, description = ?, status = ?, percent_complete = ?, priority = ?,
+                           dtstart_is_all_day = ?, dtstart_epoch_ms = ?, dtstart_date = ?, duration_spec = ?,
+                           due_is_all_day = ?, due_epoch_ms = ?, due_date = ?, effective_due_epoch_ms = ?,
+                           timezone_id = ?, is_floating = ?, completed_at_ms = ?, parent_uid = ?,
+                           rrule = ?, reminder_minutes = ?,
+                           sync_status = ?, conflict_remote_ics = NULL, conflict_remote_etag = NULL,
+                           conflict_remote_href = NULL, conflict_remote_deleted = 0,
+                           last_error = NULL, deleted_at_ms = NULL, updated_at_ms = ?
+                       WHERE id = ?""",
+                    uid,
+                    etag,
+                    icalendarData,
+                    fields.summary,
+                    fields.description,
+                    fields.status,
+                    fields.percentComplete,
+                    fields.priority,
+                    if (fields.dtstartIsAllDay) 1 else 0,
+                    fields.dtstartEpochMs,
+                    fields.dtstartDate,
+                    fields.durationSpec,
+                    if (fields.dueIsAllDay) 1 else 0,
+                    fields.dueEpochMs,
+                    fields.dueDate,
+                    fields.effectiveDueEpochMs,
+                    fields.timezoneId,
+                    if (fields.isFloating) 1 else 0,
+                    fields.completedAtMs,
+                    fields.parentUid,
+                    fields.rrule,
+                    fields.reminderMinutes,
+                    ResourceSyncStatus.CLEAN.storageKey,
+                    now,
+                    existing.id,
+                )
+                if (!etag.isNullOrBlank() && contentFp.isNotBlank()) {
+                    safety.recordTagPairInTx(tx, existing.id, remoteHref, etag, contentFp, source, 0L)
+                }
+                safety.clearRecreateBaselinesInTx(tx, existing.id)
+                val updated = tx.selectTodoById(existing.id) ?: existing
+                return@transaction TodoUpsertResult.UpdatedClean(updated)
+            }
+
+            val unchangedRemote = existing.etag != null && etag != null && existing.etag == etag && existing.icalendarData == icalendarData
+            val sameConflictSnapshot = existing.syncStatus == ResourceSyncStatus.CONFLICT &&
+                !existing.conflictRemoteDeleted &&
+                existing.conflictRemoteHref == remoteHref &&
+                existing.conflictRemoteEtag == etag &&
+                existing.conflictRemoteIcs == icalendarData
+            if (!markConflictWhenDirty || unchangedRemote || sameConflictSnapshot) {
+                return@transaction TodoUpsertResult.SkippedDirty(existing)
+            }
+
+            tx.exec(
+                """UPDATE todos
+                   SET sync_status = ?, conflict_remote_ics = ?, conflict_remote_etag = ?,
+                       conflict_remote_href = ?, conflict_remote_deleted = 0, updated_at_ms = ?
+                   WHERE id = ?""",
+                ResourceSyncStatus.CONFLICT.storageKey,
+                icalendarData,
+                etag,
+                remoteHref,
+                now,
+                existing.id,
+            )
+            if (!etag.isNullOrBlank() && contentFp.isNotBlank()) {
+                safety.recordTagPairInTx(tx, existing.id, remoteHref, etag, contentFp, source, 0L)
+            }
+            val conflicted = tx.selectTodoById(existing.id) ?: existing
+            TodoUpsertResult.MarkedConflict(conflicted)
+        }
+    }
+
+    /**
+     * 只读隔离异常远端资源（无 `UID` / 混合组件 / 非法 `COUNT=0` / 解析失败）。
+     * 若该路径已存在脏本地行，绝不覆盖本地修改。
+     */
+    fun quarantineFromRemote(
+        calendarId: String,
+        remoteHref: String,
+        etag: String?,
+        icalendarData: String,
+        reason: String,
+        uid: String? = null,
+        summary: String = "",
+        contentFp: String? = null,
+    ): TodoRecord {
+        require(remoteHref.isNotBlank()) { "remoteHref 不能为空" }
+        require(reason.isNotBlank()) { "quarantineReason 不能为空" }
+        val now = clock()
+        return db.transaction { tx ->
+            val existing = tx.selectTodoByHref(calendarId, remoteHref)
+            if (existing != null && existing.syncStatus != ResourceSyncStatus.CLEAN && !existing.isQuarantined) {
+                return@transaction existing
+            }
+            if (existing == null) {
+                val created = TodoRecord(
+                    id = ids(),
+                    calendarId = calendarId,
+                    uid = uid,
+                    remoteHref = remoteHref,
+                    etag = etag,
+                    version = 1,
+                    icalendarData = icalendarData,
+                    summary = summary,
+                    description = null,
+                    status = "NEEDS-ACTION",
+                    percentComplete = null,
+                    priority = 0,
+                    dtstartIsAllDay = false,
+                    dtstartEpochMs = null,
+                    dtstartDate = null,
+                    durationSpec = null,
+                    dueIsAllDay = false,
+                    dueEpochMs = null,
+                    dueDate = null,
+                    effectiveDueEpochMs = null,
+                    timezoneId = null,
+                    isFloating = false,
+                    completedAtMs = null,
+                    parentUid = null,
+                    rrule = null,
+                    reminderMinutes = null,
+                    quarantineReason = reason,
+                    syncStatus = ResourceSyncStatus.CLEAN,
+                    conflictRemoteIcs = null,
+                    conflictRemoteEtag = null,
+                    conflictRemoteHref = null,
+                    conflictRemoteDeleted = false,
+                    lastError = null,
+                    deletedAtMs = null,
+                    createdAtMs = now,
+                    updatedAtMs = now,
+                )
+                tx.insertTodo(created)
+                if (!etag.isNullOrBlank() && !contentFp.isNullOrBlank()) {
+                    safety.recordTagPairInTx(tx, created.id, remoteHref, etag, contentFp, TagPairSource.PULL, 0L)
+                }
+                created
+            } else {
+                tx.exec(
+                    """UPDATE todos
+                       SET uid = ?, etag = ?, icalendar_data = ?, quarantine_reason = ?,
+                           summary = ?, sync_status = ?, last_error = NULL, updated_at_ms = ?
+                       WHERE id = ?""",
+                    uid,
+                    etag,
+                    icalendarData,
+                    reason,
+                    summary,
+                    ResourceSyncStatus.CLEAN.storageKey,
+                    now,
+                    existing.id,
+                )
+                if (!etag.isNullOrBlank() && !contentFp.isNullOrBlank()) {
+                    safety.recordTagPairInTx(tx, existing.id, remoteHref, etag, contentFp, TagPairSource.PULL, 0L)
+                }
+                tx.selectTodoById(existing.id) ?: existing
+            }
+        }
+    }
+
+    /**
+     * 远端已删除该路径资源：
+     * - `CLEAN` / `DELETED_LOCAL` 行在删除前将关联的活跃 `todo_recurrence_ops` 标为 `CONFLICT`（防止无外键时静默丢失归档核对）；
+     * - 脏行标记 `CONFLICT(remoteDeleted = true)`。
+     */
+    fun markDeletedRemote(
+        calendarId: String,
+        remoteHref: String,
+        markConflictWhenDirty: Boolean = true,
+    ): TodoRecord? {
+        val now = clock()
+        return db.transaction { tx ->
+            val existing = tx.selectTodoByHref(calendarId, remoteHref) ?: return@transaction null
+            when (existing.syncStatus) {
+                ResourceSyncStatus.CLEAN -> {
+                    tx.markActiveRecurrenceOpsConflictInTx(existing.id, DEFAULT_REMOTE_MASTER_DELETED_REASON, now)
+                    tx.exec("DELETE FROM todos WHERE id = ?", existing.id)
+                    null
+                }
+                ResourceSyncStatus.DELETED_LOCAL -> {
+                    tx.markActiveRecurrenceOpsConflictInTx(existing.id, DEFAULT_REMOTE_MASTER_DELETED_REASON, now)
+                    tx.exec("DELETE FROM todo_outbox WHERE todo_id = ?", existing.id)
+                    tx.exec("DELETE FROM todos WHERE id = ?", existing.id)
+                    null
+                }
+                ResourceSyncStatus.NEW_LOCAL -> existing
+                ResourceSyncStatus.MODIFIED_LOCAL,
+                ResourceSyncStatus.CONFLICT,
+                ResourceSyncStatus.ERROR,
+                -> {
+                    if (!markConflictWhenDirty) return@transaction existing
+                    tx.exec(
+                        """UPDATE todos
+                           SET sync_status = ?, conflict_remote_ics = NULL, conflict_remote_etag = NULL,
+                               conflict_remote_href = ?, conflict_remote_deleted = 1, updated_at_ms = ?
+                           WHERE id = ?""",
+                        ResourceSyncStatus.CONFLICT.storageKey,
+                        remoteHref,
+                        now,
+                        existing.id,
+                    )
+                    tx.selectTodoById(existing.id)
+                }
+            }
+        }
+    }
+
+    /** 冲突消解：保留本地版本（远端已删则转 `NEW_LOCAL` 重建，否则按远端最新 ETag 重推）。 */
+    fun resolveConflictKeepLocal(id: String, newTargetHrefForRecreate: String? = null): TodoRecord {
+        val now = clock()
+        return db.transaction { tx ->
+            val existing = tx.selectTodoById(id) ?: throw NoSuchElementException("待办不存在：$id")
+            check(existing.syncStatus == ResourceSyncStatus.CONFLICT || existing.syncStatus == ResourceSyncStatus.ERROR) {
+                "待办当前不是冲突/错误状态：${existing.syncStatus}"
+            }
+            if (existing.conflictRemoteDeleted) {
+                val recreateHref = newTargetHrefForRecreate ?: existing.remoteHref
+                    ?: throw IllegalStateException("远端已删重建时必须提供目标 href")
+                tx.exec(
+                    """UPDATE todos
+                       SET remote_href = NULL, etag = NULL, version = version + 1,
+                           sync_status = ?, conflict_remote_ics = NULL, conflict_remote_etag = NULL,
+                           conflict_remote_href = NULL, conflict_remote_deleted = 0, last_error = NULL,
+                           deleted_at_ms = NULL, updated_at_ms = ?
+                       WHERE id = ?""",
+                    ResourceSyncStatus.NEW_LOCAL.storageKey,
+                    now,
+                    id,
+                )
+                tx.exec("DELETE FROM todo_outbox WHERE todo_id = ?", id)
+                outbox.enqueueInTx(
+                    tx = tx,
+                    todoId = id,
+                    currentCalendarId = existing.calendarId,
+                    currentRemoteHref = null,
+                    currentEtag = null,
+                    newOp = NewTodoOp.Create(existing.calendarId, recreateHref),
+                    nowMs = now,
+                )
+            } else {
+                val nextEtag = existing.conflictRemoteEtag ?: existing.etag
+                val nextHref = existing.conflictRemoteHref ?: existing.remoteHref
+                val isTombstone = existing.deletedAtMs != null
+                val nextStatus = if (isTombstone) ResourceSyncStatus.DELETED_LOCAL else ResourceSyncStatus.MODIFIED_LOCAL
+                tx.exec(
+                    """UPDATE todos
+                       SET remote_href = ?, etag = ?, version = version + 1,
+                           sync_status = ?, conflict_remote_ics = NULL, conflict_remote_etag = NULL,
+                           conflict_remote_href = NULL, conflict_remote_deleted = 0, last_error = NULL, updated_at_ms = ?
+                       WHERE id = ?""",
+                    nextHref,
+                    nextEtag,
+                    nextStatus.storageKey,
+                    now,
+                    id,
+                )
+                val op = if (isTombstone) {
+                    NewTodoOp.Delete(nextHref, nextEtag)
+                } else {
+                    NewTodoOp.Update(existing.calendarId, nextHref)
+                }
+                outbox.enqueueInTx(
+                    tx = tx,
+                    todoId = id,
+                    currentCalendarId = existing.calendarId,
+                    currentRemoteHref = nextHref,
+                    currentEtag = nextEtag,
+                    newOp = op,
+                    nowMs = now,
+                )
+            }
+            tx.selectTodoById(id) ?: throw IllegalStateException("冲突消解后读取待办失败：$id")
+        }
+    }
+
+    /** 冲突消解：采用远端快照（若远端已删则先标活跃重复日志 `CONFLICT`，再物理删除本地行并返回 `null`）。 */
+    fun resolveConflictKeepRemote(
+        id: String,
+        fields: TodoFields = TodoFields(),
+        contentFp: String? = null,
+    ): TodoRecord? {
+        val now = clock()
+        return db.transaction { tx ->
+            tx.applyKeepRemote(id, fields, contentFp, now)
+        }
+    }
+
+    /** 冲突消解：原行恢复为远端版本，本地内容作为新待办另存副本并入队 `CREATE`。 */
+    fun resolveConflictSaveAsCopy(
+        id: String,
+        newUid: String,
+        newTargetHref: String,
+        copyIcalendarData: String,
+        copyFields: TodoFields = TodoFields(),
+        remoteFields: TodoFields = TodoFields(),
+        remoteContentFp: String? = null,
+        copyId: String = ids(),
+    ): TodoCopyResult {
+        require(newUid.isNotBlank()) { "副本 UID 不能为空" }
+        require(newTargetHref.isNotBlank()) { "副本 targetHref 不能为空" }
+        val now = clock()
+        return db.transaction { tx ->
+            val existing = tx.selectTodoById(id) ?: throw NoSuchElementException("待办不存在：$id")
+            val resolved = tx.applyKeepRemote(id, remoteFields, remoteContentFp, now)
+                ?: throw IllegalStateException("远端已删除，无法在恢复原行的同时另存副本：$id")
+            val copy = TodoRecord(
+                id = copyId,
+                calendarId = existing.calendarId,
+                uid = newUid,
+                remoteHref = null,
+                etag = null,
+                version = 1,
+                icalendarData = copyIcalendarData,
+                summary = copyFields.summary,
+                description = copyFields.description,
+                status = copyFields.status,
+                percentComplete = copyFields.percentComplete,
+                priority = copyFields.priority,
+                dtstartIsAllDay = copyFields.dtstartIsAllDay,
+                dtstartEpochMs = copyFields.dtstartEpochMs,
+                dtstartDate = copyFields.dtstartDate,
+                durationSpec = copyFields.durationSpec,
+                dueIsAllDay = copyFields.dueIsAllDay,
+                dueEpochMs = copyFields.dueEpochMs,
+                dueDate = copyFields.dueDate,
+                effectiveDueEpochMs = copyFields.effectiveDueEpochMs,
+                timezoneId = copyFields.timezoneId,
+                isFloating = copyFields.isFloating,
+                completedAtMs = copyFields.completedAtMs,
+                parentUid = copyFields.parentUid,
+                rrule = copyFields.rrule,
+                reminderMinutes = copyFields.reminderMinutes,
+                quarantineReason = null,
+                syncStatus = ResourceSyncStatus.NEW_LOCAL,
+                conflictRemoteIcs = null,
+                conflictRemoteEtag = null,
+                conflictRemoteHref = null,
+                conflictRemoteDeleted = false,
+                lastError = null,
+                deletedAtMs = null,
+                createdAtMs = now,
+                updatedAtMs = now,
+            )
+            tx.insertTodo(copy)
+            outbox.enqueueInTx(
+                tx = tx,
+                todoId = copy.id,
+                currentCalendarId = copy.calendarId,
+                currentRemoteHref = null,
+                currentEtag = null,
+                newOp = NewTodoOp.Create(copy.calendarId, newTargetHref),
+                nowMs = now,
+            )
+            TodoCopyResult(resolved, tx.selectTodoById(copy.id) ?: copy)
+        }
+    }
+
+    /** 物理删除待办行；若存在活跃 `todo_recurrence_ops`，禁止硬删并抛出 `IllegalStateException`。 */
+    fun deleteHard(id: String): Boolean = db.transaction { tx ->
+        check(!tx.hasActiveRecurrenceOp(id)) { "主任务存在活跃重复推进操作，禁止硬删：$id" }
+        tx.exec("DELETE FROM todos WHERE id = ?", id)
+        tx.changes() > 0
+    }
+
+    /**
+     * 推送成功后原子结算（世代 + 版本双护栏）：
+     * - 若 `todo_outbox.generation` 已变化，则不覆盖并发新意图，返回 `false`；
+     * - 若 `version` 未变（无并发本地编辑）：写入 `remoteHref`/`etag`、置 `CLEAN`、清冲突与错误、登记标签配对、清基线并删除 outbox；
+     * - 若 `version` 已变（飞行期间发生本地编辑）：仅推进 `calendarId`/`remoteHref`/`etag` 与标签配对，保持 `MODIFIED_LOCAL` 并确保 outbox 转为 `UPDATE`。
+     */
+    fun settlePushSuccess(
+        id: String,
+        expectedGeneration: Long,
+        expectedVersion: Int,
+        calendarId: String,
+        remoteHref: String,
+        etag: String?,
+        contentFp: String?,
+        source: TagPairSource = TagPairSource.PUT,
+    ): Boolean {
+        val now = clock()
+        return db.transaction { tx ->
+            val currentOutbox = tx.selectTodoOutbox(id) ?: return@transaction false
+            if (currentOutbox.generation != expectedGeneration) return@transaction false
+            val existing = tx.selectTodoById(id) ?: return@transaction false
+            if (!etag.isNullOrBlank() && !contentFp.isNullOrBlank()) {
+                safety.reclaimOtherTagPairsInTx(tx, id, remoteHref, etag)
+                safety.recordTagPairInTx(tx, id, remoteHref, etag, contentFp, source, expectedGeneration)
+            }
+            if (existing.version == expectedVersion) {
+                tx.exec(
+                    """UPDATE todos
+                       SET calendar_id = ?, remote_href = ?, etag = ?, sync_status = ?,
+                           conflict_remote_ics = NULL, conflict_remote_etag = NULL,
+                           conflict_remote_href = NULL, conflict_remote_deleted = 0,
+                           last_error = NULL, updated_at_ms = ?
+                       WHERE id = ?""",
+                    calendarId,
+                    remoteHref,
+                    etag,
+                    ResourceSyncStatus.CLEAN.storageKey,
+                    now,
+                    id,
+                )
+                safety.clearRecreateBaselinesInTx(tx, id)
+                tx.exec("DELETE FROM todo_outbox WHERE todo_id = ? AND generation = ?", id, expectedGeneration)
+            } else {
+                tx.exec(
+                    """UPDATE todos
+                       SET calendar_id = ?, remote_href = ?, etag = ?,
+                           sync_status = CASE WHEN sync_status = ? THEN ? ELSE sync_status END,
+                           last_error = NULL, updated_at_ms = ?
+                       WHERE id = ?""",
+                    calendarId,
+                    remoteHref,
+                    etag,
+                    ResourceSyncStatus.NEW_LOCAL.storageKey,
+                    ResourceSyncStatus.MODIFIED_LOCAL.storageKey,
+                    now,
+                    id,
+                )
+                if (currentOutbox.opKind == ResourceOpKind.CREATE || currentOutbox.opKind == ResourceOpKind.MOVE) {
+                    tx.exec(
+                        """UPDATE todo_outbox
+                           SET op_kind = ?, target_calendar_id = ?, target_href = ?,
+                               old_calendar_id = NULL, old_remote_href = NULL, old_etag = NULL,
+                               confirmed_target_href = NULL, confirmed_target_ics = NULL, confirmed_target_etag = NULL,
+                               source_deleted = 0, source_delete_etag = NULL,
+                               attempt_count = 0, last_error = NULL, next_attempt_at_ms = ?
+                           WHERE todo_id = ? AND generation = ?""",
+                        ResourceOpKind.UPDATE.storageKey,
+                        calendarId,
+                        remoteHref,
+                        now,
+                        id,
+                        expectedGeneration,
+                    )
+                }
+            }
+            true
+        }
+    }
+
+    /** 推送遇远端冲突（412 / 远端已删 / 语义分叉）：受 outbox generation 护栏保护。 */
+    fun settlePushConflict(
+        id: String,
+        expectedGeneration: Long,
+        remoteHref: String?,
+        remoteEtag: String?,
+        remoteIcs: String?,
+        remoteDeleted: Boolean,
+        contentFp: String?,
+        error: String,
+        source: TagPairSource = TagPairSource.GET,
+    ): Boolean {
+        val now = clock()
+        return db.transaction { tx ->
+            val currentOutbox = tx.selectTodoOutbox(id) ?: return@transaction false
+            if (currentOutbox.generation != expectedGeneration) return@transaction false
+            tx.exec(
+                """UPDATE todos
+                   SET sync_status = ?, conflict_remote_ics = ?, conflict_remote_etag = ?,
+                       conflict_remote_href = ?, conflict_remote_deleted = ?, last_error = ?, updated_at_ms = ?
+                   WHERE id = ?""",
+                ResourceSyncStatus.CONFLICT.storageKey,
+                if (remoteDeleted) null else remoteIcs,
+                if (remoteDeleted) null else remoteEtag,
+                remoteHref,
+                if (remoteDeleted) 1 else 0,
+                error,
+                now,
+                id,
+            )
+            if (!remoteDeleted && !remoteHref.isNullOrBlank() && !remoteEtag.isNullOrBlank() && !contentFp.isNullOrBlank()) {
+                safety.recordTagPairInTx(tx, id, remoteHref, remoteEtag, contentFp, source, expectedGeneration)
+            }
+            tx.changes() > 0
+        }
+    }
+
+    /** 推送遇不可重试 4xx 错误：受 outbox generation 护栏保护。 */
+    fun settlePushError(id: String, expectedGeneration: Long, error: String): Boolean {
+        val now = clock()
+        return db.transaction { tx ->
+            val currentOutbox = tx.selectTodoOutbox(id) ?: return@transaction false
+            if (currentOutbox.generation != expectedGeneration) return@transaction false
+            tx.exec(
+                "UPDATE todos SET sync_status = ?, last_error = ?, updated_at_ms = ? WHERE id = ?",
+                ResourceSyncStatus.ERROR.storageKey,
+                error,
+                now,
+                id,
+            )
+            tx.changes() > 0
+        }
+    }
+
+    /** `DELETE` 推送确认（或远端已不存在）后原子删除墓碑与 outbox（世代护栏保护）。 */
+    fun settlePushDeleteSuccess(id: String, expectedGeneration: Long): Boolean {
+        val now = clock()
+        return db.transaction { tx ->
+            val currentOutbox = tx.selectTodoOutbox(id) ?: return@transaction false
+            if (currentOutbox.generation != expectedGeneration || currentOutbox.opKind != ResourceOpKind.DELETE) {
+                return@transaction false
+            }
+            tx.markActiveRecurrenceOpsConflictInTx(id, DEFAULT_REMOTE_MASTER_DELETED_REASON, now)
+            tx.exec("DELETE FROM todo_outbox WHERE todo_id = ? AND generation = ?", id, expectedGeneration)
+            tx.exec("DELETE FROM todos WHERE id = ?", id)
+            true
+        }
+    }
+
+    /**
+     * 在单一 SQLite 事务内原子提交重复待办推进的 3 项本地写入：
+     * 1) 插入确定性归档副本（及 CREATE outbox）；
+     * 2) 推进主任务正文与索引（及 UPDATE outbox）；
+     * 3) 登记 `PENDING` 状态 `todo_recurrence_ops`（冻结真实 `master_generation`）。
+     * 消除分次提交导致进程崩溃时普通 outbox 绕过两阶段日志的窗口。
+     */
+    fun commitRecurringAdvanceAtomically(
+        masterId: String,
+        archiveUid: String,
+        archiveHref: String,
+        archiveIcs: String,
+        archiveFields: TodoFields,
+        archiveFp: String?,
+        masterIcs: String,
+        masterFields: TodoFields,
+        slotKey: String,
+        originCalendarId: String,
+        masterUid: String,
+        masterHref: String?,
+        masterEtag: String?,
+        originRrule: String,
+        expectedNextDue: String?,
+        expectedNextRrule: String?,
+        archiveId: String = ids(),
+    ): Triple<TodoRecord, TodoRecord, TodoRecurrenceOpRecord> {
+        val now = clock()
+        return db.transaction { tx ->
+            val master = tx.selectTodoById(masterId) ?: throw NoSuchElementException("待办不存在：$masterId")
+            check(!master.isQuarantined) { "隔离待办只读，禁止完成推进：${master.quarantineReason}" }
+            check(!master.isDeleted) { "已删除待办禁止完成推进：$masterId" }
+            check(!tx.hasActiveRecurrenceOp(masterId)) { "主任务存在活跃重复推进操作，禁止再次完成：$masterId" }
+
+            // 1) 插入归档副本及 CREATE outbox
+            val archive = TodoRecord(
+                id = archiveId,
+                calendarId = originCalendarId,
+                uid = archiveUid,
+                remoteHref = null,
+                etag = null,
+                version = 1,
+                icalendarData = archiveIcs,
+                summary = archiveFields.summary,
+                description = archiveFields.description,
+                status = archiveFields.status,
+                percentComplete = archiveFields.percentComplete,
+                priority = archiveFields.priority,
+                dtstartIsAllDay = archiveFields.dtstartIsAllDay,
+                dtstartEpochMs = archiveFields.dtstartEpochMs,
+                dtstartDate = archiveFields.dtstartDate,
+                durationSpec = archiveFields.durationSpec,
+                dueIsAllDay = archiveFields.dueIsAllDay,
+                dueEpochMs = archiveFields.dueEpochMs,
+                dueDate = archiveFields.dueDate,
+                effectiveDueEpochMs = archiveFields.effectiveDueEpochMs,
+                timezoneId = archiveFields.timezoneId,
+                isFloating = archiveFields.isFloating,
+                completedAtMs = archiveFields.completedAtMs,
+                parentUid = archiveFields.parentUid,
+                rrule = archiveFields.rrule,
+                reminderMinutes = archiveFields.reminderMinutes,
+                quarantineReason = null,
+                syncStatus = ResourceSyncStatus.NEW_LOCAL,
+                conflictRemoteIcs = null,
+                conflictRemoteEtag = null,
+                conflictRemoteHref = null,
+                conflictRemoteDeleted = false,
+                lastError = null,
+                deletedAtMs = null,
+                createdAtMs = now,
+                updatedAtMs = now,
+            )
+            tx.insertTodo(archive)
+            outbox.enqueueInTx(
+                tx = tx,
+                todoId = archive.id,
+                currentCalendarId = originCalendarId,
+                currentRemoteHref = null,
+                currentEtag = null,
+                newOp = NewTodoOp.Create(originCalendarId, archiveHref),
+                nowMs = now,
+            )
+
+            // 2) 记录推进前基线并更新主任务 + UPDATE outbox
+            if (master.syncStatus == ResourceSyncStatus.CLEAN && !master.remoteHref.isNullOrBlank()) {
+                safety.recordRecreateBaselineInTx(
+                    tx = tx,
+                    entityId = master.id,
+                    href = master.remoteHref,
+                    body = master.icalendarData,
+                    kind = BaselineKind.CONFIRMED,
+                )
+            }
+            val masterOutbox = checkNotNull(
+                outbox.enqueueInTx(
+                    tx = tx,
+                    todoId = master.id,
+                    currentCalendarId = master.calendarId,
+                    currentRemoteHref = master.remoteHref,
+                    currentEtag = master.etag,
+                    newOp = NewTodoOp.Update(master.calendarId, null),
+                    nowMs = now,
+                ),
+            )
+            val nextStatus = if (master.syncStatus == ResourceSyncStatus.NEW_LOCAL) {
+                ResourceSyncStatus.NEW_LOCAL
+            } else {
+                ResourceSyncStatus.MODIFIED_LOCAL
+            }
+            tx.exec(
+                """UPDATE todos
+                   SET version = ?, icalendar_data = ?,
+                       summary = ?, description = ?, status = ?, percent_complete = ?, priority = ?,
+                       dtstart_is_all_day = ?, dtstart_epoch_ms = ?, dtstart_date = ?, duration_spec = ?,
+                       due_is_all_day = ?, due_epoch_ms = ?, due_date = ?, effective_due_epoch_ms = ?,
+                       timezone_id = ?, is_floating = ?, completed_at_ms = ?,
+                       parent_uid = ?, rrule = ?, reminder_minutes = ?,
+                       sync_status = ?, updated_at_ms = ?
+                   WHERE id = ?""",
+                master.version + 1,
+                masterIcs,
+                masterFields.summary,
+                masterFields.description,
+                masterFields.status,
+                masterFields.percentComplete,
+                masterFields.priority,
+                if (masterFields.dtstartIsAllDay) 1 else 0,
+                masterFields.dtstartEpochMs,
+                masterFields.dtstartDate,
+                masterFields.durationSpec,
+                if (masterFields.dueIsAllDay) 1 else 0,
+                masterFields.dueEpochMs,
+                masterFields.dueDate,
+                masterFields.effectiveDueEpochMs,
+                masterFields.timezoneId,
+                if (masterFields.isFloating) 1 else 0,
+                masterFields.completedAtMs,
+                masterFields.parentUid,
+                masterFields.rrule,
+                masterFields.reminderMinutes,
+                nextStatus.storageKey,
+                now,
+                master.id,
+            )
+
+            // 3) 登记 PENDING 日志（冻结实际 master_generation）
+            tx.exec(
+                """INSERT INTO todo_recurrence_ops
+                   (master_todo_id, slot_key, origin_calendar_id, master_uid, master_href, master_etag,
+                    master_generation, origin_rrule, expected_next_due, expected_next_rrule,
+                    archive_uid, archive_href, archive_todo_id, archive_etag, archive_content_fp,
+                    state, last_error, created_at_ms, updated_at_ms)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, ?, ?)""",
+                master.id,
+                slotKey,
+                originCalendarId,
+                masterUid,
+                masterHref,
+                masterEtag,
+                masterOutbox.generation,
+                originRrule,
+                expectedNextDue,
+                expectedNextRrule,
+                archiveUid,
+                archiveHref,
+                archive.id,
+                archiveFp,
+                TodoRecurrenceOpState.PENDING.storageKey,
+                now,
+                now,
+            )
+            val savedArchive = tx.selectTodoById(archive.id) ?: archive
+            val savedMaster = tx.selectTodoById(master.id) ?: master
+            val savedOp = tx.query(
+                "SELECT master_todo_id, slot_key, origin_calendar_id, master_uid, master_href, master_etag, " +
+                    "master_generation, origin_rrule, expected_next_due, expected_next_rrule, " +
+                    "archive_uid, archive_href, archive_todo_id, archive_etag, archive_content_fp, " +
+                    "state, last_error, created_at_ms, updated_at_ms " +
+                    "FROM todo_recurrence_ops WHERE master_todo_id = ? AND slot_key = ? LIMIT 1",
+                master.id,
+                slotKey,
+            ) {
+                TodoRecurrenceOpRecord(
+                    masterTodoId = it.string(0),
+                    slotKey = it.string(1),
+                    originCalendarId = it.string(2),
+                    masterUid = it.string(3),
+                    masterHref = it.stringOrNull(4),
+                    masterEtag = it.stringOrNull(5),
+                    masterGeneration = it.long(6),
+                    originRrule = it.string(7),
+                    expectedNextDue = it.stringOrNull(8),
+                    expectedNextRrule = it.stringOrNull(9),
+                    archiveUid = it.string(10),
+                    archiveHref = it.string(11),
+                    archiveTodoId = it.stringOrNull(12),
+                    archiveEtag = it.stringOrNull(13),
+                    archiveContentFp = it.stringOrNull(14),
+                    state = TodoRecurrenceOpState.fromStorageKey(it.string(15)),
+                    lastError = it.stringOrNull(16),
+                    createdAtMs = it.long(17),
+                    updatedAtMs = it.long(18),
+                )
+            }.first()
+            Triple(savedArchive, savedMaster, savedOp)
+        }
+    }
+
+    /** 仅更新 `etag` 与标签配对（如 GET 复核补强弱标签或旧配对缺失）。 */
+    fun refreshVerifiedEtag(
+        id: String,
+        remoteHref: String,
+        etag: String,
+        contentFp: String,
+        source: TagPairSource = TagPairSource.GET,
+        generation: Long = 0L,
+    ) {
+        val now = clock()
+        db.transaction { tx ->
+            tx.exec(
+                "UPDATE todos SET etag = ?, updated_at_ms = ? WHERE id = ? AND remote_href = ?",
+                etag,
+                now,
+                id,
+                remoteHref,
+            )
+            if (contentFp.isNotBlank()) {
+                safety.reclaimOtherTagPairsInTx(tx, id, remoteHref, etag)
+                safety.recordTagPairInTx(tx, id, remoteHref, etag, contentFp, source, generation)
+            }
+        }
+    }
+
+    private fun SqlTx.applyKeepRemote(
+        id: String,
+        fields: TodoFields,
+        contentFp: String?,
+        now: Long,
+    ): TodoRecord? {
+        val existing = selectTodoById(id) ?: throw NoSuchElementException("待办不存在：$id")
+        check(existing.syncStatus == ResourceSyncStatus.CONFLICT || existing.syncStatus == ResourceSyncStatus.ERROR) {
+            "待办当前不是冲突/错误状态：${existing.syncStatus}"
+        }
+        exec("DELETE FROM todo_outbox WHERE todo_id = ?", id)
+        safety.clearPutAttemptsInTx(this, id)
+        safety.clearRecreateBaselinesInTx(this, id)
+        if (existing.conflictRemoteDeleted) {
+            markActiveRecurrenceOpsConflictInTx(id, DEFAULT_REMOTE_MASTER_DELETED_REASON, now)
+            exec("DELETE FROM todos WHERE id = ?", id)
+            return null
+        }
+        val remoteIcs = existing.conflictRemoteIcs
+            ?: throw IllegalStateException("缺少远端冲突快照，无法执行保留远端：$id")
+        val nextHref = existing.conflictRemoteHref ?: existing.remoteHref
+        val nextEtag = existing.conflictRemoteEtag
+        exec(
+            """UPDATE todos
+               SET remote_href = ?, etag = ?, version = version + 1, icalendar_data = ?,
+                   summary = ?, description = ?, status = ?, percent_complete = ?, priority = ?,
+                   dtstart_is_all_day = ?, dtstart_epoch_ms = ?, dtstart_date = ?, duration_spec = ?,
+                   due_is_all_day = ?, due_epoch_ms = ?, due_date = ?, effective_due_epoch_ms = ?,
+                   timezone_id = ?, is_floating = ?, completed_at_ms = ?, parent_uid = ?,
+                   rrule = ?, reminder_minutes = ?,
+                   sync_status = ?, conflict_remote_ics = NULL, conflict_remote_etag = NULL,
+                   conflict_remote_href = NULL, conflict_remote_deleted = 0,
+                   last_error = NULL, deleted_at_ms = NULL, updated_at_ms = ?
+               WHERE id = ?""",
+            nextHref,
+            nextEtag,
+            remoteIcs,
+            fields.summary,
+            fields.description,
+            fields.status,
+            fields.percentComplete,
+            fields.priority,
+            if (fields.dtstartIsAllDay) 1 else 0,
+            fields.dtstartEpochMs,
+            fields.dtstartDate,
+            fields.durationSpec,
+            if (fields.dueIsAllDay) 1 else 0,
+            fields.dueEpochMs,
+            fields.dueDate,
+            fields.effectiveDueEpochMs,
+            fields.timezoneId,
+            if (fields.isFloating) 1 else 0,
+            fields.completedAtMs,
+            fields.parentUid,
+            fields.rrule,
+            fields.reminderMinutes,
+            ResourceSyncStatus.CLEAN.storageKey,
+            now,
+            id,
+        )
+        if (!nextHref.isNullOrBlank() && !nextEtag.isNullOrBlank() && !contentFp.isNullOrBlank()) {
+            safety.recordTagPairInTx(this, id, nextHref, nextEtag, contentFp, TagPairSource.RESTORE, 0L)
+        }
+        return selectTodoById(id)
+    }
+
+    private fun SqlTx.wouldCreateParentCycleInTx(
+        calendarId: String,
+        todoUid: String,
+        candidateParentUid: String,
+    ): Boolean {
+        if (todoUid.isBlank() || candidateParentUid.isBlank()) return false
+        if (candidateParentUid == todoUid) return true
+        val visited = mutableSetOf<String>()
+        var current: String? = candidateParentUid
+        while (current != null && visited.add(current)) {
+            if (current == todoUid) return true
+            current = query(
+                """SELECT parent_uid FROM todos
+                   WHERE calendar_id = ? AND uid = ?
+                     AND deleted_at_ms IS NULL AND sync_status != ?
+                   LIMIT 1""",
+                calendarId,
+                current,
+                ResourceSyncStatus.DELETED_LOCAL.storageKey,
+            ) { it.stringOrNull(0) }.firstOrNull()
+        }
+        return false
+    }
+
+    private fun SqlTx.hasActiveParentOrChildInTx(
+        calendarId: String,
+        uid: String?,
+        parentUid: String?,
+    ): Boolean {
+        if (!parentUid.isNullOrBlank()) {
+            val hasParent = query(
+                """SELECT 1 FROM todos
+                   WHERE calendar_id = ? AND uid = ?
+                     AND deleted_at_ms IS NULL AND sync_status != ?
+                   LIMIT 1""",
+                calendarId,
+                parentUid,
+                ResourceSyncStatus.DELETED_LOCAL.storageKey,
+            ) { it.long(0) }.isNotEmpty()
+            if (hasParent) return true
+        }
+        if (!uid.isNullOrBlank()) {
+            val hasChild = query(
+                """SELECT 1 FROM todos
+                   WHERE calendar_id = ? AND parent_uid = ?
+                     AND deleted_at_ms IS NULL AND sync_status != ?
+                   LIMIT 1""",
+                calendarId,
+                uid,
+                ResourceSyncStatus.DELETED_LOCAL.storageKey,
+            ) { it.long(0) }.isNotEmpty()
+            if (hasChild) return true
+        }
+        return false
+    }
+
+    companion object {
+        const val DEFAULT_REMOTE_MASTER_DELETED_REASON = "主任务已被远端删除，请人工核对归档副本"
+    }
+}
+
+private const val TODO_COLUMNS =
+    "id, calendar_id, uid, remote_href, etag, version, icalendar_data, " +
+        "summary, description, status, percent_complete, priority, " +
+        "dtstart_is_all_day, dtstart_epoch_ms, dtstart_date, duration_spec, " +
+        "due_is_all_day, due_epoch_ms, due_date, effective_due_epoch_ms, " +
+        "timezone_id, is_floating, completed_at_ms, parent_uid, rrule, reminder_minutes, " +
+        "quarantine_reason, sync_status, conflict_remote_ics, conflict_remote_etag, " +
+        "conflict_remote_href, conflict_remote_deleted, last_error, deleted_at_ms, created_at_ms, updated_at_ms"
+
+private const val SELECT_TODO = "SELECT $TODO_COLUMNS FROM todos"
+
+private fun SqlTx.selectTodoById(id: String): TodoRecord? =
+    query("$SELECT_TODO WHERE id = ? LIMIT 1", id) { it.toTodoRecord() }.firstOrNull()
+
+private fun SqlTx.selectTodoByHref(calendarId: String, href: String): TodoRecord? =
+    query(
+        "$SELECT_TODO WHERE calendar_id = ? AND remote_href = ? LIMIT 1",
+        calendarId,
+        href,
+    ) { it.toTodoRecord() }.firstOrNull()
+
+private fun SqlTx.insertTodo(t: TodoRecord) {
+    exec(
+        """INSERT INTO todos
+           (id, calendar_id, uid, remote_href, etag, version, icalendar_data,
+            summary, description, status, percent_complete, priority,
+            dtstart_is_all_day, dtstart_epoch_ms, dtstart_date, duration_spec,
+            due_is_all_day, due_epoch_ms, due_date, effective_due_epoch_ms,
+            timezone_id, is_floating, completed_at_ms, parent_uid, rrule, reminder_minutes,
+            quarantine_reason, sync_status, conflict_remote_ics, conflict_remote_etag,
+            conflict_remote_href, conflict_remote_deleted, last_error, deleted_at_ms, created_at_ms, updated_at_ms)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        t.id,
+        t.calendarId,
+        t.uid,
+        t.remoteHref,
+        t.etag,
+        t.version,
+        t.icalendarData,
+        t.summary,
+        t.description,
+        t.status,
+        t.percentComplete,
+        t.priority,
+        if (t.dtstartIsAllDay) 1 else 0,
+        t.dtstartEpochMs,
+        t.dtstartDate,
+        t.durationSpec,
+        if (t.dueIsAllDay) 1 else 0,
+        t.dueEpochMs,
+        t.dueDate,
+        t.effectiveDueEpochMs,
+        t.timezoneId,
+        if (t.isFloating) 1 else 0,
+        t.completedAtMs,
+        t.parentUid,
+        t.rrule,
+        t.reminderMinutes,
+        t.quarantineReason,
+        t.syncStatus.storageKey,
+        t.conflictRemoteIcs,
+        t.conflictRemoteEtag,
+        t.conflictRemoteHref,
+        if (t.conflictRemoteDeleted) 1 else 0,
+        t.lastError,
+        t.deletedAtMs,
+        t.createdAtMs,
+        t.updatedAtMs,
+    )
+}
+
+private fun SqlRow.toTodoRecord(): TodoRecord = TodoRecord(
+    id = string(0),
+    calendarId = string(1),
+    uid = stringOrNull(2),
+    remoteHref = stringOrNull(3),
+    etag = stringOrNull(4),
+    version = long(5).toInt(),
+    icalendarData = string(6),
+    summary = string(7),
+    description = stringOrNull(8),
+    status = string(9),
+    percentComplete = intOrNull(10),
+    priority = long(11).toInt(),
+    dtstartIsAllDay = bool(12),
+    dtstartEpochMs = longOrNull(13),
+    dtstartDate = stringOrNull(14),
+    durationSpec = stringOrNull(15),
+    dueIsAllDay = bool(16),
+    dueEpochMs = longOrNull(17),
+    dueDate = stringOrNull(18),
+    effectiveDueEpochMs = longOrNull(19),
+    timezoneId = stringOrNull(20),
+    isFloating = bool(21),
+    completedAtMs = longOrNull(22),
+    parentUid = stringOrNull(23),
+    rrule = stringOrNull(24),
+    reminderMinutes = intOrNull(25),
+    quarantineReason = stringOrNull(26),
+    syncStatus = ResourceSyncStatus.fromStorageKey(string(27)),
+    conflictRemoteIcs = stringOrNull(28),
+    conflictRemoteEtag = stringOrNull(29),
+    conflictRemoteHref = stringOrNull(30),
+    conflictRemoteDeleted = bool(31),
+    lastError = stringOrNull(32),
+    deletedAtMs = longOrNull(33),
+    createdAtMs = long(34),
+    updatedAtMs = long(35),
+)

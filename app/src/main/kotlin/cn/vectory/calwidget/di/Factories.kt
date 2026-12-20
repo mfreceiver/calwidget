@@ -8,9 +8,11 @@ import cn.vectory.calwidget.core.ical.IcsEditor
 import cn.vectory.calwidget.core.storage.CalendarRepository
 import cn.vectory.calwidget.core.storage.EventRepository
 import cn.vectory.calwidget.core.storage.OutboxRepository
+import cn.vectory.calwidget.core.storage.SqlDatabase
 import cn.vectory.calwidget.core.sync.CalDavCredentials
 import cn.vectory.calwidget.core.sync.DefaultSyncEngine
 import cn.vectory.calwidget.core.sync.SyncEngine
+import cn.vectory.calwidget.core.sync.TodoSyncEngine
 import okhttp3.OkHttpClient
 import java.time.ZoneId
 
@@ -32,5 +34,9 @@ object SyncEngineFactory {
         events: EventRepository,
         outbox: OutboxRepository,
         icsEditor: IcsEditor,
-    ): SyncEngine = DefaultSyncEngine(client, calendars, events, outbox, icsEditor)
+        db: SqlDatabase? = null,
+    ): SyncEngine {
+        val todoSync = db?.let { TodoSyncEngine(client, it, calendars = calendars) }
+        return DefaultSyncEngine(client, calendars, events, outbox, icsEditor, todoSync = todoSync)
+    }
 }

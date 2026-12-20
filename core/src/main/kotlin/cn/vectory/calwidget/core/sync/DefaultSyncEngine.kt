@@ -59,6 +59,7 @@ class DefaultSyncEngine(
     private val clock: () -> Long = System::currentTimeMillis,
     private val backoffMillis: (attempt: Int) -> Long = { DefaultSyncEngine.defaultBackoff(it) },
     private val zoneProvider: () -> ZoneId = ZoneId::systemDefault,
+    private val todoSync: TodoSyncEngine? = null,
 ) : SyncEngine {
 
     /** 账户服务器根 URL（相对 href 的解析基准）。 */
@@ -66,7 +67,9 @@ class DefaultSyncEngine(
 
     override suspend fun sync(request: SyncRequest): SyncReport {
         val startedAt = clock()
-        if (SyncCategory.EVENTS !in request.categories) {
+        val wantsEvents = SyncCategory.EVENTS in request.categories
+        val wantsTodos = SyncCategory.TODOS in request.categories && todoSync != null
+        if (!wantsEvents && !wantsTodos) {
             val finishedAt = clock()
             return SyncReport(
                 startedAtMs = startedAt,
@@ -75,17 +78,56 @@ class DefaultSyncEngine(
                     (SyncCategory.EVENTS to SyncCategoryResult(skipped = true)),
             )
         }
-        val base = sync(request.credentials, request.forceFullPull || request.reset)
+        val todoPushReport = if (wantsTodos) todoSync.pushPending(zoneProvider()) else null
+        val base = syncInternal(
+            credentials = request.credentials,
+            forceFullPull = request.forceFullPull || request.reset,
+            allowEvents = wantsEvents,
+            allowTodos = wantsTodos,
+        )
         val categories = buildMap {
-            put(SyncCategory.EVENTS, SyncCategoryResult(attempted = true, pulled = base.pulledCalendars, issues = base.issues))
-            if (SyncCategory.TODOS in request.categories) put(SyncCategory.TODOS, SyncCategoryResult(skipped = true))
+            put(
+                SyncCategory.EVENTS,
+                if (wantsEvents) SyncCategoryResult(attempted = true, pulled = base.pulledCalendars, issues = base.issues)
+                else SyncCategoryResult(skipped = true),
+            )
+            if (SyncCategory.TODOS in request.categories) {
+                put(
+                    SyncCategory.TODOS,
+                    if (wantsTodos) {
+                        SyncCategoryResult(
+                            attempted = true,
+                            pulled = base.pulledCalendars,
+                            issues = todoPushReport?.issues.orEmpty(),
+                        )
+                    } else {
+                        SyncCategoryResult(skipped = true)
+                    },
+                )
+            }
             if (SyncCategory.CONTACTS in request.categories) put(SyncCategory.CONTACTS, SyncCategoryResult(skipped = true))
         }
-        return base.copy(categoryResults = categories)
+        return if (todoPushReport != null && todoPushReport.issues.isNotEmpty()) {
+            base.copy(
+                errors = base.errors + todoPushReport.errors,
+                issues = base.issues + todoPushReport.issues,
+                categoryResults = categories,
+            )
+        } else {
+            base.copy(categoryResults = categories)
+        }
     }
 
-    override suspend fun sync(credentials: CalDavCredentials, forceFullPull: Boolean): SyncReport {
-        val progress = Progress(zoneProvider())
+    override suspend fun sync(credentials: CalDavCredentials, forceFullPull: Boolean): SyncReport =
+        syncInternal(credentials, forceFullPull, allowEvents = true, allowTodos = todoSync != null)
+
+    private suspend fun syncInternal(
+        credentials: CalDavCredentials,
+        forceFullPull: Boolean,
+        allowEvents: Boolean,
+        allowTodos: Boolean,
+    ): SyncReport {
+        val progress = Progress(zoneProvider(), allowEvents = allowEvents, allowTodos = allowTodos)
         val startedAt = clock()
         val discovery = discoverCalendars(client, credentials.serverUrl)
         if (discovery is DiscoveryOutcome.Success) {
@@ -119,10 +161,12 @@ class DefaultSyncEngine(
                 progress.issues += syncIssue(SyncPhase.PULL, e)
                 emptyMap()
             }
-            pushOutbox(progress)
+            if (allowEvents) pushOutbox(progress)
             pullCalendars(forceFullPull, progress)
-            refreshObservedSnapshots(progress, snapshotBaseline)
-            recheckBlockedRestoreSnapshots(blockedSnapshots, progress)
+            if (allowEvents) {
+                refreshObservedSnapshots(progress, snapshotBaseline)
+                recheckBlockedRestoreSnapshots(blockedSnapshots, progress)
+            }
             if (discovery is DiscoveryOutcome.Failure) {
                 val issue = discoveryIssue(discovery)
                 val existingVerified = progress.pulls.isNotEmpty() && progress.pulls.all {
@@ -2864,8 +2908,10 @@ class DefaultSyncEngine(
             return PullResult.FAILED
         }
         if (p.issues.size != previousIssues) return PullResult.FAILED
-        // P1-2：待办通道启用但尚未初始化（S2 接入前）时，严禁提前推进共享物理集合游标
-        val holdCursor = outcome.holdCursor || todosPendingInit
+        // P1-2 / P1-5：任一已启用通道在本轮被跳过（无论是否已初始化）或未接入 todoSync 时，严禁提前推进共享物理集合游标
+        val skippedEnabledTodos = cal.todosEnabled && (!p.allowTodos || todoSync == null)
+        val skippedEnabledEvents = cal.eventsEnabled && !p.allowEvents
+        val holdCursor = outcome.holdCursor || skippedEnabledTodos || skippedEnabledEvents
         val nextCtag = if (holdCursor) expectedCtag else remoteCtag ?: cal.ctag
         val nextToken = when {
             !syncSupported -> null // 时间窗退回：不保留 sync-token，避免下次误以为可增量续传
@@ -2884,8 +2930,8 @@ class DefaultSyncEngine(
             newSupportsSyncToken = syncSupported,
             newCtag = nextCtag,
             newSyncToken = nextToken,
-            newEventsInitialized = if (!outcome.holdCursor && cal.eventsEnabled) true else cal.eventsInitialized,
-            newTodosInitialized = cal.todosInitialized, // S2 接入 VTODO 拉取处理后再置 true
+            newEventsInitialized = if (!outcome.holdCursor && p.allowEvents && cal.eventsEnabled) true else cal.eventsInitialized,
+            newTodosInitialized = if (!outcome.holdCursor && p.allowTodos && cal.todosEnabled && todoSync != null) true else cal.todosInitialized,
             expectedChannelRevision = cal.channelRevision,
             keepCursorResetIf = {
                 val releasedOwned = (owned - ownedHrefs(cal.id)).isNotEmpty()
@@ -3257,6 +3303,9 @@ class DefaultSyncEngine(
             events.getByHref(cal.id, href)
         }
         if (existingEvent == null) {
+            if (p.allowTodos && cal.todosEnabled && todoSync != null) {
+                todoSync.applyRemoteDelete(cal.id, href)
+            }
             val matchedIndexHrefs = if (literalOnly) {
                 listOfNotNull(href.takeIf { calendars.getIndexedResourceKind(cal.id, it) != null })
             } else {
@@ -3274,6 +3323,7 @@ class DefaultSyncEngine(
             }
             return
         }
+        if (!p.allowEvents) return
         if (events.markDeletedRemote(cal.id, href)) p.pulledConflicts++ else p.pulledDeleted++
         calendars.deleteIndexedResource(cal.id, href)
         if (!literalOnly) {
@@ -3287,8 +3337,20 @@ class DefaultSyncEngine(
         val etag = EtagNormalizer.forStorage(inlineEtag)
         val kind = classifyIcsComponentKind(ics)
         calendars.upsertIndexedResource(cal.id, href, kind, etag)
-        // P1-5：MIXED_UNSUPPORTED 与 VTODO 仅登记资源索引，不进入普通 VEVENT 落库入口
-        if (kind == "MIXED_UNSUPPORTED" || kind == "VTODO") return
+        // P1-4：MIXED_UNSUPPORTED 除登记索引外，还须在启用待办通道时落入待办只读隔离（保留原文与 MIXED_COMPONENTS）
+        if (kind == "MIXED_UNSUPPORTED") {
+            if (p.allowTodos && cal.todosEnabled && todoSync != null) {
+                todoSync.applyRemoteTodo(cal, href, etag, ics, p.zone)
+            }
+            return
+        }
+        if (kind == "VTODO") {
+            if (p.allowTodos && cal.todosEnabled && todoSync != null) {
+                todoSync.applyRemoteTodo(cal, href, etag, ics, p.zone)
+            }
+            return
+        }
+        if (!p.allowEvents || !cal.eventsEnabled) return
         val uid = mainUid(ics, href, p.zone) ?: return
         // 明确读到这条路径上的版本：留到拉取结束统一换进以它为来源的快照（[refreshObservedSnapshots]）
         EventRepository.canonicalPathForCompare(href)?.let { key -> p.observedSnapshotVersions[key] = EventRepository.SnapshotObservation(href, etag, ics) }
@@ -3353,7 +3415,8 @@ class DefaultSyncEngine(
     ) {
         // [seen] 含本次报回的资源与在途操作涉及的资源（owned），一律按等价路径写法归一后比较
         val seenKeys = seen.mapNotNull(EventRepository::canonicalPathForCompare).toSet()
-        for (row in events.listByCalendar(cal.id, includeDeleted = true)) {
+        val eventRows = if (p.allowEvents) events.listByCalendar(cal.id, includeDeleted = true) else emptyList()
+        for (row in eventRows) {
             if (row.syncStatus != SyncStatus.CLEAN || row.remoteHref == null) continue
             val href = canonical(row.remoteHref) ?: continue
             val key = EventRepository.canonicalPathForCompare(href) ?: href
@@ -3379,6 +3442,16 @@ class DefaultSyncEngine(
         }
         // 全量对账同时清扫已缺席的纯索引条目（如 VTODO / MIXED_UNSUPPORTED / UNKNOWN）
         if (window == null) {
+            if (p.allowTodos && cal.todosEnabled && todoSync != null) {
+                todoSync.reconcileMissing(
+                    calendarId = cal.id,
+                    seen = seen,
+                    seenKeys = seenKeys,
+                    shared = shared,
+                    canonicalize = ::canonical,
+                    compareKey = EventRepository::canonicalPathForCompare,
+                )
+            }
             for (indexedHref in calendars.listIndexedResourceHrefs(cal.id)) {
                 val canonicalHref = canonical(indexedHref) ?: indexedHref
                 val key = EventRepository.canonicalPathForCompare(canonicalHref) ?: canonicalHref
@@ -3582,7 +3655,11 @@ class DefaultSyncEngine(
     }
 
     /** 同步过程中的计数与错误累积。 */
-    private class Progress(val zone: ZoneId) {
+    private class Progress(
+        val zone: ZoneId,
+        val allowEvents: Boolean = true,
+        val allowTodos: Boolean = false,
+    ) {
         var calendarsDiscovered = 0
         var calendarsAdded = 0
         var pushed = 0
