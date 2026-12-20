@@ -48,6 +48,7 @@ import java.util.UUID
  *   （过去 180 天 ~ 未来 365 天，仅在该窗口内对账删除）。
  *
  * 凭据由 [client] 持有（[cn.vectory.calwidget.core.sync.CalDavCredentials] 仅作流程参数）。
+ * 待办（可选 [todoSync]）与通讯录（可选 [contactSync]，仅无系统接管态）按请求类别参与，不请求的类别标为 `skipped`。
  * 所有落库 href 均为 [HrefNormalizer] 规范化后的 origin-relative 路径；发请求前再转成绝对 URL。
  */
 class DefaultSyncEngine(
@@ -60,6 +61,7 @@ class DefaultSyncEngine(
     private val backoffMillis: (attempt: Int) -> Long = { DefaultSyncEngine.defaultBackoff(it) },
     private val zoneProvider: () -> ZoneId = ZoneId::systemDefault,
     private val todoSync: TodoSyncEngine? = null,
+    private val contactSync: ContactSyncEngine? = null,
 ) : SyncEngine {
 
     /** 账户服务器根 URL（相对 href 的解析基准）。 */
@@ -69,7 +71,8 @@ class DefaultSyncEngine(
         val startedAt = clock()
         val wantsEvents = SyncCategory.EVENTS in request.categories
         val wantsTodos = SyncCategory.TODOS in request.categories && todoSync != null
-        if (!wantsEvents && !wantsTodos) {
+        val wantsContacts = SyncCategory.CONTACTS in request.categories && contactSync != null
+        if (!wantsEvents && !wantsTodos && !wantsContacts) {
             val finishedAt = clock()
             return SyncReport(
                 startedAtMs = startedAt,
@@ -78,13 +81,21 @@ class DefaultSyncEngine(
                     (SyncCategory.EVENTS to SyncCategoryResult(skipped = true)),
             )
         }
+        val forceFullPull = request.forceFullPull || request.reset
         val todoPushReport = if (wantsTodos) todoSync.pushPending(zoneProvider()) else null
-        val base = syncInternal(
-            credentials = request.credentials,
-            forceFullPull = request.forceFullPull || request.reset,
-            allowEvents = wantsEvents,
-            allowTodos = wantsTodos,
-        )
+        // 仅请求通讯录时不触碰日历发现与拉取（日历服务器同步可独立关闭）
+        val base = if (wantsEvents || wantsTodos) {
+            syncInternal(
+                credentials = request.credentials,
+                forceFullPull = forceFullPull,
+                allowEvents = wantsEvents,
+                allowTodos = wantsTodos,
+                suiteCategories = request.suiteCategories,
+            )
+        } else {
+            SyncReport(startedAtMs = startedAt, finishedAtMs = clock())
+        }
+        val contactReport = if (wantsContacts) syncContacts(request.credentials, forceFullPull) else null
         val categories = buildMap {
             put(
                 SyncCategory.EVENTS,
@@ -105,29 +116,83 @@ class DefaultSyncEngine(
                     },
                 )
             }
-            if (SyncCategory.CONTACTS in request.categories) put(SyncCategory.CONTACTS, SyncCategoryResult(skipped = true))
+            if (SyncCategory.CONTACTS in request.categories) {
+                put(
+                    SyncCategory.CONTACTS,
+                    if (contactReport != null) {
+                        SyncCategoryResult(attempted = true, pulled = contactReport.pulledAddressBooks, issues = contactReport.issues)
+                    } else {
+                        SyncCategoryResult(skipped = true)
+                    },
+                )
+            }
         }
-        return if (todoPushReport != null && todoPushReport.issues.isNotEmpty()) {
-            base.copy(
-                errors = base.errors + todoPushReport.errors,
-                issues = base.issues + todoPushReport.issues,
-                categoryResults = categories,
+        val withTodos = if (todoPushReport != null && todoPushReport.issues.isNotEmpty()) {
+            base.copy(errors = base.errors + todoPushReport.errors, issues = base.issues + todoPushReport.issues)
+        } else {
+            base
+        }
+        val withContacts = if (contactReport != null) {
+            withTodos.copy(
+                pushed = withTodos.pushed + contactReport.pushed,
+                pushRetrying = withTodos.pushRetrying + contactReport.pushRetrying,
+                pushConflicts = withTodos.pushConflicts + contactReport.pushConflicts,
+                pushErrors = withTodos.pushErrors + contactReport.pushErrors,
+                pulledInserted = withTodos.pulledInserted + contactReport.pulledInserted,
+                pulledUpdated = withTodos.pulledUpdated + contactReport.pulledUpdated,
+                pulledDeleted = withTodos.pulledDeleted + contactReport.pulledDeleted,
+                pulledConflicts = withTodos.pulledConflicts + contactReport.pulledConflicts,
+                errors = withTodos.errors + contactReport.errors,
+                issues = withTodos.issues + contactReport.issues,
             )
         } else {
-            base.copy(categoryResults = categories)
+            withTodos
         }
+        return withContacts.copy(categoryResults = categories)
     }
 
+    /**
+     * 通讯录无系统接管态：复用 [ContactSyncEngine] 的发现 / 推送 / 拉取（不经过系统 `RawContacts` 桥接）。
+     * 通讯录系统接管开启时由 `ContactsSyncAdapterService` 独占通讯录同步，调用方不应请求 [SyncCategory.CONTACTS]。
+     * 未捕获异常按类别隔离为问题项，不影响日历与待办结果。
+     */
+    private suspend fun syncContacts(credentials: CalDavCredentials, forceFullPull: Boolean): ContactSyncReport =
+        try {
+            checkNotNull(contactSync).sync(credentials, forceFullPull)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val issue = syncIssue(SyncPhase.SYNC, e)
+            ContactSyncReport(errors = listOf(issue.message), issues = listOf(issue))
+        }
+
     override suspend fun sync(credentials: CalDavCredentials, forceFullPull: Boolean): SyncReport =
-        syncInternal(credentials, forceFullPull, allowEvents = true, allowTodos = todoSync != null)
+        syncInternal(
+            credentials = credentials,
+            forceFullPull = forceFullPull,
+            allowEvents = true,
+            allowTodos = todoSync != null,
+            // 两参便捷入口视为「本引擎支持的全部类别均已启用」。
+            suiteCategories = buildSet {
+                add(SyncCategory.EVENTS)
+                if (todoSync != null) add(SyncCategory.TODOS)
+            },
+        )
 
     private suspend fun syncInternal(
         credentials: CalDavCredentials,
         forceFullPull: Boolean,
         allowEvents: Boolean,
         allowTodos: Boolean,
+        suiteCategories: Set<SyncCategory>,
     ): SyncReport {
-        val progress = Progress(zoneProvider(), allowEvents = allowEvents, allowTodos = allowTodos)
+        val progress = Progress(
+            zoneProvider(),
+            allowEvents = allowEvents,
+            allowTodos = allowTodos,
+            suiteEvents = SyncCategory.EVENTS in suiteCategories,
+            suiteTodos = SyncCategory.TODOS in suiteCategories,
+        )
         val startedAt = clock()
         val discovery = discoverCalendars(client, credentials.serverUrl)
         if (discovery is DiscoveryOutcome.Success) {
@@ -238,6 +303,12 @@ class DefaultSyncEngine(
         val existing = calendars.getByRemoteUrl(collection.href)
             ?: calendars.list().firstOrNull { canonical(it.remoteUrl)?.trimEnd('/') == collection.href.trimEnd('/') }
         if (existing == null) {
+            // 新集合的启用通道按服务器宣告能力推导（独立待办集合开待办、纯日程集合开日程、混合/未声明两者都开），
+            // 再按全局套件的同步类别开关过滤：类别关闭时对应通道不默认开启，否则「集合通道开、类别关」会让引擎扣住共享游标每轮全量重拉；
+            // 类别随后开启时由 applyDeclaredChannelDefaultsToUnclassified 补开并触发完整对账。
+            // 过滤依据是全局开关而非本次请求的类别：单类别请求（如仅待办）不得改写集合分类。
+            // 已入库的集合不走这里，用户在「日历管理」里的分类永远不会被同步覆盖。
+            val declared = Calendar.DeclaredComponents.fromStorageKey(collection.declaredComponents.storageKey)
             calendars.upsert(
                 Calendar(
                     id = "cal-" + UUID.randomUUID(),
@@ -254,7 +325,9 @@ class DefaultSyncEngine(
                     syncToken = null,
                     sortOrder = index,
                     updatedAtMs = now,
-                    declaredComponents = Calendar.DeclaredComponents.fromStorageKey(collection.declaredComponents.storageKey),
+                    declaredComponents = declared,
+                    eventsEnabled = p.suiteEvents && Calendar.defaultEventsEnabled(declared),
+                    todosEnabled = p.suiteTodos && Calendar.defaultTodosEnabled(declared),
                 ),
             )
             p.calendarsAdded++
@@ -272,6 +345,17 @@ class DefaultSyncEngine(
                 },
                 declaredComponents = Calendar.DeclaredComponents.fromStorageKey(collection.declaredComponents.storageKey),
             )
+            // 从未由用户分类（channel_revision = 0）的既有集合同样跟随服务器宣告与全局套件类别开关：
+            // 覆盖旧规则（一律 events_enabled=1 / todos_enabled=0）留在库里的初始值，升级后或类别开关变化后的发现即修正；
+            // 用户分类过的集合（revision > 0）在上面只刷新远端元数据，不碰其通道开关。
+            if (existing.channelRevision == 0L) {
+                val declared = Calendar.DeclaredComponents.fromStorageKey(collection.declaredComponents.storageKey)
+                val eventsEnabled = p.suiteEvents && Calendar.defaultEventsEnabled(declared)
+                val todosEnabled = p.suiteTodos && Calendar.defaultTodosEnabled(declared)
+                if (eventsEnabled != existing.eventsEnabled || todosEnabled != existing.todosEnabled) {
+                    calendars.applyAutoChannelFlags(existing.id, eventsEnabled, todosEnabled)
+                }
+            }
         }
         p.calendarsDiscovered++
     }
@@ -3659,6 +3743,9 @@ class DefaultSyncEngine(
         val zone: ZoneId,
         val allowEvents: Boolean = true,
         val allowTodos: Boolean = false,
+        /** 全局「本应用 ↔ 服务器」类别开关：决定未分类集合的默认通道，与本次请求的类别无关。 */
+        val suiteEvents: Boolean = true,
+        val suiteTodos: Boolean = true,
     ) {
         var calendarsDiscovered = 0
         var calendarsAdded = 0

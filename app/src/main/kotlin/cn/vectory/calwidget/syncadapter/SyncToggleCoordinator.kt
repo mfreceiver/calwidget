@@ -7,13 +7,18 @@ import android.content.ContentResolver
 import android.content.Context
 import android.content.SyncStatusObserver
 import android.content.pm.PackageManager
+import android.database.ContentObserver
+import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.ContactsContract
 import androidx.core.content.ContextCompat
 import cn.vectory.calwidget.R
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.TimeUnit
 
 /**
  * 通讯录「系统接管」的 7 项状态快照（docs/DESIGN.md §13.6.2）。前两项来自应用设置，后五项是系统侧实测值。
@@ -70,6 +75,11 @@ class SyncToggleCoordinator(context: Context) {
 
     /** 最近一次 [refresh] 的快照；未 refresh 前全为「关闭 / 未知」。 */
     val status: StateFlow<ContactsSystemSyncStatus> = _status.asStateFlow()
+
+    private val handler = Handler(Looper.getMainLooper())
+    private var contactsChangeObserver: ContentObserver? = null
+    private var contactsChangeRunnable: Runnable? = null
+    private var observedAccountName: String? = null
 
     /**
      * 读取系统侧五项实测值并与应用设置合成快照。
@@ -151,13 +161,21 @@ class SyncToggleCoordinator(context: Context) {
     }
 
     /**
-     * 置位 / 清除系统侧「可同步」与「自动同步」两个开关；账户不存在返回 false 且不做任何事。不触碰通讯录数据。
+     * 置位 / 清除系统侧「可同步」与「自动同步」两个开关，并同步登记 / 撤销每小时一次的系统周期同步
+     * （`ContentResolver.addPeriodicSync`，与应用内 [cn.vectory.calwidget.data.sync.HourlySyncWorker] 同为 §2「每小时一次」）：
+     * 系统联系人 App 的本地增删改只会置 DIRTY / DELETED 标记，不会自行触发本应用的 SyncAdapter，
+     * 没有周期登记则只能等到用户手动同步才会摄入。账户不存在返回 false 且不做任何事。不触碰通讯录数据。
      * 开关位变化会触发 [registerObserver] 的回调，调用方应随后 [refresh]。
      */
     fun setContactsSystemSyncEnabled(accountName: String, enabled: Boolean): Boolean {
         val account = findAccount(accountName) ?: return false
         ContentResolver.setIsSyncable(account, AUTHORITY, if (enabled) IS_SYNCABLE_YES else IS_SYNCABLE_NO)
         ContentResolver.setSyncAutomatically(account, AUTHORITY, enabled)
+        if (enabled) {
+            ContentResolver.addPeriodicSync(account, AUTHORITY, PERIODIC_SYNC_EXTRAS, PERIODIC_SYNC_INTERVAL_MS)
+        } else {
+            ContentResolver.removePeriodicSync(account, AUTHORITY, PERIODIC_SYNC_EXTRAS)
+        }
         return true
     }
 
@@ -169,6 +187,42 @@ class SyncToggleCoordinator(context: Context) {
             putBoolean(ContentResolver.SYNC_EXTRAS_EXPEDITED, true)
         }
         ContentResolver.requestSync(account, AUTHORITY, extras)
+    }
+
+    /**
+     * 应用存活期间监听系统通讯录数据变化（`RawContacts` 及其子 URI，系统联系人 App 的增删改均会触发），
+     * 去抖 [CONTACTS_CHANGE_DEBOUNCE_MS] 后回调 [onChanged]（回调在主线程）。传 `null`（或空回调）注销。
+     * 周期同步每小时兜底，本监听只负责让用户刚在系统联系人 App 里做的修改尽快进入同步；
+     * 本应用 SyncAdapter 自身的镜像写入同样会触发通知，调用方应结合最近一次同步结束时间抑制回环。
+     */
+    fun setContactsChangeObserver(accountName: String?, onChanged: (() -> Unit)? = null) {
+        val previous = contactsChangeObserver
+        if (accountName == null || onChanged == null) {
+            if (previous != null) {
+                contactsChangeRunnable?.let(handler::removeCallbacks)
+                context.contentResolver.unregisterContentObserver(previous)
+            }
+            contactsChangeObserver = null
+            contactsChangeRunnable = null
+            observedAccountName = null
+            return
+        }
+        if (previous != null && observedAccountName == accountName) return
+        if (previous != null) {
+            contactsChangeRunnable?.let(handler::removeCallbacks)
+            context.contentResolver.unregisterContentObserver(previous)
+        }
+        observedAccountName = accountName
+        val runnable = Runnable { onChanged() }
+        contactsChangeRunnable = runnable
+        val observer = object : ContentObserver(handler) {
+            override fun onChange(selfChange: Boolean, uri: Uri?) {
+                handler.removeCallbacks(runnable)
+                handler.postDelayed(runnable, CONTACTS_CHANGE_DEBOUNCE_MS)
+            }
+        }
+        contactsChangeObserver = observer
+        context.contentResolver.registerContentObserver(ContactsContract.RawContacts.CONTENT_URI, true, observer)
     }
 
     /** 单账户设计：本应用账户类型下的唯一账户；不存在时为 null。 */
@@ -192,6 +246,13 @@ class SyncToggleCoordinator(context: Context) {
         private const val IS_SYNCABLE_NO = 0
         private const val IS_SYNCABLE_UNKNOWN = -1
 
+        /** 系统侧通讯录周期同步的周期与附加参数（必须为空：含手动 / 加急等标志会被系统拒绝登记）。 */
+        private val PERIODIC_SYNC_INTERVAL_MS = TimeUnit.HOURS.toMillis(1)
+        private val PERIODIC_SYNC_EXTRAS: Bundle = Bundle.EMPTY
+
+        /** 系统通讯录数据变化后的去抖窗口：一次编辑会连发多条通知（聚合 / 数据 / 原始联系人各自通知）。 */
+        private const val CONTACTS_CHANGE_DEBOUNCE_MS = 3_000L
+
         private val SYNC_OBSERVER_MASK =
             ContentResolver.SYNC_OBSERVER_TYPE_SETTINGS or ContentResolver.SYNC_OBSERVER_TYPE_ACTIVE or ContentResolver.SYNC_OBSERVER_TYPE_PENDING
 
@@ -205,6 +266,15 @@ class SyncToggleCoordinator(context: Context) {
             masterSyncAuto = false,
         )
     }
+}
+
+/**
+ * 纯决策辅助：系统通讯录数据变化通知（已去抖）到达时，是否应立即请求一次 SyncAdapter 同步。
+ * 本应用 SyncAdapter 刚结束的那次运行写出的镜像变化同样会触发通知，在 [settleWindowMs] 内不回环请求。
+ */
+internal object ContactsChangeGate {
+    fun shouldRequest(nowMs: Long, lastRunFinishedAtMs: Long, settleWindowMs: Long): Boolean =
+        lastRunFinishedAtMs <= 0L || nowMs - lastRunFinishedAtMs >= settleWindowMs
 }
 
 /**

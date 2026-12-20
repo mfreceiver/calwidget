@@ -59,5 +59,23 @@ data class Calendar(
 
     companion object {
         const val DEFAULT_COLOR = CalendarColor.DEFAULT_HEX
+
+        /**
+         * 新发现集合按服务器宣告能力推导的默认启用通道（docs/REQUIREMENTS.md §9.4.1「区分服务器宣告能力与应用启用用途」）：
+         * 只宣告 VTODO 的独立待办集合默认只启用待办通道，只宣告 VEVENT 的集合只启用日程通道；
+         * 混合集合与未声明集合（RFC 4791 §5.2.3：缺失视为支持全部组件）两者都启用。
+         * 调用方（同步发现 / 类别开关钩子）会再按当前全局启用的同步类别过滤：类别关闭时对应通道不默认开启。
+         * 这只是初始值，用户随时可在「日历管理」里重新分类（`CalendarRepository.updateChannelFlags`）。
+         */
+        fun defaultEventsEnabled(declaredComponents: DeclaredComponents): Boolean = declaredComponents != DeclaredComponents.VTODO
+
+        fun defaultTodosEnabled(declaredComponents: DeclaredComponents): Boolean = declaredComponents != DeclaredComponents.VEVENT
+
+        /**
+         * 新建待办的默认清单选取顺序：优先独立 VTODO 集合（docs/REQUIREMENTS.md §9.1「优先独立集合，兼容混合集合」），
+         * 混合集合与未声明集合排后；组内保持原有排序（`sortOrder`）。稳定排序，不改变输入列表。
+         */
+        fun preferIndependentTodoLists(calendars: List<Calendar>): List<Calendar> =
+            calendars.sortedBy { if (it.declaredComponents == DeclaredComponents.VTODO) 0 else 1 }
     }
 }

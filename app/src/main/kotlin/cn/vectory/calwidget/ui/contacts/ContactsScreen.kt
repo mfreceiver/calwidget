@@ -57,6 +57,7 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import cn.vectory.calwidget.ui.contacts.ContactConflictSheet
 import cn.vectory.calwidget.ui.theme.CalInsetDivider
 import cn.vectory.calwidget.ui.theme.CalWidgetColors
 
@@ -194,6 +195,21 @@ fun ContactsScreen(
                 onOpenEditor(selected.id)
             },
             onDelete = { viewModel.deleteContact(selected.id) },
+            onResolveConflict = if (ui.conflictItem != null) {
+                { viewModel.showConflictResolution() }
+            } else {
+                null
+            },
+        )
+    }
+
+    val conflictItem = ui.conflictItem
+    if (conflictItem != null && ui.selectedContact == null && ui.showConflictSheet) {
+        ContactConflictSheet(
+            items = listOf(conflictItem),
+            busy = ui.isResolvingConflict,
+            onResolve = { _, keepLocal -> viewModel.resolveConflict(keepLocal) },
+            onDismiss = viewModel::dismissConflictSheet,
         )
     }
 }

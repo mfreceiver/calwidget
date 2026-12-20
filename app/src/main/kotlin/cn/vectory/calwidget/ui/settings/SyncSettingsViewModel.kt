@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import cn.vectory.calwidget.core.model.AppSettings
+import cn.vectory.calwidget.core.storage.CalendarRepository
 import cn.vectory.calwidget.core.storage.ContactOutboxRepository
 import cn.vectory.calwidget.core.storage.EventRepository
 import cn.vectory.calwidget.core.storage.OutboxRepository
@@ -16,8 +17,14 @@ import cn.vectory.calwidget.data.credential.CredentialStore
 import cn.vectory.calwidget.data.settings.SettingsRepository
 import cn.vectory.calwidget.data.settings.SyncDiagnostics
 import cn.vectory.calwidget.di.AppGraph
+import cn.vectory.calwidget.core.storage.ContactRepository
+import cn.vectory.calwidget.core.storage.SystemContactLinkRepository
 import cn.vectory.calwidget.syncadapter.ContactsSystemSyncStatus
 import cn.vectory.calwidget.syncadapter.SyncToggleCoordinator
+import cn.vectory.calwidget.syncadapter.ContactConflictChoice
+import cn.vectory.calwidget.ui.contacts.ContactConflictItem
+import cn.vectory.calwidget.ui.contacts.ContactConflictUseCase
+import cn.vectory.calwidget.ui.contacts.loadContactConflictItems
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
@@ -44,6 +51,11 @@ data class SyncUiState(
     val todoConflictCount: Int = 0,
     val contactConflictCount: Int = 0,
     val contactSystemConflictCount: Int = 0,
+    /** 待人工消解的联系人冲突条目（服务器分叉 + 系统分叉）。 */
+    val contactConflictItems: List<ContactConflictItem> = emptyList(),
+    val resolvingConflictId: String? = null,
+    /** 冲突消解结果提示（Snackbar 展示一次后由 [SyncSettingsViewModel.consumeMessage] 清空）。 */
+    val message: String? = null,
     val runState: SyncRunState = SyncRunState.IDLE,
     val readFailed: Boolean = false,
 ) {
@@ -59,10 +71,12 @@ class SyncSettingsViewModel @Inject constructor(
     private val settingsRepository: SettingsRepository,
     private val outboxRepository: OutboxRepository,
     private val eventRepository: EventRepository,
+    private val calendarRepository: CalendarRepository,
     private val db: SqlDatabase,
     syncCoordinator: SyncCoordinator,
 ) : ViewModel() {
     private val toggleCoordinator = SyncToggleCoordinator(context)
+    private val conflictUseCase = ContactConflictUseCase(credentialStore, syncCoordinator)
     private val local = MutableStateFlow(SyncUiState())
     val ui = combine(
         local,
@@ -108,6 +122,7 @@ class SyncSettingsViewModel @Inject constructor(
                 val contactSystemConflicts = queryCount(
                     "SELECT COUNT(*) FROM contacts WHERE deleted_at_ms IS NULL AND system_conflict_snapshot_json IS NOT NULL",
                 )
+                val contactConflictItems = loadContactConflictItems(ContactRepository(db), SystemContactLinkRepository(db))
                 val currentSettings = settingsRepository.current()
                 val creds = credentialStore.get()
                 val accountName = creds?.username?.takeIf { it.isNotBlank() }
@@ -128,6 +143,7 @@ class SyncSettingsViewModel @Inject constructor(
                         todoConflictCount = todoConflicts,
                         contactConflictCount = contactConflicts,
                         contactSystemConflictCount = contactSystemConflicts,
+                        contactConflictItems = contactConflictItems,
                         readFailed = false,
                     )
                 }
@@ -139,11 +155,63 @@ class SyncSettingsViewModel @Inject constructor(
         }
     }
 
+    /**
+     * 人工消解一条联系人冲突（冲突中心入口）。成功后触发一次通讯录同步把选择结果推送到服务器与系统通讯录。
+     *
+     * @param keepLocal `true` 保留本地版本（覆盖服务器），`false` 采用服务器 / 系统联系人版本
+     */
+    fun resolveContactConflict(contactId: String, keepLocal: Boolean) {
+        if (uiValue().resolvingConflictId != null) return
+        local.update { it.copy(resolvingConflictId = contactId) }
+        viewModelScope.launch {
+            val failure = try {
+                conflictUseCase.resolve(
+                    contactId,
+                    if (keepLocal) ContactConflictChoice.KEEP_LOCAL else ContactConflictChoice.KEEP_REMOTE,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: IllegalStateException) {
+                e.message ?: "消解失败"
+            }
+            local.update {
+                it.copy(
+                    resolvingConflictId = null,
+                    message = failure ?: "已按所选版本消解冲突，将在下次同步时生效",
+                )
+            }
+            refresh()
+        }
+    }
+
+    private fun uiValue(): SyncUiState = local.value
+
+    fun consumeMessage() {
+        local.update { it.copy(message = null) }
+    }
+
     fun updateSuiteSettings(transform: (AppSettings) -> AppSettings) {
         viewModelScope.launch {
+            val before = settingsRepository.current()
             settingsRepository.update(transform)
             val updated = settingsRepository.current()
             reconcileContactsSystemSync(updated)
+            // 「日历 ↔ 服务器」或「任务 ↔ 服务器」类别开关变化：此前已入库但尚未分类的集合按服务器宣告能力
+            // 与当前启用的类别重算默认通道（独立待办集合 / 混合集合开待办；类别关闭则不默认开启对应通道），
+            // 否则待办页会一直停在「未开启待办清单」，或「通道开、类别关」让同步引擎每轮全量重拉。
+            if (updated.calendarServerSyncEnabled != before.calendarServerSyncEnabled ||
+                updated.todosServerSyncEnabled != before.todosServerSyncEnabled
+            ) {
+                withContext(Dispatchers.IO) {
+                    calendarRepository.applyDeclaredChannelDefaultsToUnclassified(
+                        eventsEnabled = updated.calendarServerSyncEnabled,
+                        todosEnabled = updated.todosServerSyncEnabled,
+                    )
+                }
+            }
+            // 任一「本应用 ↔ 服务器」类别从关闭变为开启：立即同步一次（与「立即同步」按钮同源，覆盖全部已启用类别），
+            // 让新开启的数据无需等待下一次触发即可出现
+            if (updated.newlyEnabledServerCategory(before)) syncNow(reset = false)
             refresh()
         }
     }

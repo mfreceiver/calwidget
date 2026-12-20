@@ -686,7 +686,11 @@ class TodoRepository(
     }
 
     /** 冲突消解：保留本地版本（远端已删则转 `NEW_LOCAL` 重建，否则按远端最新 ETag 重推）。 */
-    fun resolveConflictKeepLocal(id: String, newTargetHrefForRecreate: String? = null): TodoRecord {
+    fun resolveConflictKeepLocal(
+        id: String,
+        newTargetHrefForRecreate: String? = null,
+        approvedRemoteContentFp: String? = null,
+    ): TodoRecord {
         val now = clock()
         return db.transaction { tx ->
             val existing = tx.selectTodoById(id) ?: throw NoSuchElementException("待办不存在：$id")
@@ -739,7 +743,7 @@ class TodoRepository(
                 } else {
                     NewTodoOp.Update(existing.calendarId, nextHref)
                 }
-                outbox.enqueueInTx(
+                val enqueued = outbox.enqueueInTx(
                     tx = tx,
                     todoId = id,
                     currentCalendarId = existing.calendarId,
@@ -748,6 +752,14 @@ class TodoRepository(
                     newOp = op,
                     nowMs = now,
                 )
+                // 与 ContactRepository 一致：用户明确选择覆盖其看到的远端版本时登记授权配对，推送只凭该强 ETag 作 If-Match。
+                if (!isTombstone && nextHref != null && nextEtag != null && isStrongEtag(nextEtag) &&
+                    !approvedRemoteContentFp.isNullOrBlank()
+                ) {
+                    safety.recordTagPairInTx(
+                        tx, id, nextHref, nextEtag, approvedRemoteContentFp, TagPairSource.USER_OVERRIDE, enqueued?.generation ?: 0L,
+                    )
+                }
             }
             tx.selectTodoById(id) ?: throw IllegalStateException("冲突消解后读取待办失败：$id")
         }

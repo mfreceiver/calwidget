@@ -342,7 +342,8 @@ class TodoSyncEngine(
         }
 
         val latestAttempt = safety.listPutAttempts(todo.id, targetHref).lastOrNull()
-        val hasPaired = hasVerifiedTagPair(todo, targetHref, todo.etag, op.generation, allowCurrentBody = false)
+        val hasPaired = hasVerifiedTagPair(todo, targetHref, todo.etag, op.generation, allowCurrentBody = false) ||
+            hasUserApprovedOverride(todo, targetHref, op.generation)
         var verifiedEtag = EtagNormalizer.strongToken(todo.etag)
         val decision = evaluateOverwritePermission(
             etag = todo.etag,
@@ -885,6 +886,17 @@ class TodoSyncEngine(
             return ConfirmedPut(EtagNormalizer.forStorage(remoteRaw), null, TagPairSource.GET, get.body, bodyDiverged = true)
         }
         return ConfirmedPut(EtagNormalizer.forStorage(directRaw), null, TagPairSource.PUT, null)
+    }
+
+    /**
+     * 与 [ContactSyncEngine] 一致：用户在冲突中心选择「保留本地，覆盖服务器」时登记的 `USER_OVERRIDE` 配对，
+     * 只授权以用户看过的那个远端强 ETag 作 `If-Match` 覆盖；远端此后再变则 412 重新落冲突。
+     */
+    private fun hasUserApprovedOverride(todo: TodoRecord, href: String, maxGeneration: Long): Boolean {
+        val strong = EtagNormalizer.strongToken(todo.etag) ?: return false
+        return safety.listTagPairs(todo.id, href).any {
+            it.etag == strong && it.source == TagPairSource.USER_OVERRIDE && it.generation <= maxGeneration
+        }
     }
 
     private fun hasVerifiedTagPair(

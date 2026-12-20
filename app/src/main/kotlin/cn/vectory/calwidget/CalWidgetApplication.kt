@@ -1,6 +1,10 @@
 package cn.vectory.calwidget
 
+import android.Manifest
 import android.app.Application
+import android.content.pm.PackageManager
+import android.os.SystemClock
+import androidx.core.content.ContextCompat
 import cn.vectory.calwidget.core.caldav.CalDavClient
 import cn.vectory.calwidget.core.caldav.CalDavCredentials
 import cn.vectory.calwidget.core.ical.VTodoEditor
@@ -23,16 +27,21 @@ import cn.vectory.calwidget.core.sync.ContactSyncEngine
 import cn.vectory.calwidget.core.sync.SyncCoordinator
 import cn.vectory.calwidget.data.credential.CredentialStore
 import cn.vectory.calwidget.data.settings.SettingsRepository
+import cn.vectory.calwidget.data.settings.applyAppCompatNightModeOnce
 import cn.vectory.calwidget.data.sync.SyncScheduler
 import cn.vectory.calwidget.di.AppGraph
 import cn.vectory.calwidget.di.SuiteMutationDispatcher
 import cn.vectory.calwidget.reminder.ReminderScheduler
 import cn.vectory.calwidget.syncadapter.AndroidContactsProviderStore
+import cn.vectory.calwidget.R
+import cn.vectory.calwidget.syncadapter.ContactConflictResolveResult
 import cn.vectory.calwidget.syncadapter.ContactsAccountReconciler
+import cn.vectory.calwidget.syncadapter.ContactsConflictResolver
 import cn.vectory.calwidget.syncadapter.ContactsSyncAdapterRuntime
 import cn.vectory.calwidget.syncadapter.ContactsSyncRunner
 import cn.vectory.calwidget.syncadapter.MappedSyncStats
 import cn.vectory.calwidget.syncadapter.SyncStatsMapper
+import cn.vectory.calwidget.syncadapter.ContactsChangeGate
 import cn.vectory.calwidget.syncadapter.SyncToggleCoordinator
 import cn.vectory.calwidget.syncadapter.SystemContactsBridge
 import cn.vectory.calwidget.widget.WidgetUpdater
@@ -42,6 +51,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import javax.inject.Inject
 
 @HiltAndroidApp
@@ -65,6 +75,9 @@ class CalWidgetApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        // 主题模式须在任何 Activity 创建之前同步给 AppCompat（values-night 等资源），否则设置流首帧占位值与真实值
+        // 交替会让 AppCompat 1.7.0 无限重建主界面。进程冷启动仅此一次阻塞读取设置（DataStore 文件极小）。
+        applyAppCompatNightModeOnce(runBlocking { settingsRepository.current().themeMode })
         AppGraph.install(
             this, credentialStore, settingsRepository, syncCoordinator, events, series, snoozes, fired, calendars, outbox, calDavClient,
             todos = TodoRepository(db), todoEditor = VTodoEditor(),
@@ -81,9 +94,59 @@ class CalWidgetApplication : Application() {
             WidgetUpdater.update(this)
             ReminderScheduler.rescheduleAll(this)
         }
-        AppGraph.widgetRerender = rerender
+        // 手动 / 重置同步时通讯录由系统 SyncAdapter 独占执行：接管开启则同步加急请求一次（系统调度之外给用户即时反馈）
+        AppGraph.installHooks(rerender, ::requestContactsSystemSync, ::onAccountCleared)
+        ContactsSyncAdapterRuntime.syncRequester = ::requestContactsSystemSync
         mutationDispatcher.onMutated = rerender
         ReminderScheduler.rescheduleAll(this)
+    }
+
+    /** 接管开启时向系统 SyncAdapter 加急请求一次通讯录同步（摄入 + 桥接）；接管关闭时静默忽略。 */
+    private fun requestContactsSystemSync(username: String) {
+        appScope.launch {
+            val settings = settingsRepository.settings.first()
+            if (!settings.contactsServerSyncEnabled || !settings.effectiveContactsSystemSyncEnabled) return@launch
+            // 账户刚保存 / 重新绑定（或本应用系统账户被移除）后，系统账户可能尚不存在：系统只为已存在的账户调度
+            // SyncAdapter，须先建立账户并打开「可同步 / 自动同步 / 周期同步」再请求，否则这次加急请求会被静默忽略
+            if (!syncToggleCoordinator.ensureAccount(username)) return@launch
+            syncToggleCoordinator.setContactsSystemSyncEnabled(username, true)
+            syncToggleCoordinator.refresh(
+                serverSyncEnabled = true,
+                systemSyncRequested = true,
+                expectedAccountName = username,
+            )
+            syncToggleCoordinator.requestManualContactsSync(username)
+        }
+    }
+
+    /**
+     * 「清除账户」收尾：本应用账户类型下的系统账户及其镜像副本只服务于刚被清除的本地账户，继续保留会让系统联系人里
+     * 留下永不再同步的副本（且换绑其他用户名前一直可见）。先停用其系统同步再移除账户（系统随之清掉同步状态与本地镜像行），
+     * 绝不生成远端 DELETE，不影响服务器与其他账户的数据。
+     */
+    private fun onAccountCleared(clearedUsername: String?) {
+        if (clearedUsername.isNullOrBlank()) return
+        appScope.launch {
+            val settings = settingsRepository.settings.first()
+            for (name in syncToggleCoordinator.listAccountNames()) {
+                syncToggleCoordinator.setContactsSystemSyncEnabled(name, false)
+                syncToggleCoordinator.removeAccountIfPresent(name)
+            }
+            syncToggleCoordinator.refresh(
+                serverSyncEnabled = settings.contactsServerSyncEnabled,
+                systemSyncRequested = settings.contactsSystemSyncEnabled,
+                expectedAccountName = null,
+            )
+        }
+    }
+
+    /**
+     * 系统通讯录数据变化（用户在系统联系人 App 增删改）经去抖后走到这里：本应用 SyncAdapter 刚结束的镜像写入
+     * 也会触发同一通知，刚结束的那一次运行写出的变化不再回环请求一次同步（期间的真实用户修改由周期同步兜底）。
+     */
+    private fun requestContactsSyncAfterSystemChange(username: String) {
+        if (!ContactsChangeGate.shouldRequest(SystemClock.elapsedRealtime(), ContactsSyncAdapterRuntime.lastRunFinishedAtMs, SYNC_SETTLE_WINDOW_MS)) return
+        requestContactsSystemSync(username)
     }
 
     /** 启动及系统同步状态变化时主动对账账户与开关；基于 AccountManager 持久化 `calw_gen` 判定重建/换绑并递增 `account_generation`（绝不生成远端删除）。 */
@@ -92,16 +155,16 @@ class CalWidgetApplication : Application() {
             syncCoordinator.runExclusive {
                 val settings = settingsRepository.settings.first()
                 val creds = credentialStore.get()?.toCalDav()
-                val current = syncToggleCoordinator.refresh(
+                var latest = syncToggleCoordinator.refresh(
                     serverSyncEnabled = settings.contactsServerSyncEnabled,
                     systemSyncRequested = settings.effectiveContactsSystemSyncEnabled,
                     expectedAccountName = creds?.username,
                 )
-                if (creds != null && settings.effectiveContactsSystemSyncEnabled && current.runtimePermissionGranted) {
+                if (creds != null && settings.effectiveContactsSystemSyncEnabled && latest.runtimePermissionGranted) {
                     if (reconcileAccountInstanceUnderLock(creds, ensureCreated = true)) {
                         syncToggleCoordinator.setContactsSystemSyncEnabled(creds.username, true)
                     }
-                    syncToggleCoordinator.refresh(
+                    latest = syncToggleCoordinator.refresh(
                         serverSyncEnabled = settings.contactsServerSyncEnabled,
                         systemSyncRequested = settings.effectiveContactsSystemSyncEnabled,
                         expectedAccountName = creds.username,
@@ -110,11 +173,16 @@ class CalWidgetApplication : Application() {
                     for (name in syncToggleCoordinator.listAccountNames()) {
                         syncToggleCoordinator.setContactsSystemSyncEnabled(name, false)
                     }
-                    syncToggleCoordinator.refresh(
+                    latest = syncToggleCoordinator.refresh(
                         serverSyncEnabled = settings.contactsServerSyncEnabled,
                         systemSyncRequested = settings.effectiveContactsSystemSyncEnabled,
                         expectedAccountName = creds?.username,
                     )
+                }
+                // 接管真正生效时，应用存活期间监听系统通讯录数据变化，让系统联系人 App 里的增删改尽快进入同步
+                val observedAccount = if (latest.isEffectivelyActive) creds?.username else null
+                syncToggleCoordinator.setContactsChangeObserver(observedAccount) {
+                    if (observedAccount != null) requestContactsSyncAfterSystemChange(observedAccount)
                 }
             }
         }
@@ -231,5 +299,40 @@ class CalWidgetApplication : Application() {
                 return resultStats
             }
         }
+        // 冲突中心人工消解：与同步运行器共用排他锁与同一套 bridge 构造
+        ContactsSyncAdapterRuntime.conflictResolver = ContactsConflictResolver { contactId, choice ->
+            var result: ContactConflictResolveResult = ContactConflictResolveResult.Failed("未配置同步账户")
+            syncCoordinator.runExclusive {
+                val creds = credentialStore.get()?.toCalDav() ?: return@runExclusive
+                val accountType = getString(R.string.account_type)
+                val accountName = creds.username
+                val touchSystem = ContactsConflictResolver.shouldTouchSystem(
+                    settings = settingsRepository.settings.first(),
+                    hasContactsPermission = ContextCompat.checkSelfPermission(
+                        this@CalWidgetApplication,
+                        Manifest.permission.READ_CONTACTS,
+                    ) == PackageManager.PERMISSION_GRANTED &&
+                        ContextCompat.checkSelfPermission(
+                            this@CalWidgetApplication,
+                            Manifest.permission.WRITE_CONTACTS,
+                        ) == PackageManager.PERMISSION_GRANTED,
+                )
+                val contactOutbox = ContactOutboxRepository(db)
+                result = SystemContactsBridge(
+                    db = db,
+                    store = AndroidContactsProviderStore(contentResolver),
+                    accounts = AccountRepository(db),
+                    addressBooks = AddressBookRepository(db),
+                    contacts = ContactRepository(db, outbox = contactOutbox),
+                    outbox = contactOutbox,
+                    links = SystemContactLinkRepository(db),
+                    pendingOps = ContactPendingSystemOpRepository(db),
+                ).resolveConflict(accountType, accountName, contactId, choice, touchSystem = touchSystem)
+            }
+            result
+        }
     }
 }
+
+/** SyncAdapter 刚结束后，其自身镜像写入触发的「系统通讯录变化」通知不再回环请求同步的静默窗口。 */
+private const val SYNC_SETTLE_WINDOW_MS = 10_000L

@@ -190,7 +190,9 @@ class TodoEditorViewModel @Inject constructor(
                 val allCalendars = calendars.list()
                 val editableCalendars = allCalendars.filter { it.todosEnabled && !it.isReadonly }
                 if (isCreate) {
-                    val defaultCal = editableCalendars.firstOrNull { it.isVisible } ?: editableCalendars.firstOrNull()
+                    // 默认清单：优先独立 VTODO 集合，其次混合 / 未声明集合（保持排序）
+                    val preferred = Calendar.preferIndependentTodoLists(editableCalendars)
+                    val defaultCal = preferred.firstOrNull { it.isVisible } ?: preferred.firstOrNull()
                     val parentCandidates = defaultCal?.let { loadParentCandidates(it.id, null) }.orEmpty()
                     InitResult.Create(editableCalendars, defaultCal?.id, parentCandidates)
                 } else {
@@ -601,12 +603,9 @@ class TodoEditorViewModel @Inject constructor(
         }
     }
 
-    private fun buildTargetHref(calendar: Calendar, uid: String): String {
-        val folderPath = HrefNormalizer.canonicalize(calendar.remoteUrl, calendar.remoteUrl)
+    private fun buildTargetHref(calendar: Calendar, uid: String): String =
+        HrefNormalizer.collectionResourcePath(calendar.remoteUrl, "$uid.ics")
             ?: throw IllegalStateException("所属清单路径无效")
-        return HrefNormalizer.canonicalizeSegmentPath(calendar.remoteUrl, folderPath, "$uid.ics")
-            ?: "${folderPath.trimEnd('/')}/$uid.ics"
-    }
 
     private sealed interface InitResult {
         data object Missing : InitResult

@@ -174,6 +174,53 @@ class CalendarRepository(
     }
 
     /**
+     * 自动分类：对从未由用户分类（`channel_revision = 0`）的集合写入按宣告能力推导的启用通道。
+     * 与 [updateChannelFlags] 的区别是**不递增** `channel_revision`——集合仍视为「未经用户分类」，
+     * 这样在全局同步类别开关变化或后续再次发现时仍可自动修正；新开启的通道同样把对应 `*_initialized` 置 0。
+     * 并发拉取的游标 CAS 按启用状态与初始化状态的**值**比对，因此不递增 revision 也不会被绕过。
+     * 已被用户分类过的集合（`channel_revision > 0`）一律不动（返回当前行）。返回更新后的行（集合不存在返回 null）。
+     */
+    fun applyAutoChannelFlags(id: String, eventsEnabled: Boolean, todosEnabled: Boolean): Calendar? {
+        val now = clock()
+        return db.transaction { tx ->
+            val current = tx.selectCalendarById(id) ?: return@transaction null
+            if (current.channelRevision != 0L) return@transaction current
+            if (current.eventsEnabled == eventsEnabled && current.todosEnabled == todosEnabled) return@transaction current
+            val nextEventsInitialized = if (!current.eventsEnabled && eventsEnabled) false else current.eventsInitialized
+            val nextTodosInitialized = if (!current.todosEnabled && todosEnabled) false else current.todosInitialized
+            tx.exec(
+                """UPDATE calendars SET events_enabled = ?, todos_enabled = ?, events_initialized = ?, todos_initialized = ?,
+                        updated_at_ms = ?
+                   WHERE id = ?""",
+                eventsEnabled, todosEnabled, nextEventsInitialized, nextTodosInitialized, now, id,
+            )
+            tx.selectCalendarById(id)
+        }
+    }
+
+    /**
+     * 对从未由用户分类（`channel_revision = 0`）的集合，按服务器宣告能力重算默认启用通道
+     * （[Calendar.defaultEventsEnabled] / [Calendar.defaultTodosEnabled]），并按当前全局启用的同步类别过滤：
+     * 类别关闭时对应通道不默认开启（否则「集合通道开、类别关」会让同步引擎扣住共享游标、每轮全量重拉）。
+     * 用于「日历 ↔ 服务器」「任务 ↔ 服务器」类别开关变化的时刻：覆盖此前已入库但尚未分类的集合
+     * （独立待办集合开待办通道、混合集合两者都开、纯日程集合关待办通道），用户随后可在「日历管理」里覆盖。
+     * 用户已分类过的集合一律不动；变更经 [applyAutoChannelFlags] 写入（不递增 revision，新开通道 `*_initialized` 置 0）。
+     * 返回被调整的集合数量。
+     */
+    fun applyDeclaredChannelDefaultsToUnclassified(eventsEnabled: Boolean = true, todosEnabled: Boolean = true): Int {
+        val unclassified = list().filter { it.channelRevision == 0L }
+        var adjusted = 0
+        for (calendar in unclassified) {
+            val nextEvents = eventsEnabled && Calendar.defaultEventsEnabled(calendar.declaredComponents)
+            val nextTodos = todosEnabled && Calendar.defaultTodosEnabled(calendar.declaredComponents)
+            if (nextEvents == calendar.eventsEnabled && nextTodos == calendar.todosEnabled) continue
+            val updated = applyAutoChannelFlags(calendar.id, nextEvents, nextTodos) ?: continue
+            if (updated.eventsEnabled != calendar.eventsEnabled || updated.todosEnabled != calendar.todosEnabled) adjusted++
+        }
+        return adjusted
+    }
+
+    /**
      * 在单一事务内以 CAS 方式提交拉取游标与通道初始化状态。
      * - 当原 `syncToken`、`ctag`、`eventsEnabled`、`todosEnabled`、`eventsInitialized`、`todosInitialized`、`channelRevision`
      *   任一不符时，**保留并发写入状态**并直接返回 `false`；

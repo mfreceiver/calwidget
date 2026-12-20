@@ -160,7 +160,7 @@ fun AccountSettingsScreen(
         AlertDialog(
             onDismissRequest = { confirmClear = false },
             title = { Text("清除账户") },
-            text = { Text("将删除已保存的凭据与账户，并级联删除本地日历、事件与待上传队列。此操作不可撤销。") },
+            text = { Text("将删除已保存的凭据与账户，并级联删除本地日历、事件、待办与待上传队列；同步到系统通讯录的本应用账户及其本地副本也会一并移除，不影响服务器上的数据。此操作不可撤销。") },
             confirmButton = {
                 TextButton(
                     onClick = {

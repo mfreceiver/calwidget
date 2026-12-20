@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 仅 debug 构建：挂件画廊测试入口（AppWidgetHost 同屏渲染 5 个挂件），不进入 release。 -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <activity
+            android:name=".widget.WidgetGalleryActivity"
+            android:exported="true"
+            android:label="挂件画廊（debug）"
+            android:taskAffinity="" />
+    </application>
+</manifest>

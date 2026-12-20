@@ -28,7 +28,14 @@ class FakeRadicale {
 
     class Resource(var ics: String, var etag: String, var changedAt: Long)
 
-    class FakeCalendar(val path: String, val displayName: String, val writable: Boolean = true, val color: String? = null) {
+    class FakeCalendar(
+        val path: String,
+        val displayName: String,
+        val writable: Boolean = true,
+        val color: String? = null,
+        /** `supported-calendar-component-set` 里宣告的组件（如 `listOf("VTODO")`）；为空则不宣告该属性。 */
+        val components: List<String> = emptyList(),
+    ) {
         /** href（以 `/` 开头的绝对路径）→ 资源。 */
         val resources = linkedMapOf<String, Resource>()
 
@@ -85,9 +92,15 @@ class FakeRadicale {
     }
 
     @Synchronized
-    fun addCalendar(path: String, displayName: String, writable: Boolean = true, color: String? = null): FakeCalendar {
+    fun addCalendar(
+        path: String,
+        displayName: String,
+        writable: Boolean = true,
+        color: String? = null,
+        components: List<String> = emptyList(),
+    ): FakeCalendar {
         require(path.startsWith("/") && path.endsWith("/")) { "calendar path must be like /user/work/" }
-        return FakeCalendar(path, displayName, writable, color).also { calendars[path] = it }
+        return FakeCalendar(path, displayName, writable, color, components).also { calendars[path] = it }
     }
 
     /** 直接写入远端资源（模拟其他客户端的修改），name 形如 `abc.ics`。 */
@@ -272,6 +285,11 @@ class FakeRadicale {
             if (full) {
                 if (!omitPrivileges) append("<d:current-user-privilege-set>$privileges</d:current-user-privilege-set>")
                 cal.color?.let { append("<c:calendar-color>$it</c:calendar-color>") }
+                if (cal.components.isNotEmpty()) {
+                    append("<c:supported-calendar-component-set>")
+                    cal.components.forEach { append("<c:comp name=\"$it\"/>") }
+                    append("</c:supported-calendar-component-set>")
+                }
             }
             append("<cs:getctag>${ctag(cal)}</cs:getctag>")
             if (advertiseSyncToken) append("<d:sync-token>${counter.get()}</d:sync-token>")

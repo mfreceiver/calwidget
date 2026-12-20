@@ -63,6 +63,15 @@
             android:taskAffinity=""
             android:theme="@style/Theme.CalWidget.FloatingCard" />
 
+        <!-- 待办挂件行：只读浮层（完成 / 编辑 / 删除） -->
+        <activity
+            android:name=".widget.WidgetTodoDetailActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTop"
+            android:taskAffinity=""
+            android:theme="@style/Theme.CalWidget.FloatingCard" />
+
         <!-- 2×2 / 4×2 桌面挂件 -->
         <receiver
             android:name=".widget.Widget2x2Receiver"
@@ -169,6 +178,10 @@
             <meta-data
                 android:name="android.content.SyncAdapter"
                 android:resource="@xml/syncadapter_contacts" />
+            <!-- 声明通讯录账户结构：系统联系人应用据此允许在本账户类型下创建/编辑联系人（缺失时被当作 View-only） -->
+            <meta-data
+                android:name="android.provider.CONTACTS_STRUCTURE"
+                android:resource="@xml/contacts" />
         </service>
 
         <!-- 挂件定时重绘（下一条日程结束 / 下一个 0 点） -->

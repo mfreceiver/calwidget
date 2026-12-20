@@ -1,6 +1,7 @@
 package cn.vectory.calwidget.ui.settings
 
 import cn.vectory.calwidget.core.caldav.DiscoveredCalendar
+import cn.vectory.calwidget.core.caldav.RemoteCalendarComponents
 import cn.vectory.calwidget.core.model.Account
 import cn.vectory.calwidget.core.model.Calendar
 import org.junit.Assert.assertEquals
@@ -65,6 +66,24 @@ class CalendarImportTest {
         assertTrue(row.isReadonly)
         assertTrue(!row.supportsSyncToken)
         assertTrue(!row.isEditable)
+    }
+
+    @Test
+    fun `启用通道按服务器宣告能力推导`() {
+        val now = 1_700_000_000_000L
+        fun row(components: RemoteCalendarComponents) =
+            CalendarImport.toCalendar(calendar().copy(declaredComponents = components), 0, now)
+        // 独立待办集合只开待办通道；纯日程集合只开日程通道；混合 / 未声明两者都开。
+        val tasks = row(RemoteCalendarComponents.VTODO)
+        assertEquals(Calendar.DeclaredComponents.VTODO, tasks.declaredComponents)
+        assertTrue(!tasks.eventsEnabled && tasks.todosEnabled)
+        val work = row(RemoteCalendarComponents.VEVENT)
+        assertTrue(work.eventsEnabled && !work.todosEnabled)
+        for (components in listOf(RemoteCalendarComponents.BOTH, RemoteCalendarComponents.UNKNOWN)) {
+            val both = row(components)
+            assertEquals(Calendar.DeclaredComponents.fromStorageKey(components.storageKey), both.declaredComponents)
+            assertTrue(both.eventsEnabled && both.todosEnabled)
+        }
     }
 
     @Test

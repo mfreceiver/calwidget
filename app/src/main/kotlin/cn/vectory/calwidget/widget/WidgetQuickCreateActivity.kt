@@ -11,8 +11,8 @@ import androidx.activity.viewModels
 import androidx.appcompat.app.AppCompatActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -79,6 +79,7 @@ import cn.vectory.calwidget.core.model.ThemeMode
 import cn.vectory.calwidget.core.storage.CalendarRepository
 import cn.vectory.calwidget.core.storage.SqlDatabase
 import cn.vectory.calwidget.core.storage.TodoRepository
+import cn.vectory.calwidget.core.sync.SyncSource
 import cn.vectory.calwidget.core.sync.toTodoFields
 import cn.vectory.calwidget.data.settings.SettingsRepository
 import cn.vectory.calwidget.di.SuiteMutationDispatcher
@@ -179,9 +180,11 @@ class WidgetQuickCreateActivity : AppCompatActivity() {
                     writableTodoLists = loaded
                     listsLoaded = true
                     if (switchableDraft.todoDraft.calendarId == null && loaded.isNotEmpty()) {
-                        val preferred = settings.defaultCalendarId?.takeIf { id -> loaded.any { it.id == id } }
-                            ?: loaded.first().id
-                        switchableDraft = switchableDraft.updateTodoDraft { it.copy(calendarId = preferred) }
+                        // 默认清单：优先独立 VTODO 集合，其次混合 / 未声明集合（保持排序）
+                        val preferred = Calendar.preferIndependentTodoLists(loaded)
+                        val defaultList = settings.defaultCalendarId?.takeIf { id -> loaded.any { it.id == id } }
+                            ?: preferred.first().id
+                        switchableDraft = switchableDraft.updateTodoDraft { it.copy(calendarId = defaultList) }
                     }
                 }
             }
@@ -376,10 +379,8 @@ class WidgetQuickCreateActivity : AppCompatActivity() {
             val now = Instant.now()
             val dueDate = todoDraft.resolveDueDate(today)
             val uid = UUID.randomUUID().toString()
-            val folderPath = HrefNormalizer.canonicalize(cal.remoteUrl, cal.remoteUrl)
+            val targetHref = HrefNormalizer.collectionResourcePath(cal.remoteUrl, "$uid.ics")
                 ?: return@withContext "所属清单路径无效"
-            val targetHref = HrefNormalizer.canonicalizeSegmentPath(cal.remoteUrl, folderPath, "$uid.ics")
-                ?: "${folderPath.trimEnd('/')}/$uid.ics"
             val vtodoDraft = VTodoDraft(
                 summary = title,
                 status = "NEEDS-ACTION",

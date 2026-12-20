@@ -3,6 +3,7 @@ package cn.vectory.calwidget.syncadapter
 import android.content.ContentProviderOperation
 import android.content.ContentResolver
 import android.content.ContentUris
+import android.content.ContentValues
 import android.content.OperationApplicationException
 import android.net.Uri
 import android.os.RemoteException
@@ -15,6 +16,7 @@ import android.provider.ContactsContract.CommonDataKinds.StructuredName
 import android.provider.ContactsContract.CommonDataKinds.StructuredPostal
 import android.provider.ContactsContract.Data
 import android.provider.ContactsContract.RawContacts
+import android.provider.ContactsContract.Settings
 import cn.vectory.calwidget.core.caldav.HrefNormalizer
 import cn.vectory.calwidget.core.domain.ContactMergeOutcome
 import cn.vectory.calwidget.core.domain.ContactThreeWayMerger
@@ -35,7 +37,9 @@ import cn.vectory.calwidget.core.storage.PendingSystemOpKind
 import cn.vectory.calwidget.core.storage.ResourceOpKind
 import cn.vectory.calwidget.core.storage.ResourceSyncStatus
 import cn.vectory.calwidget.core.storage.SqlDatabase
+import cn.vectory.calwidget.core.storage.SystemContactLinkRecord
 import cn.vectory.calwidget.core.storage.SystemContactLinkRepository
+import cn.vectory.calwidget.core.storage.toContactFields
 import cn.vectory.calwidget.core.vcard.VcardAddress
 import cn.vectory.calwidget.core.vcard.VcardEditor
 import cn.vectory.calwidget.core.vcard.VcardLabeledValue
@@ -59,6 +63,15 @@ data class SystemRawContact(
     val snapshot: SystemContactSnapshot,
 )
 
+/** 联系人冲突的人工消解选择：保留本地版本，或采用服务器 / 系统联系人版本。 */
+enum class ContactConflictChoice { KEEP_LOCAL, KEEP_REMOTE }
+
+/** 人工消解冲突结果。 */
+sealed interface ContactConflictResolveResult {
+    data object Resolved : ContactConflictResolveResult
+    data class Failed(val reason: String) : ContactConflictResolveResult
+}
+
 /** 单次条件批写入结果。 */
 sealed interface SystemBatchResult {
     data class Success(val rawContactId: Long, val newVersion: Int) : SystemBatchResult
@@ -71,6 +84,15 @@ sealed interface SystemBatchResult {
 /** 抽象系统通讯录存储（生产走 [AndroidContactsProviderStore]，单测走内存假实现）。 */
 interface SystemContactsStore {
     fun listRawContacts(accountType: String, accountName: String): List<SystemRawContact>
+
+    /**
+     * 确保账户在系统通讯录 `Settings` 中标记 `UNGROUPED_VISIBLE = 1`。
+     *
+     * 同步适配器账户下的 RawContacts 不会自动加入任何可见分组；若不写入该设置，镜像联系人
+     * 在系统联系人应用中 `IN_VISIBLE_GROUP = 0` 而完全不可见，用户将无法在系统端编辑。
+     * 默认实现不做任何事（测试替身），返回是否已确认可见。
+     */
+    fun ensureUngroupedVisible(accountType: String, accountName: String): Boolean = true
     fun getRawContactById(accountType: String, accountName: String, rawContactId: Long): SystemRawContact?
     fun getRawContactBySourceId(accountType: String, accountName: String, sourceId: String): SystemRawContact?
 
@@ -111,6 +133,29 @@ interface SystemContactsStore {
         snapshot: SystemContactSnapshot,
     ): SystemBatchResult
 
+    /**
+     * 人工消解冲突时强制覆盖系统行：先以调用方观测到的 [expectedVersion] 断言镜像，成功后以新版本清除 `DIRTY`。
+     *
+     * 与常规 [mirrorUpdateWithVersionAssert] 的区别：常规镜像只对「未被系统端编辑」的行推进，而消解时用户已明确
+     * 选择以 SQLite / 服务器版本为准，系统端未摄入的编辑应被丢弃。两步之间若系统端再次编辑，第二步断言失败
+     * 仅表示 `DIRTY` 残留，下轮 intake 会把该编辑重新摄入（视为用户的新改动，不会丢失）。
+     */
+    fun forceMirrorOverwrite(
+        accountType: String,
+        accountName: String,
+        rawContactId: Long,
+        sourceId: String,
+        expectedVersion: Int,
+        snapshot: SystemContactSnapshot,
+    ): SystemBatchResult {
+        val mirrored = mirrorUpdateWithVersionAssert(accountType, accountName, rawContactId, sourceId, expectedVersion, snapshot)
+        if (mirrored !is SystemBatchResult.Success) return mirrored
+        return when (val acked = ackDirtyWithVersionAssert(accountType, accountName, rawContactId, sourceId, sourceId, mirrored.newVersion)) {
+            is SystemBatchResult.Success -> acked
+            else -> mirrored
+        }
+    }
+
     /** 原子条件删除系统行（断言 account/id/sourceId/version 精确匹配且行数 == 1）。 */
     fun mirrorDeleteWithVersionAssert(
         accountType: String,
@@ -127,6 +172,7 @@ data class SystemBridgeReport(
     val intakedCreated: Int = 0,
     val intakedUpdated: Int = 0,
     val intakedDeleted: Int = 0,
+    val adoptedOrphans: Int = 0,
     val mirroredCreated: Int = 0,
     val mirroredUpdated: Int = 0,
     val mirroredDeleted: Int = 0,
@@ -167,6 +213,7 @@ class SystemContactsBridge(
         var intakedCreated = 0
         var intakedUpdated = 0
         var intakedDeleted = 0
+        var adopted = 0
         var conflicts = 0
         val errors = mutableListOf<String>()
 
@@ -189,6 +236,11 @@ class SystemContactsBridge(
             .keys
 
         val defaultAb = addressBooks.list().firstOrNull { !it.isReadonly }
+        // 孤儿镜像上的系统端编辑：SOURCE_ID 命中现存联系人 UID 时绝不能当作「系统新增」重复建档（会在服务器制造重复联系人）
+        val contactsByUid = addressBooks.list()
+            .flatMap { ab -> contacts.listByAddressBook(ab.id, includeDeleted = true) }
+            .filter { !it.isDeleted && !it.uid.isNullOrBlank() }
+            .associateBy { it.uid!! }
         for (row in rawRows) {
             if (!row.dirty && !row.deleted) continue
             if (!row.sourceId.isNullOrBlank() && row.sourceId in duplicateSourceIds) {
@@ -282,6 +334,56 @@ class SystemContactsBridge(
 
             // 系统新增（尚无映射）
             if (existingLink == null) {
+                val orphanContact = row.sourceId?.takeIf(String::isNotBlank)?.let { contactsByUid[it] }
+                if (orphanContact != null) {
+                    // 映射已丢失的孤儿镜像被系统端编辑：缺少三方合并基线，绝不猜测合并
+                    val localSnap = ContactThreeWayMerger.snapshotFromVcard(orphanContact.vcardData)
+                    if (
+                        localSnap != null &&
+                        localSnap == row.snapshot &&
+                        !orphanContact.isQuarantined &&
+                        orphanContact.syncStatus == ResourceSyncStatus.CLEAN
+                    ) {
+                        // 内容已一致（如用户已在本地采用系统版本）：确认脏标并以系统真实快照建立基线，避免反复冲突
+                        pendingOps.upsert(
+                            ContactPendingSystemOpRecord(
+                                contactId = orphanContact.id,
+                                accountGeneration = generation,
+                                opKind = PendingSystemOpKind.ACK_DIRTY,
+                                targetRawContactId = row.rawContactId,
+                                targetSourceId = row.sourceId,
+                                expectedVersion = row.version,
+                                localGeneration = null,
+                                inputSystemSnapshotJson = row.snapshot.toJson(),
+                                candidateSystemSnapshotJson = row.snapshot.toJson(),
+                                candidateVcardData = orphanContact.vcardData,
+                                candidateEtag = orphanContact.etag,
+                                createdAtMs = nowMs,
+                                updatedAtMs = nowMs,
+                            ),
+                        )
+                        when (val res = store.ackDirtyWithVersionAssert(accountType, accountName, row.rawContactId, row.sourceId, row.sourceId, row.version)) {
+                            is SystemBatchResult.Success -> {
+                                pendingOps.promoteAndClear(
+                                    contactId = orphanContact.id,
+                                    expectedOpKind = PendingSystemOpKind.ACK_DIRTY,
+                                    accountGeneration = generation,
+                                    confirmedRawContactId = res.rawContactId,
+                                    confirmedSourceId = row.sourceId,
+                                    newSystemVersion = res.newVersion,
+                                )
+                                adopted++
+                            }
+                            is SystemBatchResult.AssertionFailed -> pendingOps.delete(orphanContact.id)
+                            is SystemBatchResult.UnknownFailure -> Unit
+                        }
+                        continue
+                    }
+                    contacts.recordSystemConflict(orphanContact.id, row.snapshot.toJson(), row.version)
+                    conflicts++
+                    errors += "系统端修改了映射已丢失的联系人（${row.sourceId}），已记录冲突待核对"
+                    continue
+                }
                 if (defaultAb == null) {
                     errors += "无可用可写通讯录集合，跳过系统新增摄入"
                     continue
@@ -473,26 +575,177 @@ class SystemContactsBridge(
             intakedCreated = intakedCreated,
             intakedUpdated = intakedUpdated,
             intakedDeleted = intakedDeleted,
+            adoptedOrphans = adopted,
             conflicts = conflicts,
             deferredPushIds = pendingOps.listBlockingPushContactIds(),
             errors = errors,
         )
     }
 
+    /** 人工消解冲突时的用户选择。 */
+
+
+    /**
+     * 人工消解联系人冲突（设置 → 同步 → 冲突中心与联系人详情入口；docs/REQUIREMENTS.md §9.3）。
+     *
+     * 冲突可能同时来自两个方向：服务器（`sync_status = CONFLICT`，本地与服务器各自修改）与
+     * 系统通讯录（`system_conflict_snapshot_json`，系统端编辑与本地修改无法自动三方合并）。
+     * - [ContactConflictChoice.KEEP_LOCAL]：本地 vCard 胜出——服务器侧按远端最新 ETag 重推（远端已删则重建），
+     *   系统侧丢弃未摄入的系统编辑并以本地 vCard 强制覆盖系统行。
+     * - [ContactConflictChoice.KEEP_REMOTE]：服务器 vCard 胜出——丢弃本地修改与待上传 Outbox，并以服务器版本覆盖系统行；
+     *   若仅存在系统冲突（没有服务器冲突），则以系统联系人的编辑为准更新本地并入队上传。
+     *
+     * 必须在同步排他锁内调用（与 intake / mirror 串行）；入队的上传项随下一次同步发出。
+     * [touchSystem] 为 `false` 时跳过系统侧覆盖（通讯录系统接管关闭或无权限）。
+     */
+    fun resolveConflict(
+        accountType: String,
+        accountName: String,
+        contactId: String,
+        choice: ContactConflictChoice,
+        touchSystem: Boolean = true,
+    ): ContactConflictResolveResult {
+        val account = accounts.get() ?: return ContactConflictResolveResult.Failed("未配置同步账户")
+        val before = contacts.get(contactId) ?: return ContactConflictResolveResult.Failed("联系人已不存在")
+        if (before.isDeleted) return ContactConflictResolveResult.Failed("联系人已删除")
+        if (pendingOps.get(contactId) != null) {
+            return ContactConflictResolveResult.Failed("该联系人存在未确认的系统写入，请先完成一次同步")
+        }
+        val generation = account.accountGeneration
+        val nowMs = clock()
+        val isoRev = formatIsoUtcRev(nowMs)
+        val serverConflict =
+            before.syncStatus == ResourceSyncStatus.CONFLICT || before.syncStatus == ResourceSyncStatus.ERROR
+        val remoteAdoptable = serverConflict && (before.conflictRemoteDeleted || !before.conflictRemoteVcard.isNullOrBlank())
+        val systemConflict = before.systemConflictSnapshotJson?.let(SystemContactSnapshot::fromJson)
+        val link = links.getByContactId(contactId)?.takeIf { it.accountGeneration == generation }
+
+        // 1) SQLite 侧：确定消解后的本地真相
+        val resolved: ContactRecord? = when {
+            choice == ContactConflictChoice.KEEP_LOCAL && serverConflict -> contacts.resolveConflictKeepLocal(
+                contactId,
+                approvedRemoteContentFp = before.conflictRemoteVcard?.let(VcardEditor::contentFingerprint),
+            )
+            choice == ContactConflictChoice.KEEP_REMOTE && remoteAdoptable -> {
+                val remoteVcard = before.conflictRemoteVcard
+                if (before.conflictRemoteDeleted || remoteVcard == null) {
+                    contacts.resolveConflictKeepRemote(contactId)
+                } else {
+                    contacts.resolveConflictKeepRemote(
+                        id = contactId,
+                        fields = VcardEditor.parse(remoteVcard).toContactFields(),
+                        contentFp = VcardEditor.contentFingerprint(remoteVcard),
+                    )
+                }
+            }
+            // 仅系统冲突且采用系统联系人版本：基线 vCard + 系统编辑 作为本地修改入队上传
+            choice == ContactConflictChoice.KEEP_REMOTE && systemConflict != null && link != null -> {
+                val systemVcard = ContactThreeWayMerger.applySnapshotToVcard(link.lastAlignedVcardData, systemConflict, isoRev)
+                contacts.updateLocal(
+                    id = contactId,
+                    vcardData = systemVcard,
+                    fields = VcardEditor.parse(systemVcard).toContactFields(),
+                    vcardVersion = before.vcardVersion,
+                    expectedVersion = before.version,
+                )
+            }
+            else -> before
+        }
+
+        if (resolved == null) {
+            // 远端已删除且用户采用远端：本地行已物理删除，系统镜像行由下一轮 mirror 阶段清理
+            return ContactConflictResolveResult.Resolved
+        }
+        if (resolved.systemConflictSnapshotJson != null) contacts.clearSystemConflict(contactId)
+
+        // 2) 系统侧：丢弃未摄入的系统编辑，以消解后的本地真相强制覆盖系统行
+        //（通讯录系统接管已关闭或权限被收回时 [touchSystem] 为 false：仅消解 SQLite 侧，系统行留待重新开启后处理）
+        if (link != null && touchSystem) {
+            val row = store.getRawContactById(accountType, accountName, link.systemRawContactId)
+            when {
+                row == null || row.deleted -> links.deleteByContactId(contactId) // 下轮镜像按 SOURCE_ID 重新认领/重建
+                choice == ContactConflictChoice.KEEP_LOCAL || remoteAdoptable -> {
+                    val snapshot = ContactThreeWayMerger.snapshotFromVcard(resolved.vcardData)
+                    if (snapshot != null && (row.dirty || row.snapshot != snapshot || link.lastAlignedVcardData != resolved.vcardData)) {
+                        pendingOps.upsert(
+                            ContactPendingSystemOpRecord(
+                                contactId = contactId,
+                                accountGeneration = generation,
+                                opKind = PendingSystemOpKind.MIRROR_UPDATE,
+                                targetRawContactId = row.rawContactId,
+                                targetSourceId = link.systemSourceId,
+                                expectedVersion = row.version,
+                                localGeneration = null,
+                                inputSystemSnapshotJson = row.snapshot.toJson(),
+                                candidateSystemSnapshotJson = snapshot.toJson(),
+                                candidateVcardData = resolved.vcardData,
+                                candidateEtag = resolved.etag,
+                                createdAtMs = nowMs,
+                                updatedAtMs = nowMs,
+                            ),
+                        )
+                        when (
+                            val res = store.forceMirrorOverwrite(
+                                accountType,
+                                accountName,
+                                row.rawContactId,
+                                link.systemSourceId,
+                                row.version,
+                                snapshot,
+                            )
+                        ) {
+                            is SystemBatchResult.Success -> pendingOps.promoteAndClear(
+                                contactId = contactId,
+                                expectedOpKind = PendingSystemOpKind.MIRROR_UPDATE,
+                                accountGeneration = generation,
+                                confirmedRawContactId = res.rawContactId,
+                                confirmedSourceId = link.systemSourceId,
+                                newSystemVersion = res.newVersion,
+                            )
+
+                            is SystemBatchResult.AssertionFailed -> {
+                                pendingOps.delete(contactId)
+                                return ContactConflictResolveResult.Failed("系统联系人刚刚被修改，请刷新后重试")
+                            }
+
+                            is SystemBatchResult.UnknownFailure -> {
+                                // 结果未知：保留 pending 交 recoverPending 核实后再推进
+                                return ContactConflictResolveResult.Failed("系统通讯录写入结果未知，请完成一次同步后重试")
+                            }
+                        }
+                    }
+                }
+                // 仅系统冲突且采用系统版本：系统行已是最新真相，下一轮 intake 以 NoChange 确认并清除脏标
+            }
+        }
+        return ContactConflictResolveResult.Resolved
+    }
+
     /** 阶段 4：将 SQLite 干净联系人镜像到 `ContactsContract`（跳过冲突、隔离及存在未决 pending 的实体）。 */
     fun mirrorToSystem(accountType: String, accountName: String): SystemBridgeReport {
         val account = accounts.get() ?: return SystemBridgeReport()
+        // 镜像联系人必须在系统联系人应用中可见（否则系统接管开启后用户无处编辑）。
+        store.ensureUngroupedVisible(accountType, accountName)
         val generation = account.accountGeneration
         val nowMs = clock()
         var created = 0
         var updated = 0
         var deleted = 0
+        var adopted = 0
         var conflicts = 0
         val existingLinks = links.listByGeneration(generation).associateBy { it.contactId }
         val activeContactIds = mutableSetOf<String>()
+        // 本地全部联系人的 SOURCE_ID 键（含墓碑与隔离行）：陈旧镜像清理绝不能误删本地仍存在的联系人
+        val knownSourceIds = mutableSetOf<String>()
+        // 孤儿镜像识别：系统行仍在但本地映射已丢失（如应用数据被清除而账户行残留），按 SOURCE_ID 分组用于认领与克隆判别
+        val rowsBySourceId = store
+            .listRawContacts(accountType, accountName)
+            .filter { !it.sourceId.isNullOrBlank() }
+            .groupBy { it.sourceId!! }
 
         for (ab in addressBooks.list()) {
             for (contact in contacts.listByAddressBook(ab.id, includeDeleted = true)) {
+                knownSourceIds += contact.uid?.takeIf(String::isNotBlank) ?: contact.id
                 if (contact.isDeleted) continue
                 activeContactIds += contact.id
                 if (contact.isQuarantined) continue
@@ -504,6 +757,73 @@ class SystemContactsBridge(
                 val link = existingLinks[contact.id]
                 if (link == null) {
                     val sourceId = contact.uid?.takeIf(String::isNotBlank) ?: contact.id
+                    val orphans = rowsBySourceId[sourceId].orEmpty()
+                    val orphan = orphans.singleOrNull()
+                    if (orphans.isNotEmpty()) {
+                        if (orphan == null || orphan.dirty || orphan.deleted) {
+                            // 脏行承载系统端未同步编辑、已删除行或重复 SOURCE_ID：没有安全基线，既不认领也不盲目 MIRROR_CREATE（断言必然失败）
+                            conflicts++
+                            continue
+                        }
+                        // 孤儿镜像认领：同账户内唯一的同 SOURCE_ID 干净行只能是本应用此前写入的镜像。
+                        // 若仍走 MIRROR_CREATE，断言必然失败且联系人永久失去映射（系统端后续编辑会被当作新增重复建档）。
+                        if (orphan.snapshot == snapshot) {
+                            // 内容一致：无需任何系统写入，以当前系统版本与本地 vCard 直接建立基线
+                            links.upsert(
+                                SystemContactLinkRecord(
+                                    contactId = contact.id,
+                                    accountGeneration = generation,
+                                    systemRawContactId = orphan.rawContactId,
+                                    systemSourceId = sourceId,
+                                    lastSystemVersion = orphan.version,
+                                    lastAlignedSystemSnapshotJson = snapshot.toJson(),
+                                    lastAlignedVcardData = contact.vcardData,
+                                    lastAlignedEtag = contact.etag,
+                                    syncedAtMs = nowMs,
+                                ),
+                            )
+                            adopted++
+                        } else {
+                            // 系统镜像落后于服务器：以版本断言的 MIRROR_UPDATE 对齐到本地（服务器真相），确认后再晋升基线
+                            pendingOps.upsert(
+                                ContactPendingSystemOpRecord(
+                                    contactId = contact.id,
+                                    accountGeneration = generation,
+                                    opKind = PendingSystemOpKind.MIRROR_UPDATE,
+                                    targetRawContactId = orphan.rawContactId,
+                                    targetSourceId = sourceId,
+                                    expectedVersion = orphan.version,
+                                    localGeneration = null,
+                                    inputSystemSnapshotJson = orphan.snapshot.toJson(),
+                                    candidateSystemSnapshotJson = snapshot.toJson(),
+                                    candidateVcardData = contact.vcardData,
+                                    candidateEtag = contact.etag,
+                                    createdAtMs = nowMs,
+                                    updatedAtMs = nowMs,
+                                ),
+                            )
+                            when (val res = store.mirrorUpdateWithVersionAssert(accountType, accountName, orphan.rawContactId, sourceId, orphan.version, snapshot)) {
+                                is SystemBatchResult.Success -> {
+                                    pendingOps.promoteAndClear(
+                                        contactId = contact.id,
+                                        expectedOpKind = PendingSystemOpKind.MIRROR_UPDATE,
+                                        accountGeneration = generation,
+                                        confirmedRawContactId = res.rawContactId,
+                                        confirmedSourceId = sourceId,
+                                        newSystemVersion = res.newVersion,
+                                    )
+                                    updated++
+                                }
+                                is SystemBatchResult.AssertionFailed -> {
+                                    // 版本断言失败立即清除 pending，保留下轮重新认领的机会
+                                    pendingOps.delete(contact.id)
+                                    conflicts++
+                                }
+                                is SystemBatchResult.UnknownFailure -> conflicts++
+                            }
+                        }
+                        continue
+                    }
                     pendingOps.upsert(
                         ContactPendingSystemOpRecord(
                             contactId = contact.id,
@@ -626,7 +946,26 @@ class SystemContactsBridge(
             }
         }
 
+        // 清理无映射的陈旧镜像：接管关闭期间服务器联系人被删除后本地行与映射一并消失，重新开启接管时系统行仍在且
+        // 没有任何映射可供上面的清理循环识别。仅当本地已有通讯录（发现与拉取已落地）时，才删除本应用写入
+        // （有 SOURCE_ID）、干净、未删除、且 SOURCE_ID 在本地（含墓碑）完全不存在的行；脏行承载系统端未同步编辑，留给用户处理
+        if (addressBooks.list().isNotEmpty()) {
+            val linkedRawIds = existingLinks.values.map { it.systemRawContactId }.toSet()
+            for (row in store.listRawContacts(accountType, accountName)) {
+                val sourceId = row.sourceId?.takeIf(String::isNotBlank) ?: continue
+                if (row.rawContactId in linkedRawIds || sourceId in knownSourceIds) continue
+                if (row.dirty || row.deleted) continue
+                when (store.mirrorDeleteWithVersionAssert(accountType, accountName, row.rawContactId, sourceId, row.version)) {
+                    is SystemBatchResult.Success -> deleted++
+                    is SystemBatchResult.AssertionFailed,
+                    is SystemBatchResult.UnknownFailure,
+                    -> conflicts++
+                }
+            }
+        }
+
         return SystemBridgeReport(
+            adoptedOrphans = adopted,
             mirroredCreated = created,
             mirroredUpdated = updated,
             mirroredDeleted = deleted,
@@ -959,6 +1298,40 @@ class AndroidContactsProviderStore(
             .appendQueryParameter(RawContacts.ACCOUNT_TYPE, accountType)
             .appendQueryParameter(RawContacts.ACCOUNT_NAME, accountName)
             .build()
+
+    /**
+     * 写入系统通讯录 `Settings.UNGROUPED_VISIBLE = 1`（幂等）。
+     *
+     * 仅能由账户自己的同步适配器写入；`Settings` 以 (account_name, account_type) 为键，不存在则插入，
+     * 存在但未开启则更新。任何失败都不应中断同步（仅影响系统端可见性），返回 false 交由调用方忽略。
+     */
+    override fun ensureUngroupedVisible(accountType: String, accountName: String): Boolean {
+        val settingsUri = syncAdapterUri(Settings.CONTENT_URI, accountType, accountName)
+        val selection = "${Settings.ACCOUNT_NAME} = ? AND ${Settings.ACCOUNT_TYPE} = ?"
+        val selectionArgs = arrayOf(accountName, accountType)
+        return try {
+            val visible = resolver.query(settingsUri, arrayOf(Settings.UNGROUPED_VISIBLE), selection, selectionArgs, null)?.use { c ->
+                c.moveToFirst() && !c.isNull(0) && c.getInt(0) == 1
+            } ?: false
+            if (visible) return true
+            val values = ContentValues().apply {
+                put(Settings.UNGROUPED_VISIBLE, 1)
+                put(Settings.SHOULD_SYNC, 1)
+            }
+            // Settings 以 (account_name, account_type) 为键且该 URI 不暴露 _id：先按账户条件更新，无行则插入。
+            if (resolver.update(settingsUri, values, selection, selectionArgs) > 0) {
+                true
+            } else {
+                values.put(Settings.ACCOUNT_NAME, accountName)
+                values.put(Settings.ACCOUNT_TYPE, accountType)
+                resolver.insert(settingsUri, values) != null
+            }
+        } catch (e: RemoteException) {
+            false
+        } catch (e: IllegalArgumentException) {
+            false
+        }
+    }
 
     override fun listRawContacts(accountType: String, accountName: String): List<SystemRawContact> {
         val out = mutableListOf<SystemRawContact>()

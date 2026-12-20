@@ -25,6 +25,7 @@ import cn.vectory.calwidget.core.storage.SnoozeRepository
 import cn.vectory.calwidget.core.storage.OutboxRepository
 import cn.vectory.calwidget.core.storage.TodoRepository
 import cn.vectory.calwidget.core.sync.SyncCoordinator
+import cn.vectory.calwidget.core.sync.SyncCategory
 import cn.vectory.calwidget.core.sync.SyncReport
 import cn.vectory.calwidget.data.credential.CredentialStore
 import cn.vectory.calwidget.data.settings.SettingsRepository
@@ -93,6 +94,24 @@ object AppGraph {
 
     @Volatile
     var widgetRerender: (() -> Unit)? = null
+
+
+    /** 通讯录系统接管开启时，手动 / 重置同步由组合根注册的系统 SyncAdapter 加急请求补齐（参数为账户名；未注册时不请求）。 */
+    @Volatile
+    var contactsSystemSyncRequester: ((String) -> Unit)? = null
+        private set
+
+    /** 「清除账户」后由组合根执行的收尾（参数为被清除账户的用户名）：移除接管通讯录时建立的本应用系统账户及其本地镜像副本。 */
+    @Volatile
+    var accountClearedHook: ((String?) -> Unit)? = null
+        private set
+
+    /** 由组合根一次性注册运行期回调：本地变更后的统一回传（挂件重绘 + 提醒链重算）与通讯录系统 SyncAdapter 的手动加急请求。 */
+    fun installHooks(rerender: () -> Unit, contactsSystemSyncRequester: (String) -> Unit, accountCleared: (String?) -> Unit) {
+        widgetRerender = rerender
+        this.contactsSystemSyncRequester = contactsSystemSyncRequester
+        accountClearedHook = accountCleared
+    }
 
     fun install(
         context: Context,
@@ -167,8 +186,20 @@ object AppGraph {
 
     suspend fun prepareSync(request: SyncRequest): SyncRequest? {
         if (credentialStore.get()?.toCalDav() != request.credentials) return null
-        if (request.reset) settingsRepository.beginSyncReset()
         val diagnostics = settingsRepository.syncDiagnostics.first()
+        if (request.source != SyncSource.MANUAL && request.source != SyncSource.RESET && diagnostics.requiresCredentials) return null
+        // 按套件开关裁剪类别：关闭「本应用 ↔ 服务器」的类别既不推送也不拉取（全部关闭时不开启新的重置）；
+        // 通讯录开启系统接管后由 ContactsSyncAdapterService 独占同步（摄入 + 桥接），主引擎不得绕过它推送或拉取
+        val settings = settingsRepository.settings.first()
+        // 全局类别开关快照（与本次请求包含哪些类别无关）：既用于裁剪本次请求，也作为引擎推导未分类集合默认通道的依据
+        val suiteCategories = buildSet {
+            if (settings.calendarServerSyncEnabled) add(SyncCategory.EVENTS)
+            if (settings.todosServerSyncEnabled) add(SyncCategory.TODOS)
+            if (settings.contactsServerSyncEnabled && !settings.effectiveContactsSystemSyncEnabled) add(SyncCategory.CONTACTS)
+        }
+        val categories = request.categories.filterTo(mutableSetOf()) { it in suiteCategories }
+        if (categories.isEmpty()) return null
+        if (request.reset) settingsRepository.beginSyncReset()
         val reset = request.reset || diagnostics.resetPending
         if (reset) calendars.clearSyncCursors(Account.SINGLE_ACCOUNT_ID)
         if (!online()) {
@@ -176,8 +207,13 @@ object AppGraph {
             if (request.source == SyncSource.MANUAL && !reset) throw OfflineSync()
             return null
         }
-        if (request.source != SyncSource.MANUAL && request.source != SyncSource.RESET && diagnostics.requiresCredentials) return null
-        return if (reset) request.copy(reset = true, source = SyncSource.RESET) else request
+        // suiteCategories：全局类别开关快照，供引擎推导未分类集合的默认通道（与本次请求裁剪后的 categories 不同，
+        // 单类别请求只缩小本轮同步范围，不得改写集合分类）。
+        return if (reset) {
+            request.copy(categories = categories, suiteCategories = suiteCategories, reset = true, source = SyncSource.RESET)
+        } else {
+            request.copy(categories = categories, suiteCategories = suiteCategories)
+        }
     }
 
     suspend fun onSyncReport(request: SyncRequest, report: SyncReport) {
@@ -203,7 +239,27 @@ object AppGraph {
         widgetRerender?.invoke()
     }
 
-    fun requestSyncIfConfigured(source: SyncSource = SyncSource.LOCAL_CHANGE, reset: Boolean = false) {
+    /**
+     * 「清除账户」：与 [changeAccount] 同一排他通道内执行 [clear]，随后在排他区内回调组合根收尾
+     * （接管通讯录时建立的本应用系统账户及本地镜像副本随之移除，绝不触碰服务器数据）。
+     * 排他区内没有同步在跑，系统账户不会被运行中的 SyncAdapter 使用。
+     * @param clearedUsername 被清除账户的用户名（由调用方在清除凭据前读出；无凭据时传 null）。
+     */
+    suspend fun clearAccount(clearedUsername: String?, clear: () -> Unit) {
+        syncCoordinator.changeAccount {
+            settingsRepository.clearSyncDiagnostics()
+            clear()
+            foregroundPolicy.accountChanged()
+            accountClearedHook?.invoke(clearedUsername)
+        }
+        widgetRerender?.invoke()
+    }
+
+    /**
+     * @param systemContacts 额外请求一次通讯录系统 SyncAdapter 加急同步：通讯录开启系统接管后由系统 SyncAdapter 独占同步，
+     * 主引擎的请求会被裁掉通讯录类别；账户配置 / 类别新开启等「需要立刻看到数据」的时机须显式补上。
+     */
+    fun requestSyncIfConfigured(source: SyncSource = SyncSource.LOCAL_CHANGE, reset: Boolean = false, systemContacts: Boolean = false) {
         scope.launch {
             val credentials = try {
                 credentialStore.get()?.toCalDav()
@@ -213,6 +269,8 @@ object AppGraph {
                 null
             } ?: return@launch
             syncCoordinator.requestSync(credentials, source = if (reset) SyncSource.RESET else source, reset = reset)
+            // 手动与重置同步覆盖全部已启用类别：通讯录系统接管由系统 SyncAdapter 独占执行，需要单独加急请求
+            if (source == SyncSource.MANUAL || reset || systemContacts) contactsSystemSyncRequester?.invoke(credentials.username)
         }
     }
 }

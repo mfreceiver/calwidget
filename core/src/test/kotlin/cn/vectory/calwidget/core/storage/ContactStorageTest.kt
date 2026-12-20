@@ -443,6 +443,41 @@ class ContactStorageTest {
         assertNull(h.outbox.get(c1.id))
     }
 
+    @Test
+    fun resolveConflictKeepLocalRecordsUserOverridePairOnlyWhenUserApprovedRemoteVersion() {
+        val h = Harness()
+        val c1 = (h.contacts.upsertFromRemote(
+            "ab-1", "u-1", "/ab/1/u1.vcf", "\"e1\"", "remote-v1", "fp-1",
+            ContactFields(displayName = "赵六"),
+        ) as ContactUpsertResult.Inserted).contact
+        h.contacts.updateLocal(c1.id, "local-v2", ContactFields(displayName = "赵六-本地"))
+        h.contacts.upsertFromRemote("ab-1", "u-1", "/ab/1/u1.vcf", "\"e2\"", "remote-v2", "fp-2")
+        assertEquals(ResourceSyncStatus.CONFLICT, h.contacts.get(c1.id)!!.syncStatus)
+
+        // 未提供用户看过的远端正文指纹（旧调用方式）→ 不登记任何覆盖授权
+        h.contacts.resolveConflictKeepLocal(c1.id)
+        assertTrue(
+            h.contactSafety.listTagPairs(c1.id, "/ab/1/u1.vcf").none { it.source == TagPairSource.USER_OVERRIDE },
+        )
+        assertEquals(ResourceSyncStatus.MODIFIED_LOCAL, h.contacts.get(c1.id)!!.syncStatus)
+
+        // 再次冲突后由用户明确选择覆盖 → 以冲突快照的强 ETag + 该远端正文的指纹登记授权配对，世代与 outbox 操作一致
+        h.contacts.upsertFromRemote("ab-1", "u-1", "/ab/1/u1.vcf", "\"e3\"", "remote-v3", "fp-3")
+        assertEquals(ResourceSyncStatus.CONFLICT, h.contacts.get(c1.id)!!.syncStatus)
+        val kept = h.contacts.resolveConflictKeepLocal(c1.id, approvedRemoteContentFp = "fp-remote-v3")
+        assertEquals("\"e3\"", kept.etag)
+        assertEquals(ResourceSyncStatus.MODIFIED_LOCAL, kept.syncStatus)
+        val op = h.outbox.get(c1.id)!!
+        assertEquals(ResourceOpKind.UPDATE, op.opKind)
+        val pair = h.contactSafety.listTagPairs(c1.id, "/ab/1/u1.vcf").single { it.source == TagPairSource.USER_OVERRIDE }
+        assertEquals("\"e3\"", pair.etag)
+        assertEquals("fp-remote-v3", pair.contentFp)
+        assertEquals(op.generation, pair.generation)
+        assertTrue(
+            h.contactSafety.isPairedStrongTag(c1.id, "/ab/1/u1.vcf", "\"e3\"", maxGeneration = op.generation),
+        )
+    }
+
     // -----------------------------------------------------------------------------------------
     // ContactOutboxRepository 完整合并状态机与世代护栏
     // -----------------------------------------------------------------------------------------

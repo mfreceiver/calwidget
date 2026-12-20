@@ -10,7 +10,6 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
-import androidx.appcompat.app.AppCompatDelegate
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
@@ -27,6 +26,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.navigation.compose.rememberNavController
 import cn.vectory.calwidget.core.model.AppSettings
 import cn.vectory.calwidget.core.model.ThemeMode
+import cn.vectory.calwidget.core.storage.CalendarRepository
 import cn.vectory.calwidget.data.credential.CredentialStore
 import cn.vectory.calwidget.data.settings.SettingsRepository
 import cn.vectory.calwidget.di.AppGraph
@@ -47,8 +47,9 @@ import javax.inject.Inject
 /**
  * 唯一 Activity：承载 [CalWidgetNavHost]。
  *
- * - 主题模式（跟随系统 / 浅色 / 深色）来自 [SettingsRepository]：Compose 侧按设置直接选择配色，
- *   同时调用 [AppCompatDelegate.setDefaultNightMode] 让 Android 资源（values-night 等）保持一致。
+ * - 主题模式（跟随系统 / 浅色 / 深色）来自 [SettingsRepository]：Compose 侧按设置直接选择配色；AppCompat 夜间模式
+ *   （values-night 等资源）由进程启动时的 `applyAppCompatNightModeOnce` 与设置页修改主题时同步，这里不再调用
+ *   `setDefaultNightMode`（组合阶段调用会因设置流首帧占位值与真实值交替而无限重建 Activity）。
  * - 外部入口（挂件 / 通知）通过 [DeepLink.EXTRA_ROUTE] 传入目标路由（见 [DeepLink]），在 onCreate / onNewIntent 读取并导航。
  */
 @AndroidEntryPoint
@@ -59,6 +60,9 @@ class MainActivity : AppCompatActivity() {
 
     @Inject
     lateinit var credentialStore: CredentialStore
+
+    @Inject
+    lateinit var calendarRepository: CalendarRepository
 
     private val syncToggleCoordinator by lazy { SyncToggleCoordinator(applicationContext) }
 
@@ -86,14 +90,9 @@ class MainActivity : AppCompatActivity() {
                 ThemeMode.LIGHT -> false
                 ThemeMode.DARK -> true
             }
-            LaunchedEffect(settings.themeMode, darkTheme) {
-                AppCompatDelegate.setDefaultNightMode(
-                    when (settings.themeMode) {
-                        ThemeMode.SYSTEM -> AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM
-                        ThemeMode.LIGHT -> AppCompatDelegate.MODE_NIGHT_NO
-                        ThemeMode.DARK -> AppCompatDelegate.MODE_NIGHT_YES
-                    },
-                )
+            // AppCompat 夜间模式已由进程启动时的 applyAppCompatNightModeOnce 同步为持久化的主题模式，
+            // Activity 自身配置（isSystemInDarkTheme）即与之一致；这里只按配色切换系统栏样式。
+            LaunchedEffect(darkTheme) {
                 enableEdgeToEdge(
                     statusBarStyle = if (darkTheme) {
                         SystemBarStyle.dark(AndroidColor.TRANSPARENT)
@@ -141,9 +140,21 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateSuiteSettings(transform: (AppSettings) -> AppSettings) {
         lifecycleScope.launch {
+            val before = settingsRepository.current()
             settingsRepository.update(transform)
             val updated = settingsRepository.current()
             withContext(Dispatchers.IO) {
+                // 「日历 ↔ 服务器」或「任务 ↔ 服务器」类别开关变化：此前已入库但尚未分类的集合按服务器宣告能力
+                // 与当前启用的类别重算默认通道（独立待办集合 / 混合集合开待办；类别关闭则不默认开启对应通道），
+                // 否则待办页会一直停在「未开启待办清单」，或「通道开、类别关」让同步引擎每轮全量重拉。
+                if (updated.calendarServerSyncEnabled != before.calendarServerSyncEnabled ||
+                    updated.todosServerSyncEnabled != before.todosServerSyncEnabled
+                ) {
+                    calendarRepository.applyDeclaredChannelDefaultsToUnclassified(
+                        eventsEnabled = updated.calendarServerSyncEnabled,
+                        todosEnabled = updated.todosServerSyncEnabled,
+                    )
+                }
                 val accountName = credentialStore.get()?.username?.takeIf { it.isNotBlank() }
                 if (accountName != null && updated.contactsServerSyncEnabled) {
                     if (updated.contactsSystemSyncEnabled) {
@@ -159,6 +170,12 @@ class MainActivity : AppCompatActivity() {
                     expectedAccountName = accountName,
                 )
             }
+            // 任一「本应用 ↔ 服务器」类别从关闭变为开启：立即同步一次，让新开启的数据无需等待下一次触发即可出现；
+            // 通讯录新开启（服务器同步或系统接管任一从关到开）时还须加急请求系统 SyncAdapter——接管开启后主引擎请求会裁掉通讯录类别
+            val contactsNewlyActive = updated.newlyActivatedContacts(before)
+            if (updated.newlyEnabledServerCategory(before) || contactsNewlyActive) {
+                AppGraph.requestSyncIfConfigured(systemContacts = contactsNewlyActive)
+            }
         }
     }
 
@@ -166,7 +183,7 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         // 打开应用即刷新挂件（REQUIREMENTS §5：打开应用时立即刷新）
         WidgetUpdater.update(this)
-        AppGraph.setForeground(true)
+        setGraphForeground(true)
         lifecycleScope.launch(Dispatchers.IO) {
             val current = settingsRepository.current()
             val accountName = credentialStore.get()?.username?.takeIf { it.isNotBlank() }
@@ -179,9 +196,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
-        AppGraph.setForeground(false)
+        setGraphForeground(false)
         super.onPause()
     }
+
+    private fun setGraphForeground(foreground: Boolean) = AppGraph.setForeground(foreground)
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)

@@ -17,24 +17,31 @@ object CalendarImport {
         return discovered.href.trimEnd('/').substringAfterLast('/').ifBlank { discovered.href }
     }
 
-    fun toCalendar(discovered: DiscoveredCalendar, sortOrder: Int, nowMs: Long): Calendar = Calendar(
-        id = UUID.randomUUID().toString(),
-        accountId = Account.SINGLE_ACCOUNT_ID,
-        remoteUrl = discovered.href,
-        displayName = displayNameOf(discovered),
-        // CalDAV 的 #RRGGBBAA 写法在入库前转成存储约定 #RRGGBB / #AARRGGBB。
-        remoteColor = CalendarColor.fromCalDav(discovered.color),
-        localColor = null,
-        isVisible = true,
-        isLocalReadonly = discovered.permission == RemoteCalendarPermission.READ_ONLY,
-        remoteReadonly = !discovered.remoteWritable,
-        supportsSyncToken = discovered.syncToken != null,
-        // 不带入发现时的 ctag / sync-token：本地尚无任何数据，首次同步必须完整拉取（引擎以「token 已存在且未变」为跳过条件）
-        ctag = null,
-        syncToken = null,
-        sortOrder = sortOrder,
-        updatedAtMs = nowMs,
-    )
+    /** 发现结果 → 本地行；启用通道按服务器宣告能力推导（[Calendar.defaultEventsEnabled] / [Calendar.defaultTodosEnabled]）。 */
+    fun toCalendar(discovered: DiscoveredCalendar, sortOrder: Int, nowMs: Long): Calendar {
+        val declared = Calendar.DeclaredComponents.fromStorageKey(discovered.declaredComponents.storageKey)
+        return Calendar(
+            id = UUID.randomUUID().toString(),
+            accountId = Account.SINGLE_ACCOUNT_ID,
+            remoteUrl = discovered.href,
+            displayName = displayNameOf(discovered),
+            // CalDAV 的 #RRGGBBAA 写法在入库前转成存储约定 #RRGGBB / #AARRGGBB。
+            remoteColor = CalendarColor.fromCalDav(discovered.color),
+            localColor = null,
+            isVisible = true,
+            isLocalReadonly = discovered.permission == RemoteCalendarPermission.READ_ONLY,
+            remoteReadonly = !discovered.remoteWritable,
+            supportsSyncToken = discovered.syncToken != null,
+            // 不带入发现时的 ctag / sync-token：本地尚无任何数据，首次同步必须完整拉取（引擎以「token 已存在且未变」为跳过条件）
+            ctag = null,
+            syncToken = null,
+            sortOrder = sortOrder,
+            updatedAtMs = nowMs,
+            declaredComponents = declared,
+            eventsEnabled = Calendar.defaultEventsEnabled(declared),
+            todosEnabled = Calendar.defaultTodosEnabled(declared),
+        )
+    }
 
     /** 仅保留远端尚未入库（按 href 判定）的日历；已有日历的本地设置一律保留。 */
     fun newOnly(discovered: List<DiscoveredCalendar>, existingHrefs: Set<String>): List<DiscoveredCalendar> =

@@ -505,6 +505,76 @@ class ContactSyncEngineTest {
     }
 
     @Test
+    fun keepLocalAfterConflictOverwritesTheRemoteVersionUserSaw() = runBlocking {
+        val ab = addressBooks.upsert(
+            cn.vectory.calwidget.core.storage.AddressBookRecord(
+                id = "ab1", accountId = "default", remoteUrl = "/dav/contacts/", displayName = "个人",
+                isLocalReadonly = false, remoteReadonly = false, supportsSyncToken = true,
+                ctag = "c1", syncToken = "t1", initialized = true, sortOrder = 0, updatedAtMs = 1L,
+            ),
+        )
+        val base = vcard3("keep-1", "乙", phone = "100")
+        val inserted = (contacts.upsertFromRemote(ab.id, "keep-1", "/dav/contacts/keep-1.vcf", "e1", base, VcardEditor.contentFingerprint(base)) as cn.vectory.calwidget.core.storage.ContactUpsertResult.Inserted).contact
+        val edited = vcard3("keep-1", "乙-本地", phone = "200")
+        val remoteConflict = vcard3("keep-1", "乙-远端", phone = "400")
+        contacts.updateLocal(inserted.id, edited, ContactFields(displayName = "乙-本地"))
+        handler = { req ->
+            respondDiscoveryAndMeta(ctag = "c1", token = "t1", req = req) ?: when (req.method) {
+                "PUT" -> MockResponse().setResponseCode(412)
+                "GET" -> MockResponse().setResponseCode(200).addHeader("ETag", "\"e3\"").setBody(remoteConflict)
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        val r1 = engine.sync(creds)
+        assertEquals(1, r1.pushConflicts)
+        val conflicted = contacts.get(inserted.id)!!
+        assertEquals(ResourceSyncStatus.CONFLICT, conflicted.syncStatus)
+
+        // 用户选择「保留本地，覆盖服务器」：下一次同步必须以用户看过的远端 ETag 为条件真正发出 PUT
+        contacts.resolveConflictKeepLocal(
+            inserted.id,
+            approvedRemoteContentFp = VcardEditor.contentFingerprint(remoteConflict),
+        )
+        assertEquals(ResourceSyncStatus.MODIFIED_LOCAL, contacts.get(inserted.id)!!.syncStatus)
+        recordedRequests.clear()
+        handler = { req ->
+            respondDiscoveryAndMeta(ctag = "c1", token = "t1", req = req) ?: when (req.method) {
+                "PUT" -> MockResponse().setResponseCode(204).addHeader("ETag", "\"e4\"")
+                "GET" -> MockResponse().setResponseCode(200).addHeader("ETag", "\"e3\"").setBody(remoteConflict)
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        val r2 = engine.sync(creds)
+        assertEquals(1, r2.pushed)
+        assertEquals(0, r2.pushConflicts)
+        val kept = contacts.get(inserted.id)!!
+        assertEquals(ResourceSyncStatus.CLEAN, kept.syncStatus)
+        assertEquals("乙-本地", kept.displayName)
+        assertEquals("e4", kept.etag)
+        val put = recordedRequests.filter { it.method == "PUT" }.also { assertEquals(1, it.size) }.single()
+        assertTrue(put.getHeader("If-Match")!!.contains("e3"))
+
+        // 保护：用户裁决后、推送前远端又变了 → If-Match 失效，重新落冲突而不是盲写
+        val remoteAgain = vcard3("keep-1", "乙-远端二", phone = "600")
+        recordedRequests.clear()
+        handler = { req ->
+            respondDiscoveryAndMeta(ctag = "c1", token = "t1", req = req) ?: when (req.method) {
+                "PUT" -> MockResponse().setResponseCode(412)
+                "GET" -> MockResponse().setResponseCode(200).addHeader("ETag", "\"e5\"").setBody(remoteAgain)
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        contacts.updateLocal(inserted.id, vcard3("keep-1", "乙-再改", phone = "500"), ContactFields(displayName = "乙-再改"))
+        val r3 = engine.sync(creds)
+        assertEquals(1, r3.pushConflicts)
+        val again = contacts.get(inserted.id)!!
+        assertEquals(ResourceSyncStatus.CONFLICT, again.syncStatus)
+        assertEquals("乙-再改", again.displayName)
+        assertEquals(remoteAgain, again.conflictRemoteVcard)
+        assertEquals("e5", again.conflictRemoteEtag)
+    }
+
+    @Test
     fun crossAddressBookMoveResumesSourceDeleteWithoutDuplicateTargetPut() = runBlocking {
         val abA = addressBooks.upsert(
             cn.vectory.calwidget.core.storage.AddressBookRecord(

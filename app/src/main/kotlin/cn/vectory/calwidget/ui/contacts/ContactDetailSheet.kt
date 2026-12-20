@@ -11,6 +11,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -70,6 +71,7 @@ internal fun ContactDetailSheet(
     onDismiss: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
+    onResolveConflict: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -138,8 +140,14 @@ internal fun ContactDetailSheet(
             } else if (contact.isConflict) {
                 StatusBanner(
                     title = "同步冲突",
-                    message = "该联系人与服务器版本存在冲突，请前往「设置 → 同步」处理。",
+                    message = if (onResolveConflict != null) {
+                        "该联系人与服务器或系统通讯录版本存在冲突，请选择保留哪个版本。"
+                    } else {
+                        "该联系人与服务器版本存在冲突，请前往「设置 → 同步」处理。"
+                    },
                     isError = true,
+                    actionLabel = onResolveConflict?.let { "处理冲突" },
+                    onAction = onResolveConflict,
                 )
             }
 
@@ -397,6 +405,8 @@ private fun StatusBanner(
     title: String,
     message: String,
     isError: Boolean,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null,
 ) {
     val containerColor = if (isError) {
         MaterialTheme.colorScheme.errorContainer
@@ -424,7 +434,10 @@ private fun StatusBanner(
                 tint = contentColor,
                 modifier = Modifier.size(20.dp),
             )
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
                 Text(
                     text = title,
                     style = MaterialTheme.typography.labelLarge,
@@ -435,6 +448,14 @@ private fun StatusBanner(
                     style = MaterialTheme.typography.bodySmall,
                     color = contentColor,
                 )
+                if (actionLabel != null && onAction != null) {
+                    TextButton(
+                        onClick = onAction,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        colors = ButtonDefaults.textButtonColors(contentColor = contentColor),
+                        modifier = Modifier.align(Alignment.End),
+                    ) { Text(actionLabel) }
+                }
             }
         }
     }

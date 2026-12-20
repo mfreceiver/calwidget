@@ -11,6 +11,7 @@ import cn.vectory.calwidget.core.storage.ContactFields
 import cn.vectory.calwidget.core.storage.ContactOutboxRepository
 import cn.vectory.calwidget.core.storage.ContactPendingSystemOpRecord
 import cn.vectory.calwidget.core.storage.ContactPendingSystemOpRepository
+import cn.vectory.calwidget.core.storage.ContactRecord
 import cn.vectory.calwidget.core.storage.ContactRepository
 import cn.vectory.calwidget.core.storage.PendingSystemOpKind
 import cn.vectory.calwidget.core.storage.ResourceOpKind
@@ -29,6 +30,7 @@ import java.sql.ResultSet
 import java.sql.SQLException
 import java.util.concurrent.locks.ReentrantLock
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -55,6 +57,13 @@ class SystemContactsBridgeTest {
         val rows = linkedMapOf<Long, SystemRawContact>()
         var nextId = 100L
         var forceAckDirtyFail = false
+        val ensureVisibleCalls = mutableListOf<Pair<String, String>>()
+        var ensureVisibleResult = true
+
+        override fun ensureUngroupedVisible(accountType: String, accountName: String): Boolean {
+            ensureVisibleCalls += accountType to accountName
+            return ensureVisibleResult
+        }
         var createCalls = 0
         var deleteCalls = 0
 
@@ -244,17 +253,166 @@ class SystemContactsBridgeTest {
     }
 
     @Test
-    fun mirrorCreateAssertsSourceIdAbsentAndDoesNotDuplicate() {
+    fun identicalOrphanMirrorIsAdoptedWithoutSystemWrite() {
         val v = vcard("u4", "赵六", phones = listOf("666"))
         val snap = ContactThreeWayMerger.snapshotFromVcard(v)!!
-        contacts.upsertFromRemote(ab.id, "u4", "/dav/contacts/u4.vcf", "e1", v, VcardEditor.contentFingerprint(v))
+        val contact = (contacts.upsertFromRemote(ab.id, "u4", "/dav/contacts/u4.vcf", "e1", v, VcardEditor.contentFingerprint(v)) as cn.vectory.calwidget.core.storage.ContactUpsertResult.Inserted).contact
 
-        // 预置一个同 SOURCE_ID 的行，模拟导入/重复碰撞
-        store.rows[40L] = SystemRawContact(40L, "u4", version = 1, dirty = false, deleted = false, snapshot = snap)
+        // 映射丢失但系统行内容与本地一致（如应用数据被清除后账户行残留）：必须认领而不是断言失败
+        store.rows[40L] = SystemRawContact(40L, "u4", version = 3, dirty = false, deleted = false, snapshot = snap)
         val rep = bridge.mirrorToSystem(accountType, accountName)
         assertEquals(0, rep.mirroredCreated)
-        assertEquals(1, rep.conflicts)
+        assertEquals(0, rep.conflicts)
+        assertEquals(1, rep.adoptedOrphans)
+        assertEquals(0, store.createCalls)
         assertEquals(1, store.rows.size)
+        val link = links.getByContactId(contact.id)!!
+        assertEquals(40L, link.systemRawContactId)
+        assertEquals(3, link.lastSystemVersion)
+        assertEquals(v, link.lastAlignedVcardData)
+        assertNull(pendingOps.get(contact.id))
+    }
+
+    @Test
+    fun mirrorToSystemMarksAccountUngroupedVisibleEvenWhenNothingToMirror() {
+        // 系统接管开启后，镜像联系人在系统联系人应用中必须可见：每轮镜像前都要确认 Settings.UNGROUPED_VISIBLE
+        assertEquals(0, store.ensureVisibleCalls.size)
+        val rep = bridge.mirrorToSystem(accountType, accountName)
+        assertEquals(0, rep.mirroredCreated)
+        assertEquals(listOf(accountType to accountName), store.ensureVisibleCalls)
+
+        // 可见性写入失败不得中断镜像本身
+        store.ensureVisibleResult = false
+        val v = vcard("u5", "孙七", phones = listOf("777"))
+        contacts.upsertFromRemote(ab.id, "u5", "/dav/contacts/u5.vcf", "e1", v, VcardEditor.contentFingerprint(v))
+        val rep2 = bridge.mirrorToSystem(accountType, accountName)
+        assertEquals(1, rep2.mirroredCreated)
+        assertEquals(2, store.ensureVisibleCalls.size)
+    }
+
+    @Test
+    fun staleCleanOrphanMirrorIsRealignedWithVersionAssert() {
+        val v = vcard("u-clone", "原版", phones = listOf("666"))
+        val staleSnap = ContactThreeWayMerger.snapshotFromVcard(vcard("u-clone", "旧镜像", phones = listOf("999")))!!
+        val contact = (contacts.upsertFromRemote(ab.id, "u-clone", "/dav/contacts/u-clone.vcf", "e1", v, VcardEditor.contentFingerprint(v)) as cn.vectory.calwidget.core.storage.ContactUpsertResult.Inserted).contact
+
+        // 干净但落后的孤儿镜像：以版本断言的 MIRROR_UPDATE 对齐到服务器真相，绝不能把旧镜像内容当作基线
+        store.rows[95L] = SystemRawContact(95L, "u-clone", version = 2, dirty = false, deleted = false, snapshot = staleSnap)
+        val rep = bridge.mirrorToSystem(accountType, accountName)
+        assertEquals(1, rep.mirroredUpdated)
+        assertEquals(0, rep.mirroredCreated)
+        assertEquals(0, rep.conflicts)
+        assertEquals(0, store.createCalls)
+        assertEquals(ContactThreeWayMerger.snapshotFromVcard(v), store.rows[95L]!!.snapshot)
+        assertFalse(store.rows[95L]!!.dirty)
+        val link = links.getByContactId(contact.id)!!
+        assertEquals(v, link.lastAlignedVcardData)
+        assertEquals(3, link.lastSystemVersion)
+        assertNull(pendingOps.get(contact.id))
+    }
+
+    @Test
+    fun staleMirrorWithoutLocalContactIsDeletedOnReenable() {
+        // 接管关闭期间服务器联系人被删除：本地行与映射一并消失，重新开启接管后系统行成为无映射的陈旧镜像，必须删除
+        val goneSnap = ContactThreeWayMerger.snapshotFromVcard(vcard("u-gone", "已删联系人", phones = listOf("000")))!!
+        store.rows[50L] = SystemRawContact(50L, "u-gone", version = 1, dirty = false, deleted = false, snapshot = goneSnap)
+        // 脏的陈旧镜像承载系统端未同步编辑：保留给用户处理，绝不能删除
+        val dirtySnap = ContactThreeWayMerger.snapshotFromVcard(vcard("u-dirty-gone", "脏陈旧", phones = listOf("001")))!!
+        store.rows[51L] = SystemRawContact(51L, "u-dirty-gone", version = 2, dirty = true, deleted = false, snapshot = dirtySnap)
+        // 无 SOURCE_ID 的行不是本应用写入的镜像（系统端新建、待摄入）：不得删除
+        store.rows[52L] = SystemRawContact(52L, null, version = 1, dirty = false, deleted = false, snapshot = goneSnap)
+
+        val rep = bridge.mirrorToSystem(accountType, accountName)
+        assertEquals(1, rep.mirroredDeleted)
+        assertEquals(0, rep.conflicts)
+        assertFalse("陈旧镜像必须删除", store.rows.containsKey(50L))
+        assertTrue("脏行必须保留", store.rows.containsKey(51L))
+        assertTrue("无 SOURCE_ID 的行必须保留", store.rows.containsKey(52L))
+    }
+
+    @Test
+    fun staleMirrorOfTombstonedContactIsLeftToAckDeleteFlow() {
+        // 本地仅剩墓碑（删除尚未确认到服务器）时不能直接删系统行：由 ACK_DELETE 流程在服务器确认后结算
+        val v = vcard("u-tomb", "待确认删除", phones = listOf("002"))
+        val snap = ContactThreeWayMerger.snapshotFromVcard(v)!!
+        val inserted = contacts.upsertFromRemote(ab.id, "u-tomb", "/dav/contacts/u-tomb.vcf", "e1", v, VcardEditor.contentFingerprint(v)) as cn.vectory.calwidget.core.storage.ContactUpsertResult.Inserted
+        contacts.markDeletedLocal(inserted.contact.id)
+        store.rows[53L] = SystemRawContact(53L, "u-tomb", version = 1, dirty = false, deleted = false, snapshot = snap)
+
+        val rep = bridge.mirrorToSystem(accountType, accountName)
+        assertEquals(0, rep.mirroredDeleted)
+        assertTrue(store.rows.containsKey(53L))
+    }
+
+    @Test
+    fun dirtyOrphanMirrorBlocksMirrorCreateAndClearsPending() {
+        val v = vcard("u-dirty", "原版", phones = listOf("666"))
+        val editedSnap = ContactThreeWayMerger.snapshotFromVcard(vcard("u-dirty", "系统端改", phones = listOf("999")))!!
+        val contact = (contacts.upsertFromRemote(ab.id, "u-dirty", "/dav/contacts/u-dirty.vcf", "e1", v, VcardEditor.contentFingerprint(v)) as cn.vectory.calwidget.core.storage.ContactUpsertResult.Inserted).contact
+
+        // 脏行承载了用户在系统端的未同步编辑：没有三方合并基线，不得覆盖也不得认领
+        store.rows[96L] = SystemRawContact(96L, "u-dirty", version = 2, dirty = true, deleted = false, snapshot = editedSnap)
+        val rep = bridge.mirrorToSystem(accountType, accountName)
+        assertEquals(1, rep.conflicts)
+        assertEquals(0, store.createCalls)
+        assertEquals(editedSnap, store.rows[96L]!!.snapshot)
+        assertNull("断言失败的 MIRROR_CREATE 必须清除 pending", pendingOps.get(contact.id))
+        assertNull("绝不能把脏行误绑为联系人基线", links.getByContactId(contact.id))
+    }
+
+    @Test
+    fun duplicateSourceIdOrphanIsNotAdopted() {
+        val v = vcard("u-dup", "重复", phones = listOf("666"))
+        val snap = ContactThreeWayMerger.snapshotFromVcard(v)!!
+        contacts.upsertFromRemote(ab.id, "u-dup", "/dav/contacts/u-dup.vcf", "e1", v, VcardEditor.contentFingerprint(v))
+
+        store.rows[97L] = SystemRawContact(97L, "u-dup", version = 1, dirty = false, deleted = false, snapshot = snap)
+        store.rows[98L] = SystemRawContact(98L, "u-dup", version = 1, dirty = false, deleted = false, snapshot = snap)
+        val rep = bridge.mirrorToSystem(accountType, accountName)
+        assertEquals(1, rep.conflicts)
+        assertEquals(0, rep.adoptedOrphans)
+        assertEquals(2, store.rows.size)
+        assertNull(links.listByGeneration(1).firstOrNull())
+    }
+
+    @Test
+    fun systemEditOnOrphanMirrorRecordsConflictWithoutCreatingDuplicate() {
+        val v = vcard("u7", "周九", phones = listOf("777"))
+        val contact = (contacts.upsertFromRemote(ab.id, "u7", "/dav/contacts/u7.vcf", "e1", v, VcardEditor.contentFingerprint(v)) as cn.vectory.calwidget.core.storage.ContactUpsertResult.Inserted).contact
+        val edited = ContactThreeWayMerger.snapshotFromVcard(v)!!.copy(note = "系统端编辑")
+
+        // 无映射但 SOURCE_ID 命中现存联系人的脏行：不得当作「系统新增」另建新 UID 联系人推送到服务器
+        store.rows[80L] = SystemRawContact(80L, "u7", version = 2, dirty = true, deleted = false, snapshot = edited)
+        val rep = bridge.recoverAndIntake(accountType, accountName)
+        assertEquals(1, rep.conflicts)
+        assertEquals(0, rep.intakedCreated)
+        assertTrue(rep.errors.any { it.contains("u7") })
+        assertEquals(1, contacts.listByAddressBook(ab.id).size)
+        assertNull(outbox.get(contact.id))
+        val after = contacts.get(contact.id)!!
+        assertNotNull(after.systemConflictSnapshotJson)
+        assertNull(links.getByContactId(contact.id))
+    }
+
+    @Test
+    fun systemEditOnOrphanMirrorWithIdenticalContentAcksAndRebuildsLink() {
+        val v = vcard("u8", "吴十", phones = listOf("888"))
+        val snap = ContactThreeWayMerger.snapshotFromVcard(v)!!
+        val contact = (contacts.upsertFromRemote(ab.id, "u8", "/dav/contacts/u8.vcf", "e1", v, VcardEditor.contentFingerprint(v)) as cn.vectory.calwidget.core.storage.ContactUpsertResult.Inserted).contact
+
+        // 脏但内容与本地一致（如用户已采用系统版本）：确认脏标并重建映射，避免反复冲突
+        store.rows[81L] = SystemRawContact(81L, "u8", version = 2, dirty = true, deleted = false, snapshot = snap)
+        val rep = bridge.recoverAndIntake(accountType, accountName)
+        assertEquals(0, rep.conflicts)
+        assertEquals(1, rep.adoptedOrphans)
+        assertEquals(0, rep.intakedCreated)
+        assertFalse(store.rows[81L]!!.dirty)
+        assertEquals(1, contacts.listByAddressBook(ab.id).size)
+        val link = links.getByContactId(contact.id)!!
+        assertEquals(81L, link.systemRawContactId)
+        assertEquals(v, link.lastAlignedVcardData)
+        assertNull(outbox.get(contact.id))
+        assertNull(pendingOps.get(contact.id))
     }
 
     @Test
@@ -286,6 +444,141 @@ class SystemContactsBridgeTest {
         val after = contacts.get(contact.id)!!
         assertEquals(ResourceSyncStatus.MODIFIED_LOCAL, after.syncStatus)
         assertNotNull(after.systemConflictSnapshotJson)
+    }
+
+    // ---- 冲突人工消解（冲突中心「选择保留版本」） ----
+
+    /** 本地已改 + 系统端同时改（系统行 dirty）→ recoverAndIntake 记录系统分叉而非静默覆盖。 */
+    private fun seedSystemConflict(uid: String, fn: String, rawContactId: Long = 60L): Triple<ContactRecord, String, SystemContactSnapshot> {
+        val baseV = vcard(uid, fn, phones = listOf("111"))
+        val baseSnap = ContactThreeWayMerger.snapshotFromVcard(baseV)!!
+        val contact = (contacts.upsertFromRemote(ab.id, uid, "/dav/contacts/$uid.vcf", "e1", baseV, VcardEditor.contentFingerprint(baseV)) as cn.vectory.calwidget.core.storage.ContactUpsertResult.Inserted).contact
+        links.upsert(SystemContactLinkRecord(contact.id, 1, rawContactId, uid, 1, baseSnap.toJson(), baseV, "e1", 1L))
+        val localV = vcard(uid, "$fn-本地改", phones = listOf("222"))
+        contacts.updateLocal(contact.id, localV, ContactFields(displayName = "$fn-本地改"))
+        // 系统端改了同一个属性（电话）：属性级三方合并无法自动消解 → 记录系统分叉
+        val sysSnap = baseSnap.copy(phones = baseSnap.phones.map { it.copy(value = "333") })
+        store.rows[rawContactId] = SystemRawContact(rawContactId, uid, version = 2, dirty = true, deleted = false, snapshot = sysSnap)
+        val rep = bridge.recoverAndIntake(accountType, accountName)
+        assertEquals(1, rep.conflicts)
+        assertNotNull(contacts.get(contact.id)!!.systemConflictSnapshotJson)
+        return Triple(contacts.get(contact.id)!!, localV, sysSnap)
+    }
+
+    @Test
+    fun resolveConflictKeepLocalForcesSystemRowToResolvedLocalAndClearsConflict() {
+        val (before, localV, _) = seedSystemConflict("c1", "甲")
+        val res = bridge.resolveConflict(accountType, accountName, before.id, ContactConflictChoice.KEEP_LOCAL)
+        assertEquals(ContactConflictResolveResult.Resolved, res)
+        val after = contacts.get(before.id)!!
+        assertNull(after.systemConflictSnapshotJson)
+        assertEquals(localV, after.vcardData)
+        assertEquals("仍需上传本地版本", ResourceSyncStatus.MODIFIED_LOCAL, after.syncStatus)
+        // 系统行的未摄入编辑被丢弃：以版本断言强制覆盖为消解后的本地真相并清除脏标
+        // 镜像更新 2 → 3，随后 ackDirty 清脏标 3 → 4
+        val row = store.rows[60L]!!
+        assertFalse(row.dirty)
+        assertEquals(4, row.version)
+        assertEquals(ContactThreeWayMerger.snapshotFromVcard(localV), row.snapshot)
+        val link = links.getByContactId(before.id)!!
+        assertEquals(4, link.lastSystemVersion)
+        assertEquals(localV, link.lastAlignedVcardData)
+        assertNull(pendingOps.get(before.id))
+    }
+
+    @Test
+    fun resolveConflictKeepRemoteAdoptsSystemEditForSystemOnlyConflict() {
+        val (before, _, _) = seedSystemConflict("c2", "乙")
+        val res = bridge.resolveConflict(accountType, accountName, before.id, ContactConflictChoice.KEEP_REMOTE)
+        assertEquals(ContactConflictResolveResult.Resolved, res)
+        val after = contacts.get(before.id)!!
+        assertNull(after.systemConflictSnapshotJson)
+        assertEquals("采用系统版本后作为本地修改上传", ResourceSyncStatus.MODIFIED_LOCAL, after.syncStatus)
+        val adopted = ContactThreeWayMerger.snapshotFromVcard(after.vcardData)!!
+        assertEquals(listOf("333"), adopted.phones.map { it.value })
+        // 系统行本身就是所选版本：不得回写系统，交由下一轮 intake 确认并清脏标
+        assertEquals(2, store.rows[60L]!!.version)
+        assertTrue(store.rows[60L]!!.dirty)
+        assertNull(pendingOps.get(before.id))
+
+        val rep = bridge.recoverAndIntake(accountType, accountName)
+        assertEquals(0, rep.conflicts)
+        assertFalse(store.rows[60L]!!.dirty)
+        assertEquals(3, store.rows[60L]!!.version)
+        assertEquals(after.vcardData, links.getByContactId(before.id)!!.lastAlignedVcardData)
+        assertEquals(ResourceSyncStatus.MODIFIED_LOCAL, contacts.get(before.id)!!.syncStatus)
+    }
+
+    @Test
+    fun resolveConflictKeepRemoteAdoptsServerVcardAndOverwritesSystemRow() {
+        val baseV = vcard("c3", "丙", phones = listOf("111"))
+        val baseSnap = ContactThreeWayMerger.snapshotFromVcard(baseV)!!
+        val contact = (contacts.upsertFromRemote(ab.id, "c3", "/dav/contacts/c3.vcf", "e1", baseV, VcardEditor.contentFingerprint(baseV)) as cn.vectory.calwidget.core.storage.ContactUpsertResult.Inserted).contact
+        links.upsert(SystemContactLinkRecord(contact.id, 1, 61L, "c3", 1, baseSnap.toJson(), baseV, "e1", 1L))
+        contacts.updateLocal(contact.id, vcard("c3", "丙-本地改", phones = listOf("222")), ContactFields(displayName = "丙-本地改"))
+        val remoteV = vcard("c3", "丙-服务器改", phones = listOf("333"), note = "服务器备注")
+        val generation = outbox.listAll().single { it.contactId == contact.id }.generation
+        assertTrue(
+            contacts.settlePushConflict(
+                contact.id, generation, "/dav/contacts/c3.vcf", "e2", remoteV, false,
+                VcardEditor.contentFingerprint(remoteV), "412",
+            ),
+        )
+        assertEquals(ResourceSyncStatus.CONFLICT, contacts.get(contact.id)!!.syncStatus)
+        store.rows[61L] = SystemRawContact(61L, "c3", version = 1, dirty = false, deleted = false, snapshot = baseSnap)
+
+        val res = bridge.resolveConflict(accountType, accountName, contact.id, ContactConflictChoice.KEEP_REMOTE)
+        assertEquals(ContactConflictResolveResult.Resolved, res)
+        val after = contacts.get(contact.id)!!
+        assertEquals(remoteV, after.vcardData)
+        assertEquals(ResourceSyncStatus.CLEAN, after.syncStatus)
+        assertNull(after.conflictRemoteVcard)
+        assertTrue(outbox.listAll().none { it.contactId == contact.id })
+        // 系统镜像行必须同步跟进服务器版本
+        val row = store.rows[61L]!!
+        assertFalse(row.dirty)
+        assertEquals(ContactThreeWayMerger.snapshotFromVcard(remoteV), row.snapshot)
+        assertEquals(remoteV, links.getByContactId(contact.id)!!.lastAlignedVcardData)
+        // 镜像更新 1 → 2，随后 ackDirty 清脏标 2 → 3
+        assertEquals(3, links.getByContactId(contact.id)!!.lastSystemVersion)
+    }
+
+    @Test
+    fun resolveConflictRefusesWhilePendingSystemOpExists() {
+        val (before, _, _) = seedSystemConflict("c4", "丁")
+        pendingOps.upsert(
+            ContactPendingSystemOpRecord(
+                before.id, 1, PendingSystemOpKind.ACK_DIRTY, 60L, "c4", 2, null,
+                null, null, null, null, 1L, 1L,
+            ),
+        )
+        val res = bridge.resolveConflict(accountType, accountName, before.id, ContactConflictChoice.KEEP_LOCAL)
+        assertTrue(res is ContactConflictResolveResult.Failed)
+        assertNotNull("拒绝时不得改动冲突状态", contacts.get(before.id)!!.systemConflictSnapshotJson)
+        assertTrue(store.rows[60L]!!.dirty)
+        assertNotNull(pendingOps.get(before.id))
+    }
+
+    @Test
+    fun resolveConflictWithoutSystemTakeoverOnlySettlesSqliteSide() {
+        val (before, localV, _) = seedSystemConflict("c5", "戊")
+        val res = bridge.resolveConflict(accountType, accountName, before.id, ContactConflictChoice.KEEP_LOCAL, touchSystem = false)
+        assertEquals(ContactConflictResolveResult.Resolved, res)
+        val after = contacts.get(before.id)!!
+        assertNull(after.systemConflictSnapshotJson)
+        assertEquals(localV, after.vcardData)
+        assertTrue("系统接管关闭时不得写系统通讯录", store.rows[60L]!!.dirty)
+        assertEquals(2, store.rows[60L]!!.version)
+    }
+
+    @Test
+    fun resolveConflictKeepLocalDropsLinkWhenSystemRowIsDeleted() {
+        val (before, localV, _) = seedSystemConflict("c6", "己")
+        store.rows[60L] = store.rows[60L]!!.copy(deleted = true)
+        val res = bridge.resolveConflict(accountType, accountName, before.id, ContactConflictChoice.KEEP_LOCAL)
+        assertEquals(ContactConflictResolveResult.Resolved, res)
+        assertNull("系统行已删：释放映射，交下一轮镜像按 SOURCE_ID 重建", links.getByContactId(before.id))
+        assertEquals(localV, contacts.get(before.id)!!.vcardData)
     }
 
     @Test
@@ -348,19 +641,6 @@ class SystemContactsBridgeTest {
         val mirrorRep = bridge.mirrorToSystem(accountType, accountName)
         assertEquals(1, mirrorRep.mirroredUpdated)
         assertEquals(listOf("333"), store.rows[90L]!!.snapshot.phones.map { it.value })
-    }
-
-    @Test
-    fun p1_5_mirrorCreateAssertionFailureClearsPendingWithoutAdoptingClone() {
-        val v = vcard("u-clone", "原版", phones = listOf("666"))
-        val cloneSnap = ContactThreeWayMerger.snapshotFromVcard(vcard("u-clone", "克隆行", phones = listOf("999")))!!
-        val contact = (contacts.upsertFromRemote(ab.id, "u-clone", "/dav/contacts/u-clone.vcf", "e1", v, VcardEditor.contentFingerprint(v)) as cn.vectory.calwidget.core.storage.ContactUpsertResult.Inserted).contact
-
-        store.rows[95L] = SystemRawContact(95L, "u-clone", version = 1, dirty = false, deleted = false, snapshot = cloneSnap)
-        val mirrorRep = bridge.mirrorToSystem(accountType, accountName)
-        assertEquals(1, mirrorRep.conflicts)
-        assertNull("断言失败的 MIRROR_CREATE 必须清除 pending", pendingOps.get(contact.id))
-        assertNull("绝不能把克隆行误绑为联系人基线", links.getByContactId(contact.id))
     }
 
     @Test

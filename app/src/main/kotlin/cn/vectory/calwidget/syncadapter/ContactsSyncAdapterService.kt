@@ -11,6 +11,7 @@ import android.content.SyncResult
 import android.content.pm.PackageManager
 import android.os.Bundle
 import android.os.IBinder
+import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
@@ -26,10 +27,38 @@ interface ContactsSyncRunner {
     ): MappedSyncStats
 }
 
+/** 供 `app.root` 注入的联系人冲突人工消解接口（与同步运行器共用同一排他锁，保证与 intake / mirror 串行）。 */
+fun interface ContactsConflictResolver {
+    /**
+     * 在同步排他锁内执行 [SystemContactsBridge.resolveConflict]；接管关闭或运行器未就绪时返回 [ContactConflictResolveResult.Failed]。
+     */
+    suspend fun resolveConflict(
+        contactId: String,
+        choice: ContactConflictChoice,
+    ): ContactConflictResolveResult
+
+    companion object {
+        /** 与 [SystemContactsBridge.resolveConflict] 的 `touchSystem` 一致：接管关闭或无权限时为 `false`。 */
+        fun shouldTouchSystem(settings: cn.vectory.calwidget.core.model.AppSettings, hasContactsPermission: Boolean): Boolean =
+            settings.effectiveContactsSystemSyncEnabled && hasContactsPermission
+    }
+}
+
 /** 进程内唯一通讯录同步运行器挂接点（与主应用共享同一进程与唯一 `SyncCoordinator`）。 */
 object ContactsSyncAdapterRuntime {
     @Volatile
     var runner: ContactsSyncRunner? = null
+
+    @Volatile
+    var conflictResolver: ContactsConflictResolver? = null
+
+    /** 通讯录系统 SyncAdapter 的加急同步请求入口（由应用层安装，内部自行判断接管开关）；冲突消解等桥接侧变更经此回传。 */
+    @Volatile
+    var syncRequester: ((String) -> Unit)? = null
+
+    /** 最近一次 SyncAdapter 运行结束时刻（`SystemClock.elapsedRealtime()`）；用于抑制本应用镜像写入触发的「系统通讯录变化」回环请求。 */
+    @Volatile
+    var lastRunFinishedAtMs: Long = 0L
 }
 
 /**
@@ -70,6 +99,14 @@ private class ContactsSyncAdapter(
         provider: ContentProviderClient,
         syncResult: SyncResult,
     ) {
+        try {
+            performSync(account, authority, syncResult)
+        } finally {
+            ContactsSyncAdapterRuntime.lastRunFinishedAtMs = SystemClock.elapsedRealtime()
+        }
+    }
+
+    private fun performSync(account: Account, authority: String, syncResult: SyncResult) {
         if (authority != AUTHORITY_CONTACTS) return
         val hasRead = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
         val hasWrite = ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_CONTACTS) == PackageManager.PERMISSION_GRANTED

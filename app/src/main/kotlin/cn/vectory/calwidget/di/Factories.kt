@@ -10,6 +10,7 @@ import cn.vectory.calwidget.core.storage.EventRepository
 import cn.vectory.calwidget.core.storage.OutboxRepository
 import cn.vectory.calwidget.core.storage.SqlDatabase
 import cn.vectory.calwidget.core.sync.CalDavCredentials
+import cn.vectory.calwidget.core.sync.ContactSyncEngine
 import cn.vectory.calwidget.core.sync.DefaultSyncEngine
 import cn.vectory.calwidget.core.sync.SyncEngine
 import cn.vectory.calwidget.core.sync.TodoSyncEngine
@@ -37,6 +38,7 @@ object SyncEngineFactory {
         db: SqlDatabase? = null,
     ): SyncEngine {
         val todoSync = db?.let { TodoSyncEngine(client, it, calendars = calendars) }
-        return DefaultSyncEngine(client, calendars, events, outbox, icsEditor, todoSync = todoSync)
+        val contactSync = db?.let { ContactSyncEngine(client, it) }
+        return DefaultSyncEngine(client, calendars, events, outbox, icsEditor, todoSync = todoSync, contactSync = contactSync)
     }
 }

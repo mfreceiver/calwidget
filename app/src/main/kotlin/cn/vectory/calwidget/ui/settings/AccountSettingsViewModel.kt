@@ -174,8 +174,9 @@ class AccountSettingsViewModel @Inject constructor(
                 }
                 val resolved = trimmed.copy(serverUrl = requireNotNull(safeServerUrl(trimmed.serverUrl)), password = effectivePassword)
                 AppGraph.changeAccount { persist(resolved, result) }
-                // 保存后立即做一次同步（首拉），日历页随之显示远端日程
-                AppGraph.requestSyncIfConfigured()
+                // 保存后立即做一次同步（首拉），日历页随之显示远端日程；
+                // 通讯录开启系统接管时由系统 SyncAdapter 独占同步（主引擎请求会裁掉该类别），须一并加急请求，否则首次拉取要等到手动 / 周期同步
+                AppGraph.requestSyncIfConfigured(systemContacts = true)
                 _ui.update {
                     it.copy(
                         isSaving = false,
@@ -212,11 +213,16 @@ class AccountSettingsViewModel @Inject constructor(
         CalendarImport.importNew(calendarRepository, result.result.calendars, now)
     }
 
-    /** 「清除账户」：凭据 + 账户行（calendars / events / outbox 由外键级联删除）。 */
+    /**
+     * 「清除账户」：凭据 + 账户行（calendars / events / outbox 由外键级联删除）。
+     * 接管通讯录时建立的本应用系统账户及本地镜像副本由组合根在 [AppGraph.clearAccount] 内一并移除（不触碰服务器数据）。
+     */
     fun clearAccount() {
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                AppGraph.changeAccount {
+                // 用户名须在清除凭据前读出，供组合根定位并移除接管通讯录时建立的本应用系统账户
+                val clearedUsername = credentialStore.get()?.username
+                AppGraph.clearAccount(clearedUsername) {
                     credentialStore.clear()
                     accountRepository.delete()
                 }

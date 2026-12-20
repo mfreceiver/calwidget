@@ -388,4 +388,20 @@ class VcardRoundTripTest {
         val v4 = "BEGIN:VCARD\nVERSION:4.0\nUID:uid-fp\nFN:孙七\nEND:VCARD\n"
         assertFalse(VcardEditor.semanticEqual(v4, v4))
     }
+
+    @Test
+    fun createAlwaysEmitsStructuredName() {
+        // RFC 2426 §3.1.2：N 基数 1*1，未填写结构化姓名的新建 vCard 也必须带空 N，不能整行省略
+        val raw = VcardEditor.create(
+            uid = "uid-non",
+            displayName = "Qian Qi",
+            structuredName = null,
+            phones = listOf(VcardLabeledValue(propIndex = 0, group = null, label = null, types = listOf("CELL"), isPref = false, value = "13600005555")),
+        )
+        val parsed = VcardEditor.parse(raw)
+        assertNotNull(parsed.structuredName)
+        assertEquals("", parsed.structuredName?.family.orEmpty())
+        assertEquals("Qian Qi", parsed.displayName)
+        assertTrue(raw.lineSequence().any { it.startsWith("N:") })
+    }
 }

@@ -179,8 +179,9 @@ object VcardEditor {
         emit("UID", escape(uid))
         emit("FN", escape(displayName))
 
-        if (structuredName != null) {
-            val rawN = joinStructured(
+        // RFC 2426 §3.1.2：N 的基数为 1*1（必须存在）；新建 vCard 即使未填写结构化姓名也写出空 N，保证与严格服务器互通
+        val rawN = if (structuredName != null) {
+            joinStructured(
                 listOf(
                     structuredName.family,
                     structuredName.given,
@@ -190,8 +191,10 @@ object VcardEditor {
                 ),
                 ';',
             )
-            emit("N", rawN)
+        } else {
+            joinStructured(listOf("", "", "", "", ""), ';')
         }
+        emit("N", rawN)
         if (nickname != null) {
             emit("NICKNAME", escape(nickname))
         }

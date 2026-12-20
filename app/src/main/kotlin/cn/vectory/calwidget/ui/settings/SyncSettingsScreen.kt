@@ -46,6 +46,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import cn.vectory.calwidget.core.sync.SyncRunState
 import cn.vectory.calwidget.syncadapter.ContactsSystemSyncStatus
 import cn.vectory.calwidget.ui.onboarding.OnboardingPrefs
+import cn.vectory.calwidget.ui.contacts.ContactConflictSheet
 import cn.vectory.calwidget.ui.onboarding.OnboardingSyncMatrixSheet
 import cn.vectory.calwidget.ui.onboarding.hasContactsPermissions
 import kotlinx.coroutines.launch
@@ -74,7 +75,17 @@ fun SyncSettingsScreen(
     val state by viewModel.ui.collectAsStateWithLifecycle()
     var confirmFullResync by rememberSaveable { mutableStateOf(false) }
     var showMatrixSheet by rememberSaveable { mutableStateOf(false) }
+    var showContactConflicts by rememberSaveable { mutableStateOf(false) }
     var permissionHint by rememberSaveable { mutableStateOf<String?>(null) }
+
+    // 冲突消解结果提示（一次性 Snackbar）
+    val conflictMessage = state.message
+    LaunchedEffect(conflictMessage) {
+        if (conflictMessage != null) {
+            snackbarHostState.showSnackbar(conflictMessage)
+            viewModel.consumeMessage()
+        }
+    }
 
     val contactsPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
@@ -121,6 +132,7 @@ fun SyncSettingsScreen(
             onOpenSystemContacts = {
                 openSystemContacts(context) { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } }
             },
+            onOpenContactConflicts = { showContactConflicts = true },
         )
         SuiteSyncCategoriesCard(
             state = state,
@@ -195,6 +207,15 @@ fun SyncSettingsScreen(
                 ) { Text("继续") }
             },
             dismissButton = { TextButton(onClick = { confirmFullResync = false }) { Text("取消") } },
+        )
+    }
+
+    if (showContactConflicts && state.contactConflictItems.isNotEmpty()) {
+        ContactConflictSheet(
+            items = state.contactConflictItems,
+            busy = state.resolvingConflictId != null,
+            onResolve = { item, keepLocal -> viewModel.resolveContactConflict(item.id, keepLocal) },
+            onDismiss = { showContactConflicts = false },
         )
     }
 
@@ -370,6 +391,7 @@ private fun SyncStatusCard(
     onOpenTodos: () -> Unit,
     onOpenContacts: () -> Unit,
     onOpenSystemContacts: () -> Unit,
+    onOpenContactConflicts: () -> Unit,
 ) {
     SettingsCardGroup(contentPadding = PaddingValues(vertical = 8.dp)) {
         SettingsSectionHeader("最近一次同步")
@@ -428,12 +450,14 @@ private fun SyncStatusCard(
             val takenOver = state.settings.effectiveContactsSystemSyncEnabled
             ConflictSummaryRow(
                 label = "联系人冲突 ${state.contactConflictCount} 项$sysNote",
-                actionLabel = when {
-                    takenOver -> "打开系统联系人"
-                    state.settings.contactsServerSyncEnabled -> "前往通讯录"
+                actionLabel = if (state.contactConflictItems.isNotEmpty()) "选择保留版本" else "查看冲突",
+                onAction = onOpenContactConflicts,
+                secondaryActionLabel = when {
+                    takenOver -> "系统联系人"
+                    state.settings.contactsServerSyncEnabled -> "通讯录"
                     else -> null
                 },
-                onAction = if (takenOver) onOpenSystemContacts else onOpenContacts,
+                onSecondaryAction = if (takenOver) onOpenSystemContacts else onOpenContacts,
             )
         }
     }
@@ -444,6 +468,8 @@ private fun ConflictSummaryRow(
     label: String,
     actionLabel: String?,
     onAction: () -> Unit,
+    secondaryActionLabel: String? = null,
+    onSecondaryAction: () -> Unit = {},
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -461,6 +487,12 @@ private fun ConflictSummaryRow(
                 onClick = onAction,
                 colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onErrorContainer),
             ) { Text(actionLabel) }
+        }
+        if (secondaryActionLabel != null) {
+            TextButton(
+                onClick = onSecondaryAction,
+                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onErrorContainer),
+            ) { Text(secondaryActionLabel) }
         }
     }
 }

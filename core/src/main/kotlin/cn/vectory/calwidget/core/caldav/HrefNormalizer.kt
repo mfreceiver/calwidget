@@ -2,6 +2,7 @@ package cn.vectory.calwidget.core.caldav
 
 import java.net.URLDecoder
 import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 /**
@@ -35,6 +36,23 @@ object HrefNormalizer {
         return base.newBuilder().encodedPath(folder).addPathSegment(fileName).build().encodedPath
     }
 
+    /**
+     * 集合内新建资源的 origin-relative 路径：集合目录 [collectionPath]（即日历 / 清单 / 通讯录持久化的 `remoteUrl`，
+     * 天然就是相对服务器的已编码路径）+ 按 RFC 3986 编码的单段 [fileName]。
+     * 不依赖账户根地址——绝不能把集合地址当 `serverUrl` 传给 [canonicalize]（相对地址无 scheme，必然失败）。
+     * @return 规范化路径；集合目录为空或不是以 `/` 开头的路径时返回 null。
+     */
+    fun collectionResourcePath(collectionPath: String, fileName: String): String? {
+        val folder = collectionPath.trim()
+        if (folder.isEmpty() || !folder.startsWith("/")) return null
+        val folderWithSlash = if (folder.endsWith("/")) folder else "$folder/"
+        return try {
+            PATH_ENCODING_BASE.newBuilder().encodedPath(folderWithSlash).addPathSegment(fileName).build().encodedPath
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+    }
+
     /** 把规范化路径拼成完整请求 URL。 */
     fun toUrl(serverUrl: String, canonicalPath: String): String? {
         val base = cleanBase(serverUrl) ?: return null
@@ -44,6 +62,9 @@ object HrefNormalizer {
 
     private fun cleanBase(serverUrl: String): HttpUrl? =
         serverUrl.toHttpUrlOrNull()?.newBuilder()?.username("")?.password("")?.query(null)?.fragment(null)?.build()
+
+    /** 仅用于 [collectionResourcePath] 的路径编码与规范化，不发任何请求。 */
+    private val PATH_ENCODING_BASE: HttpUrl = "http://localhost/".toHttpUrl()
 
     fun same(a: String?, b: String?): Boolean = a != null && b != null && a == b
 }

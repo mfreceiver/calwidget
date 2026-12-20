@@ -1,6 +1,7 @@
 package cn.vectory.calwidget.di
 
 import android.content.Context
+import android.util.Log
 import cn.vectory.calwidget.core.caldav.CalDavClient
 import cn.vectory.calwidget.core.caldav.CalendarDiscovery
 import cn.vectory.calwidget.core.ical.DefaultIcsEditor
@@ -17,6 +18,7 @@ import cn.vectory.calwidget.core.storage.OutboxRepository
 import cn.vectory.calwidget.core.storage.SqlDatabase
 import cn.vectory.calwidget.core.sync.SyncCoordinator
 import cn.vectory.calwidget.core.sync.SyncEngine
+import cn.vectory.calwidget.core.sync.SyncSource
 import cn.vectory.calwidget.data.credential.CredentialStore
 import cn.vectory.calwidget.data.credential.EncryptedCredentialStore
 import cn.vectory.calwidget.data.db.AndroidSqlDatabase
@@ -27,13 +29,16 @@ import dagger.Provides
 import dagger.hilt.InstallIn
 import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import java.time.ZoneId
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import javax.inject.Inject
 import javax.inject.Qualifier
 import javax.inject.Singleton
 
@@ -132,17 +137,43 @@ object AppModule {
     fun provideSyncCoordinator(engine: SyncEngine, @ApplicationScope scope: CoroutineScope): SyncCoordinator =
         SyncCoordinator(engine, scope, prepare = AppGraph::prepareSync, onRunReport = AppGraph::onSyncReport)
 
-    @Provides
-    @Singleton
-    fun provideSuiteMutationDispatcher(): SuiteMutationDispatcher = SuiteMutationDispatcher()
 }
 
-/** 套件本地数据变更通知器（供 ViewModel 触发挂件重绘与提醒链重算，避免 UI 层新增遗留边或 AppGraph 直引）。 */
-class SuiteMutationDispatcher {
+/**
+ * 套件本地数据变更通知器（供 ViewModel / 挂件触发挂件重绘与提醒链重算，避免 UI 层新增遗留边或 AppGraph 直引）。
+ *
+ * 套件内所有待办写入（编辑器、列表操作、挂件快捷创建与浮层）都只经此回传，而挂件重绘与提醒重算都不会触发同步，
+ * 因此这里同时请求一次 `LOCAL_CHANGE` 同步，否则本地变更会滞留到下一次小时级周期同步。
+ * 使用应用级作用域：调用方（挂件 Activity）往往随即 `finish()`，不能依赖会被取消的 `lifecycleScope`。
+ */
+class SuiteMutationDispatcher @Inject constructor(
+    private val credentialStore: CredentialStore,
+    private val syncCoordinator: SyncCoordinator,
+    @ApplicationScope private val appScope: CoroutineScope,
+) {
     @Volatile
     var onMutated: (() -> Unit)? = null
 
     fun notifyChanged() {
         onMutated?.invoke()
+        requestLocalChangeSync()
+    }
+
+    private fun requestLocalChangeSync() {
+        appScope.launch {
+            try {
+                credentialStore.get()?.let { creds ->
+                    syncCoordinator.requestSync(credentials = creds.toCalDav(), source = SyncSource.LOCAL_CHANGE)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "请求上传本地变更失败", e)
+            }
+        }
+    }
+
+    private companion object {
+        const val TAG = "SuiteMutationDispatcher"
     }
 }

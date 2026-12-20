@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  通讯录账户结构（ContactsSource）。系统联系人应用通过 android.provider.CONTACTS_STRUCTURE 元数据
+  识别本账户类型；缺失 EditSchema 时本账户下的联系人会被当作 View-only，导致系统接管开启后用户无处编辑。
+
+  EditSchema 只声明本应用会双向同步的字段（姓名/电话/邮箱/组织/地址/备注，与 SystemContactsBridge
+  快照字段一一对应；photo 为系统编辑器要求的必备 kind，但本应用不同步照片，由 vCard 原样保留）。
+  属性名（kind/type/maxOccurs/supportsXxx）由系统联系人应用的 BaseAccountType.KindParser 解析，
+  不属于 android 命名空间，故不带 android: 前缀。
+-->
+<ContactsSource xmlns:android="http://schemas.android.com/apk/res/android">
+    <ContactsAccountType
+        accountTypeIcon="@mipmap/ic_launcher"
+        accountTypeLabel="@string/app_name"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name" />
+    <EditSchema>
+        <DataKind
+            kind="name"
+            maxOccurs="1"
+            supportsMiddleName="true"
+            supportsPhoneticFamilyName="true"
+            supportsPhoneticGivenName="true"
+            supportsPhoneticMiddleName="true"
+            supportsPrefix="true"
+            supportsSuffix="true" />
+
+        <DataKind
+            kind="photo"
+            maxOccurs="1" />
+
+        <DataKind kind="phone">
+            <Type type="mobile" />
+            <Type type="home" />
+            <Type type="work" />
+            <Type type="other" />
+        </DataKind>
+
+        <DataKind kind="email">
+            <Type type="home" />
+            <Type type="work" />
+            <Type type="other" />
+        </DataKind>
+
+        <DataKind
+            kind="organization"
+            maxOccurs="1" />
+
+        <DataKind
+            kind="postal"
+            needsStructured="true">
+            <Type type="home" />
+            <Type type="work" />
+            <Type type="other" />
+        </DataKind>
+
+        <DataKind
+            kind="note"
+            maxOccurs="1" />
+    </EditSchema>
+</ContactsSource>

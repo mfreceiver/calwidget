@@ -94,6 +94,13 @@ data class SyncRequest(
     val reset: Boolean = false,
     val source: SyncSource = SyncSource.LOCAL_CHANGE,
     val categories: Set<SyncCategory> = SyncCategory.ALL,
+    /**
+     * 套件级「本应用 ↔ 服务器」类别开关快照（由上层按全局设置填写，默认视为全部开启）。
+     * 只影响新发现 / 未分类集合的默认通道推导：类别关闭时对应通道不默认开启，
+     * 避免「集合通道开、类别关」让引擎扣住共享游标每轮全量重拉；与本次请求的 [categories] 无关
+     * （单类别请求不得改写集合分类）。
+     */
+    val suiteCategories: Set<SyncCategory> = SyncCategory.ALL,
 )
 
 /** 同一临界区管理排队、升级与退出；排他锁同时保护账户切换和每轮同步。 */

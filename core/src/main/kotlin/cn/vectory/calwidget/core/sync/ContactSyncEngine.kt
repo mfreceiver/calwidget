@@ -36,6 +36,7 @@ import cn.vectory.calwidget.core.storage.SqlDatabase
 import cn.vectory.calwidget.core.storage.TagPairSource
 import cn.vectory.calwidget.core.storage.evaluateDeletePermission
 import cn.vectory.calwidget.core.storage.evaluateOverwritePermission
+import cn.vectory.calwidget.core.storage.toContactFields
 import cn.vectory.calwidget.core.vcard.ParsedVcard
 import cn.vectory.calwidget.core.vcard.VcardEditor
 import java.util.UUID
@@ -421,7 +422,8 @@ class ContactSyncEngine(
 
         val attempts = safety.listPutAttempts(contact.id, targetHref)
         val latestAttempt = attempts.lastOrNull()
-        val hasPaired = hasVerifiedTagPair(contact, targetHref, contact.etag, op.generation, allowCurrentBody = false)
+        val hasPaired = hasVerifiedTagPair(contact, targetHref, contact.etag, op.generation, allowCurrentBody = false) ||
+            hasUserApprovedOverride(contact, targetHref, op.generation)
         var verifiedEtag: String? = EtagNormalizer.strongToken(contact.etag)
 
         val decision = evaluateOverwritePermission(
@@ -1092,6 +1094,17 @@ class ContactSyncEngine(
         return if (safe) remoteStrong else null
     }
 
+    /**
+     * 用户在冲突中心选择「保留本地，覆盖服务器」时登记的 `USER_OVERRIDE` 配对（见 [ContactRepository.resolveConflictKeepLocal]）：
+     * 行上的强 ETag 正是用户看过的远端版本，只授权以它作 `If-Match` 覆盖；远端此后再变则 412 重新落冲突。
+     */
+    private fun hasUserApprovedOverride(contact: ContactRecord, href: String, maxGeneration: Long): Boolean {
+        val strong = EtagNormalizer.strongToken(contact.etag) ?: return false
+        return safety.listTagPairs(contact.id, href).any {
+            it.etag == strong && it.source == TagPairSource.USER_OVERRIDE && it.generation <= maxGeneration
+        }
+    }
+
     /** 校验强 ETag 配对时必须同时核对期望正文指纹（CONFIRMED 基线或允许的当前/目标正文）与世代上限。 */
     private fun hasVerifiedTagPair(
         contact: ContactRecord,
@@ -1601,50 +1614,4 @@ class ContactSyncEngine(
         private const val COLLECTION_META_PROPFIND =
             """<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:" xmlns:cs="http://calendarserver.org/ns/"><d:prop><cs:getctag/><d:sync-token/></d:prop></d:propfind>"""
     }
-}
-
-private fun ParsedVcard.toContactFields(): ContactFields {
-    val structuredJson = structuredName?.let {
-        buildJsonObject {
-            put("family", it.family)
-            put("given", it.given)
-            put("additional", it.additional)
-            put("prefix", it.prefix)
-            put("suffix", it.suffix)
-        }.toString()
-    }
-    val phonesJson = phones.takeIf { it.isNotEmpty() }?.let { list ->
-        Json.encodeToString(
-            list.map {
-                buildJsonObject {
-                    put("value", it.value)
-                    put("types", it.types.joinToString(","))
-                    it.label?.let { lbl -> put("label", lbl) }
-                    put("pref", it.isPref)
-                }
-            },
-        )
-    }
-    val emailsJson = emails.takeIf { it.isNotEmpty() }?.let { list ->
-        Json.encodeToString(
-            list.map {
-                buildJsonObject {
-                    put("value", it.value)
-                    put("types", it.types.joinToString(","))
-                    it.label?.let { lbl -> put("label", lbl) }
-                    put("pref", it.isPref)
-                }
-            },
-        )
-    }
-    return ContactFields(
-        displayName = displayName,
-        structuredName = structuredJson,
-        phonesJson = phonesJson,
-        emailsJson = emailsJson,
-        org = org,
-        title = title,
-        bday = bday,
-        note = note,
-    )
 }

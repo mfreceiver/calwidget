@@ -87,6 +87,16 @@ class ContactRepository(
         tx.selectContactByHref(addressbookId, href)
     }
 
+    /** 待人工消解的冲突联系人（服务器分叉 `CONFLICT` / `ERROR` 或系统分叉），不含已删除行，按显示名排序。 */
+    fun listConflicted(): List<ContactRecord> = db.transaction { tx ->
+        tx.query(
+            "$SELECT_CONTACT WHERE deleted_at_ms IS NULL AND (sync_status IN (?, ?) OR system_conflict_snapshot_json IS NOT NULL) " +
+                "ORDER BY display_name COLLATE NOCASE, id",
+            ResourceSyncStatus.CONFLICT.storageKey,
+            ResourceSyncStatus.ERROR.storageKey,
+        ) { it.toContactRecord() }
+    }
+
     fun listByAddressBook(addressbookId: String, includeDeleted: Boolean = false): List<ContactRecord> =
         db.transaction { tx ->
             if (includeDeleted) {
@@ -552,7 +562,11 @@ class ContactRepository(
     }
 
     /** 冲突消解：保留本地版本（远端已删则转 `NEW_LOCAL` 重建，否则按远端最新 ETag 重推）。 */
-    fun resolveConflictKeepLocal(id: String, newTargetHrefForRecreate: String? = null): ContactRecord {
+    fun resolveConflictKeepLocal(
+        id: String,
+        newTargetHrefForRecreate: String? = null,
+        approvedRemoteContentFp: String? = null,
+    ): ContactRecord {
         val now = clock()
         return db.transaction { tx ->
             val existing = tx.selectContactById(id) ?: throw NoSuchElementException("联系人不存在：$id")
@@ -605,7 +619,7 @@ class ContactRepository(
                 } else {
                     NewContactOp.Update(existing.addressbookId, nextHref)
                 }
-                outbox.enqueueInTx(
+                val enqueued = outbox.enqueueInTx(
                     tx = tx,
                     contactId = id,
                     currentAddressbookId = existing.addressbookId,
@@ -614,6 +628,15 @@ class ContactRepository(
                     newOp = op,
                     nowMs = now,
                 )
+                // 用户明确选择覆盖其在冲突中心看到的远端版本：登记「该远端强 ETag + 该远端正文的指纹」为授权配对，
+                // 推送时只凭这一个强 ETag 作 If-Match；远端此后再变即 412 重新落冲突，绝不盲写。
+                if (!isTombstone && nextHref != null && nextEtag != null && isStrongEtag(nextEtag) &&
+                    !approvedRemoteContentFp.isNullOrBlank()
+                ) {
+                    safety.recordTagPairInTx(
+                        tx, id, nextHref, nextEtag, approvedRemoteContentFp, TagPairSource.USER_OVERRIDE, enqueued?.generation ?: 0L,
+                    )
+                }
             }
             tx.selectContactById(id) ?: throw IllegalStateException("冲突消解后读取联系人失败：$id")
         }

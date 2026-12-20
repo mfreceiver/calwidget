@@ -105,4 +105,34 @@ class HrefNormalizerTest {
         assertFalse(HrefNormalizer.same(null, null))
         assertFalse(HrefNormalizer.same("/a/", null))
     }
+
+    @Test
+    fun `集合地址不能当服务器 URL 解析`() {
+        // 回归：持久化的 remoteUrl 是相对路径，曾把它误传给 canonicalize 当 serverUrl → 必然 null → 「所属清单路径无效」
+        assertNull(HrefNormalizer.canonicalize("/tester/mixed/", "/tester/mixed/"))
+        assertNull(HrefNormalizer.canonicalizeSegmentPath("/tester/mixed/", "/tester/mixed/", "uid.ics"))
+    }
+
+    @Test
+    fun `collectionResourcePath 直接以集合目录拼接单段文件名`() {
+        assertEquals("/tester/mixed/uid.ics", HrefNormalizer.collectionResourcePath("/tester/mixed/", "uid.ics"))
+        assertEquals("/tester/mixed/uid.ics", HrefNormalizer.collectionResourcePath("/tester/mixed", "uid.ics"))
+        assertEquals("/tester/mixed/uid.ics", HrefNormalizer.collectionResourcePath("  /tester/mixed/  ", "uid.ics"))
+    }
+
+    @Test
+    fun `collectionResourcePath 对文件名做 RFC 3986 编码并保持集合目录原样`() {
+        assertEquals(
+            "/cal/%E5%B7%A5%E4%BD%9C/a%20b%3Fc.ics",
+            HrefNormalizer.collectionResourcePath("/cal/%E5%B7%A5%E4%BD%9C/", "a b?c.ics"),
+        )
+        assertEquals("/cal/x.ics", HrefNormalizer.collectionResourcePath("/cal/../cal/", "x.ics"))
+    }
+
+    @Test
+    fun `collectionResourcePath 拒绝空目录与非根相对路径`() {
+        assertNull(HrefNormalizer.collectionResourcePath("", "uid.ics"))
+        assertNull(HrefNormalizer.collectionResourcePath("   ", "uid.ics"))
+        assertNull(HrefNormalizer.collectionResourcePath("tester/mixed/", "uid.ics"))
+    }
 }

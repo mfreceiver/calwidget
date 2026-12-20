@@ -20,6 +20,7 @@
   - **通讯录 `ContactsContract` SyncAdapter 双向接管**：仅接管通讯录（不接入日历与任务，不声明 `READ_CALENDAR` / `WRITE_CALENDAR`）；`resValue` `@string/account_type`、`system_contact_links` 与 `contact_pending_system_ops` 严格分离、单次无 yield 条件 `applyBatch`（`VERSION` / `SOURCE_ID` 断言）、`AccountManager` `calw_gen` 持久化代次隔离、三方字段级合并、7 项状态与 `SyncStatusObserver`、按需申请联系人权限。
   - **引导、设置、待办 UI、按需通讯录 UI 与提醒投递**：新增首次引导双层同步矩阵、动态底部导航栏（默认单栏自动隐藏）、设置页「同步类别与系统接管」卡片与多类别冲突中心、集合分类管理；新增待办主列表（`OVERDUE → TODAY → UPCOMING → UNDATED`、最多 3 级缩进/折叠、已完成折叠区）、待办编辑器（保留原始 `DTSTART`/`DUE`/`DURATION` 与 RFC `PRIORITY` 数值，防 DST 缺口偏移）、按需基础通讯录 UI（系统接管关闭时显示，含拨号/短信/复制与并发 `expectedVersion` 保护）；提醒管线升级统一 `AlarmIdentity`（`a1.`/`f1.` + `ta1.`/`tf1.`）并开放待办 10 分钟 snooze。
   - **原生桌面挂件扩容至 5 个（零 Glance）**：保留既有日程 2×2 / 4×2，新增待办 2×2 / 4×2 与融合 4×2（可拉伸至 4×4）；新增 `WidgetTodoProjector` / `WidgetFusionProjector`、`StableRowIds`、`TodoListService`、`FusionListService`（精确 `getViewTypeCount()`）、`WidgetItemRouterActivity`（严格身份校验，Android 14+ BAL 合规）、`WidgetTodoDetailActivity` 只读浮窗、`SWITCHABLE` 双草稿共享标题 `WidgetQuickCreateActivity`、按 `(widgetId, mode)` 独立 `PendingIntent` 与 5 挂件统一重绘调度。
+  - **debug 构建挂件画廊**：`app/src/debug` 源集新增 `WidgetGalleryActivity`（`AppWidgetHost` 同屏渲染 5 个挂件的验收入口），不进入 release。
 
 ### Changed
 
@@ -30,6 +31,17 @@
 ### Fixed
 
 - 发版 tag 注释丢失 `### Changed` 等小节标题：`git tag -a` 默认的 `strip` 清理把以 `#` 开头的行当注释删除，而 release 正文取自 tag 注释；改为 `--cleanup=whitespace` 只修剪首尾空行。
+- **模拟器（`emulator-5554` / API 35，对接本地 Radicale）全套功能回归发现并修复**：
+  - **待办页始终为空**：账户添加与服务器发现两条集合入库路径都不按集合宣告的 `supported-calendar-component-set` 推导通道，仅含 `VTODO` 或混合集合的待办通道保持关闭；现按宣告能力与「同步类别与系统接管」开关推导默认通道，未分类集合再次发现时自动修正分类。
+  - **通讯录服务器同步从不拉取**：`DefaultSyncEngine` 没有通讯录分支，仅系统 `SyncAdapter` 被调度时才同步；现接入可选 `contactSync`（仅请求通讯录时不再触发日历发现），应用内「立即同步」、同步类别开关变更与本地写入都会同步通讯录并请求系统 `SyncAdapter` 立即运行。
+  - **通讯录系统接管**：镜像 `RawContacts` 未加入可见分组，系统联系人应用显示「暂无联系人」；同步适配器未声明 `CONTACTS_STRUCTURE` 与编辑 schema，系统侧联系人只读（View-only）；本地链接缺失的孤立镜像现自动清理；系统联系人应用内的增删改经 `ContentObserver` 触发应用同步。
+  - **联系人冲突无人工消解入口**：新增冲突中心 `ContactConflictCenter`（逐联系人「保留本地，覆盖服务器」/「采用服务器版本」），并修复「保留本地」因覆盖前强 ETag 校验再次被判为冲突的死循环。
+  - **挂件**：待办挂件行浮窗 `WidgetTodoDetailActivity` 未在清单声明，点击行无响应（`ActivityNotFoundException`），现补充声明并以 `WidgetManifestDeclarationTest` 锁定挂件侧显式启动的组件；挂件快捷创建默认清单误选混合集合并报「所属清单路径无效」，现优先选择独立待办集合。
+  - **待办本地变更不上传**：应用内与挂件的待办写入只触发挂件重绘与提醒重算，滞留到小时级周期同步；现由 `SuiteMutationDispatcher` 在应用级作用域统一请求 `LOCAL_CHANGE` 同步。
+  - **通讯录系统接管下的同步触发缺口**：接管开启后通讯录由系统 `SyncAdapter` 独占同步、主引擎请求会裁掉该类别，但保存账户与通讯录类别新开启都只请求主引擎，首次拉取要等到手动 / 周期同步；现账户保存与通讯录新激活（服务器同步或接管任一从关到开）都会加急请求系统 `SyncAdapter`。「清除账户」原先遗留本应用系统账户及其镜像副本（系统联系人里留下永不再同步的副本），现随账户一并停用并移除，不影响服务器数据。
+  - **新建联系人缺少 `N` 属性**：未填写姓 / 名时新建的 vCard 整行省略 `N`，不符合 RFC 2426 §3.1.2 的基数（1*1），严格服务器会拒收；现新建 vCard 始终写出 `N`（无结构化姓名时为 `N:;;;;`），编辑既有 vCard 的无损行为不变。
+  - **重新开启通讯录系统接管后残留陈旧镜像**：接管关闭期间在服务器侧删除的联系人，重新开启接管后其系统镜像行因本地映射已随联系人一并消失而永不被清理；现每轮镜像同步额外清理「本应用写入（有 `SOURCE_ID`）、干净、未删除、且 `SOURCE_ID` 在本地（含墓碑）完全不存在」的系统行，脏行与无 `SOURCE_ID` 的系统端新建行保持不动。
+  - **主题切换后 Activity 无限重建**：`MainActivity` 在首帧用占位设置（跟随系统）计算深色主题并在 DataStore 真实值到达后再调用 `setDefaultNightMode`，AppCompat 据此 `recreate` 已创建的 Activity，新实例再次经历占位→真实值，主题为「深色」时每帧重建一次（日志刷屏、界面无法操作）。现改为应用启动时（任何 Activity 创建之前）按持久化主题一次性设置 AppCompat 夜间模式，设置页仅在保存成功后切换，界面深色判定回归 `isSystemInDarkTheme()`；模拟器验证三种主题切换、系统深色切换与挂件浮层均只重建一次或零次。
 
 ## [0.7.2] - 2026-12-02
 

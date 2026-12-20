@@ -1,11 +1,13 @@
 package cn.vectory.calwidget.ui.settings
 
+import androidx.appcompat.app.AppCompatDelegate
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import cn.vectory.calwidget.core.model.AppSettings
 import cn.vectory.calwidget.core.model.ThemeMode
 import cn.vectory.calwidget.core.model.WeekStart
 import cn.vectory.calwidget.data.settings.SettingsRepository
+import cn.vectory.calwidget.data.settings.toAppCompatNightMode
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -38,7 +40,15 @@ class ViewSettingsViewModel @Inject constructor(
 
     fun setWeekStart(weekStart: WeekStart) = update { it.copy(weekStart = weekStart) }
 
-    fun setThemeMode(themeMode: ThemeMode) = update { it.copy(themeMode = themeMode) }
+    fun setThemeMode(themeMode: ThemeMode) {
+        viewModelScope.launch {
+            var saved = true
+            settingsRepository.updateReporting(onError = { text -> saved = false; message.update { text } }, transform = { it.copy(themeMode = themeMode) })
+            // 持久化成功后再同步 AppCompat（values-night 等资源）：此时主界面已创建，AppCompat 会重建一次应用新配置，
+            // ViewModel 与 Compose 状态跨重建保留。启动时的同步见 [applyAppCompatNightModeOnce]。
+            if (saved) AppCompatDelegate.setDefaultNightMode(themeMode.toAppCompatNightMode())
+        }
+    }
 
     fun setDynamicColor(enabled: Boolean) = update { it.copy(dynamicColor = enabled) }
 

@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import cn.vectory.calwidget.core.storage.AddressBookRecord
 import cn.vectory.calwidget.core.storage.AddressBookRepository
+import cn.vectory.calwidget.core.storage.SystemContactLinkRepository
 import cn.vectory.calwidget.core.storage.ContactFields
 import cn.vectory.calwidget.core.storage.ContactRecord
 import cn.vectory.calwidget.core.storage.ContactRepository
@@ -18,6 +19,7 @@ import cn.vectory.calwidget.core.vcard.VcardEditor
 import cn.vectory.calwidget.core.vcard.VcardLabeledValue
 import cn.vectory.calwidget.core.vcard.VcardStructuredName
 import cn.vectory.calwidget.data.credential.CredentialStore
+import cn.vectory.calwidget.syncadapter.ContactConflictChoice
 import dagger.hilt.android.lifecycle.HiltViewModel
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
@@ -100,6 +102,10 @@ data class ContactsUiState(
     val selectedContact: ContactDetailData? = null,
     val isLoadingDetail: Boolean = false,
     val message: String? = null,
+    /** 当前详情联系人的待消解冲突（服务器分叉 / 系统分叉），无冲突为 null。 */
+    val conflictItem: ContactConflictItem? = null,
+    val showConflictSheet: Boolean = false,
+    val isResolvingConflict: Boolean = false,
 ) {
     val hasAnyAddressBook: Boolean get() = addressBooks.isNotEmpty()
     val hasWritableAddressBook: Boolean get() = addressBooks.any { it.isEditable }
@@ -116,6 +122,8 @@ class ContactsViewModel @Inject constructor(
 
     private val addressBookRepo = AddressBookRepository(db)
     private val contactRepo = ContactRepository(db)
+    private val linkRepo = SystemContactLinkRepository(db)
+    private val conflictUseCase = ContactConflictUseCase(credentialStore, syncCoordinator)
 
     private val _ui = MutableStateFlow(ContactsUiState())
     val ui: StateFlow<ContactsUiState> = _ui
@@ -162,22 +170,59 @@ class ContactsViewModel @Inject constructor(
         detailJob?.cancel()
         _ui.update { it.copy(isLoadingDetail = true) }
         detailJob = viewModelScope.launch {
-            val detail = withContext(Dispatchers.IO) {
+            val loaded = withContext(Dispatchers.IO) {
                 val record = contactRepo.get(contactId) ?: return@withContext null
                 val ab = addressBookRepo.get(record.addressbookId)
-                record.toDetailData(ab)
+                record.toDetailData(ab) to record.toConflictItem(linkRepo)
             }
+            val detail = loaded?.first
+            val conflictItem = loaded?.second
             if (detail == null) {
-                _ui.update { it.copy(isLoadingDetail = false, selectedContact = null, message = "联系人已不存在") }
+                _ui.update { it.copy(isLoadingDetail = false, selectedContact = null, conflictItem = null, message = "联系人已不存在") }
             } else {
-                _ui.update { it.copy(isLoadingDetail = false, selectedContact = detail) }
+                _ui.update { it.copy(isLoadingDetail = false, selectedContact = detail, conflictItem = conflictItem) }
             }
+        }
+    }
+
+    /**
+     * 对当前详情联系人执行冲突消解并关闭详情，随后由 [ContactConflictUseCase] 触发一次通讯录同步落地选择结果。
+     *
+     * @param keepLocal `true` 保留本地版本（覆盖服务器 / 系统），`false` 采用服务器或系统联系人版本
+     */
+    fun showConflictResolution() {
+        detailJob?.cancel()
+        _ui.update { it.copy(selectedContact = null, isLoadingDetail = false, showConflictSheet = it.conflictItem != null) }
+    }
+
+    fun dismissConflictSheet() {
+        _ui.update { it.copy(showConflictSheet = false, conflictItem = null) }
+    }
+
+    fun resolveConflict(keepLocal: Boolean) {
+        val item = _ui.value.conflictItem ?: return
+        if (_ui.value.isResolvingConflict) return
+        _ui.update { it.copy(isResolvingConflict = true) }
+        viewModelScope.launch {
+            val failure = conflictUseCase.resolve(
+                item.id,
+                if (keepLocal) ContactConflictChoice.KEEP_LOCAL else ContactConflictChoice.KEEP_REMOTE,
+            )
+            _ui.update {
+                it.copy(
+                    isResolvingConflict = false,
+                    showConflictSheet = false,
+                    conflictItem = null,
+                    message = failure ?: "已按所选版本消解冲突，将在下次同步时生效",
+                )
+            }
+            if (failure == null) refresh()
         }
     }
 
     fun dismissDetail() {
         detailJob?.cancel()
-        _ui.update { it.copy(selectedContact = null, isLoadingDetail = false) }
+        _ui.update { it.copy(selectedContact = null, isLoadingDetail = false, conflictItem = null) }
     }
 
     fun deleteContact(contactId: String) {
@@ -304,7 +349,9 @@ internal fun ContactRecord.toDetailData(addressBook: AddressBookRecord?): Contac
         syncStatus = syncStatus,
         isQuarantined = !effectiveQuarantine.isNullOrBlank(),
         quarantineReason = effectiveQuarantine,
-        isConflict = syncStatus == ResourceSyncStatus.CONFLICT,
+        isConflict = syncStatus == ResourceSyncStatus.CONFLICT ||
+            syncStatus == ResourceSyncStatus.ERROR ||
+            systemConflictSnapshotJson != null,
     )
 }
 

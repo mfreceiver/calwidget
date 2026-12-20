@@ -45,6 +45,24 @@ data class AppSettings(
     /** 通讯录写入系统通讯录的前提是先与服务器同步：服务器同步关闭时系统同步开关不得单独生效。 */
     val effectiveContactsSystemSyncEnabled: Boolean get() = contactsServerSyncEnabled && contactsSystemSyncEnabled
 
+    /**
+     * 相对 [previous] 是否有任一「本应用 ↔ 服务器」类别从关闭变为开启。
+     * 新开启的类别此前既不推送也不拉取，调用方应立即发起一次同步，而不是等下一次触发。
+     */
+    fun newlyEnabledServerCategory(previous: AppSettings): Boolean =
+        (!previous.calendarServerSyncEnabled && calendarServerSyncEnabled) ||
+            (!previous.todosServerSyncEnabled && todosServerSyncEnabled) ||
+            (!previous.contactsServerSyncEnabled && contactsServerSyncEnabled)
+
+    /**
+     * 相对 [previous] 通讯录是否「新激活」：服务器同步或系统接管任一从关闭变为开启（接管生效 = 两者同时开启）。
+     * 接管生效后通讯录由系统 SyncAdapter 独占同步，主引擎的同步请求会裁掉通讯录类别，
+     * 调用方须在此时单独加急请求一次系统 SyncAdapter，而不是等手动 / 周期同步。
+     */
+    fun newlyActivatedContacts(previous: AppSettings): Boolean =
+        (!previous.contactsServerSyncEnabled && contactsServerSyncEnabled) ||
+            (!previous.effectiveContactsSystemSyncEnabled && effectiveContactsSystemSyncEnabled)
+
     companion object {
         val DEFAULT = AppSettings()
     }
