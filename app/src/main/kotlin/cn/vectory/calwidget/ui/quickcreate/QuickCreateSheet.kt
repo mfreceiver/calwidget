@@ -115,6 +115,7 @@ internal fun QuickCreateSheet(
     onOpenFullEditor: (DraftHandoff.Pending) -> Unit,
     onSaved: suspend () -> Unit,
     onCancelled: () -> Unit,
+    headerContent: (@Composable ColumnScope.() -> Unit)? = null,
 ) {
     val state by vm.state.collectAsStateWithLifecycle()
     val saved by vm.saved.collectAsStateWithLifecycle()
@@ -139,6 +140,7 @@ internal fun QuickCreateSheet(
         containerColor = CalWidgetColors.cardContainer,
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
     ) {
+        headerContent?.invoke(this)
         QuickCreateSheetContent(state, vm, canDismiss, onOpenFullEditor, onCancelled)
     }
 }

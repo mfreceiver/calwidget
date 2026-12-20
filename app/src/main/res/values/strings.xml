@@ -12,4 +12,15 @@
     <string name="widget_add" translatable="false">+</string>
     <string name="notification_channel_reminders">日程提醒</string>
     <string name="partial_agenda">部分日程尚未载入</string>
+
+    <!-- 待办与融合桌面挂件（S5） -->
+    <string name="todo_widget_label_2x2">CalWidget · 待办方块</string>
+    <string name="todo_widget_label_4x2">CalWidget · 待办宽卡</string>
+    <string name="fusion_widget_label_4x2">CalWidget · 日程与待办</string>
+    <string name="todo_widget_title">待办事项</string>
+    <string name="fusion_widget_title">日程与待办</string>
+    <string name="todo_widget_desc">逾期、到期及无日期未完成待办</string>
+    <string name="fusion_widget_desc">逾期待办、未来 7 天日程与待办混排及无日期任务</string>
+    <string name="todo_widget_empty">暂无未完成待办</string>
+    <string name="fusion_widget_empty">暂无日程与待办</string>
 </resources>

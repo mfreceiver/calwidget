@@ -93,6 +93,59 @@
             android:exported="true"
             android:permission="android.permission.BIND_REMOTEVIEWS" />
 
+        <!-- S5 待办 2×2 / 4×2 与融合 4×2 桌面挂件 -->
+        <receiver
+            android:name=".widget.TodoWidget2x2Receiver"
+            android:exported="false"
+            android:label="@string/todo_widget_label_2x2">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/todo_widget_2x2_info" />
+        </receiver>
+        <receiver
+            android:name=".widget.TodoWidget4x2Receiver"
+            android:exported="false"
+            android:label="@string/todo_widget_label_4x2">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/todo_widget_4x2_info" />
+        </receiver>
+        <receiver
+            android:name=".widget.FusionWidget4x2Receiver"
+            android:exported="false"
+            android:label="@string/fusion_widget_label_4x2">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/fusion_widget_4x2_info" />
+        </receiver>
+
+        <service
+            android:name=".widget.TodoListService"
+            android:exported="true"
+            android:permission="android.permission.BIND_REMOTEVIEWS" />
+        <service
+            android:name=".widget.FusionListService"
+            android:exported="true"
+            android:permission="android.permission.BIND_REMOTEVIEWS" />
+
+        <!-- S5 融合挂件行点击内部路由（Android 14+ BAL 合规，立即分发至日程/待办详情浮窗） -->
+        <activity
+            android:name=".widget.WidgetItemRouterActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.NoDisplay" />
+
         <!-- S3 通讯录系统接管 · 账户认证器：由框架（system_server）绑定，故必须 exported；凭据不经过 AccountManager
              （见 CalWidgetAuthenticator）。不设 android:process，与主应用同进程共享唯一 SyncCoordinator -->
         <service

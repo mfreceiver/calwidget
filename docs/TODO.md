@@ -2,9 +2,8 @@
 
 短期逐条待办，完成后立即删除对应条目，不保留历史流水账。
 
-## 套件化演进待办（S0–S4 已完成并通过审阅与全量门禁，待推进 S5–S6，见 `REQUIREMENTS.md §9` / `DESIGN.md §13`）
+## 套件化演进待办（S0–S5 已完成并通过审阅与全量门禁，待收口 S6，见 `REQUIREMENTS.md §9` / `DESIGN.md §13`）
 
-- [ ] **S5：待办 2×2/4×2 与融合 4×2 原生挂件**（3 新 Receiver + 2 新 ListService、`getViewTypeCount()`、稳定 ID 复用、独立 `PendingIntent`、类型化路由、`SWITCHABLE` 双草稿、5 挂件统一重绘）
 - [ ] **S6：综合回归与文档收口**（全量门禁、`verify_arch_guard.py`、模拟器回归与授权后 HyperOS 通讯录专项验收）
 
 ## 其他待办

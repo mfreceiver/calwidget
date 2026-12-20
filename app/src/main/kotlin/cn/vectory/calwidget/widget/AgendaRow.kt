@@ -51,39 +51,23 @@ internal data class AgendaRow(
 internal data class AgendaSnapshotRow(val token: String, val itemId: Long, val display: AgendaRowDisplay)
 
 /** 在同一工厂生命期内保留已分配的滚动锚点，包括暂时移出窗口的 token。 */
-internal class AgendaRowIds(private val hash: (String) -> Long = ::fnv1a64) {
-    private val ids = HashMap<String, Long>()
-    private val tokens = HashMap<Long, String>()
+internal class AgendaRowIds(hash: (String) -> Long = ::fnv1a64) {
+    private val stableIds = StableRowIds(hash)
 
     fun snapshot(rows: List<AgendaRow>, variant: AgendaVariant): List<AgendaSnapshotRow> {
         val encoded = rows.map { it to DefaultOccurrenceIdCodec.encode(it.id) }
-        encoded.filter { (_, token) -> token !in ids }
+        val sortedNewTokens = encoded
             .sortedWith { a, b -> OccurrenceIdOrder.compare(a.first.id, b.first.id) }
-            .forEach { (_, token) -> ids.getOrPut(token) { allocate(token) } }
+            .map { (_, token) -> token }
+        stableIds.ensure(sortedNewTokens)
         return Collections.unmodifiableList(encoded.map { (row, token) ->
-            AgendaSnapshotRow(token, ids.getValue(token), variant.display(row))
+            AgendaSnapshotRow(token, stableIds.idFor(token), variant.display(row))
         })
     }
 
-    private fun allocate(token: String): Long {
-        var id = hash(token) and Long.MAX_VALUE
-        while (id in tokens) id = (id + 1) and Long.MAX_VALUE
-        tokens[id] = token
-        return id
-    }
-
     fun clear() {
-        ids.clear()
-        tokens.clear()
+        stableIds.clear()
     }
-}
-
-private fun fnv1a64(token: String): Long {
-    var hash = -3750763034362895579L
-    for (byte in token.toByteArray(Charsets.UTF_8)) {
-        hash = (hash xor (byte.toLong() and 0xFF)) * 1099511628211L
-    }
-    return hash
 }
 
 /** 一行的展示数据（纯 Kotlin，RemoteViews 的应用见 [AgendaListService]）。 */
