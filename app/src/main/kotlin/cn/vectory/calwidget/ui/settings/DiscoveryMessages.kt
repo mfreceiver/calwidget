@@ -1,9 +1,9 @@
 package cn.vectory.calwidget.ui.settings
 
 import cn.vectory.calwidget.core.caldav.CalendarDiscovery
-import cn.vectory.calwidget.core.caldav.DiscoveredCalendar
 import cn.vectory.calwidget.core.caldav.DiscoveryFailure
 import cn.vectory.calwidget.core.caldav.DiscoveryOutcome
+import cn.vectory.calwidget.core.caldav.DiscoveryResult
 import kotlinx.coroutines.CancellationException
 
 /**
@@ -25,9 +25,20 @@ object DiscoveryMessages {
         if (failure.unsafeRedirect) "服务器的跨源或降级重定向已被拒绝"
         else describe(failure.failure, "") + (failure.httpStatus?.takeIf { it in 100..599 }?.let { "（HTTP $it）" } ?: "")
 
+    /** 「已连接，服务器上还没有日历/清单」：鉴权与路径都正确，只是家目录里没有集合；账户可以保存。 */
+    const val CONNECTED_NO_LISTS = "连接成功，服务器上还没有日历或清单"
+
     fun describe(outcome: DiscoveryOutcome): String = when (outcome) {
         is DiscoveryOutcome.Failure -> describe(outcome)
+        is DiscoveryOutcome.Connected -> CONNECTED_NO_LISTS
         is DiscoveryOutcome.Success -> "连接成功，发现 ${outcome.result.calendars.size} 个日历"
+    }
+
+    /** 发现成功（含「已连接尚无清单」）时可供保存的发现结果；失败或尚未发现为 null。 */
+    fun resultOf(outcome: DiscoveryOutcome?): DiscoveryResult? = when (outcome) {
+        is DiscoveryOutcome.Connected -> outcome.result
+        is DiscoveryOutcome.Success -> outcome.result
+        is DiscoveryOutcome.Failure, null -> null
     }
 }
 

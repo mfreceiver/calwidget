@@ -262,7 +262,7 @@ class SystemContactsBridge(
                     ResourceSyncStatus.CLEAN -> {
                         // P1-2：同一 SQLite 事务内原子提交本地墓碑与 ACK_DELETE pending，消除崩溃窗口
                         db.transaction {
-                            val tombstone = contacts.markDeletedLocal(contact.id)
+                            val tombstone = contacts.markDeletedLocal(contact.id, source = cn.vectory.calwidget.core.storage.ContactWriteSource.SYSTEM)
                             val gen = tombstone?.let { outbox.get(contact.id)?.generation }
                             val pending = ContactPendingSystemOpRecord(
                                 contactId = contact.id,
@@ -400,6 +400,7 @@ class SystemContactsBridge(
                         targetHref = targetHref,
                         vcardData = vcard,
                         fields = row.snapshot.toContactFields(),
+                        source = cn.vectory.calwidget.core.storage.ContactWriteSource.SYSTEM,
                     )
                     val gen = outbox.get(created.id)?.generation
                     pendingOps.upsert(
@@ -515,6 +516,7 @@ class SystemContactsBridge(
                                 vcardData = outcome.mergedVcard,
                                 fields = outcome.mergedSnapshot.toContactFields(),
                                 vcardVersion = contact.vcardVersion,
+                                source = cn.vectory.calwidget.core.storage.ContactWriteSource.SYSTEM,
                             )
                             gen = outbox.get(contact.id)?.generation
                             inputJson = PreMergeContactEnvelope.capture(
@@ -625,16 +627,18 @@ class SystemContactsBridge(
             choice == ContactConflictChoice.KEEP_LOCAL && serverConflict -> contacts.resolveConflictKeepLocal(
                 contactId,
                 approvedRemoteContentFp = before.conflictRemoteVcard?.let(VcardEditor::contentFingerprint),
+                source = cn.vectory.calwidget.core.storage.ContactWriteSource.CONFLICT,
             )
             choice == ContactConflictChoice.KEEP_REMOTE && remoteAdoptable -> {
                 val remoteVcard = before.conflictRemoteVcard
                 if (before.conflictRemoteDeleted || remoteVcard == null) {
-                    contacts.resolveConflictKeepRemote(contactId)
+                    contacts.resolveConflictKeepRemote(contactId, source = cn.vectory.calwidget.core.storage.ContactWriteSource.CONFLICT)
                 } else {
                     contacts.resolveConflictKeepRemote(
                         id = contactId,
                         fields = VcardEditor.parse(remoteVcard).toContactFields(),
                         contentFp = VcardEditor.contentFingerprint(remoteVcard),
+                        source = cn.vectory.calwidget.core.storage.ContactWriteSource.CONFLICT,
                     )
                 }
             }
@@ -647,6 +651,7 @@ class SystemContactsBridge(
                     fields = VcardEditor.parse(systemVcard).toContactFields(),
                     vcardVersion = before.vcardVersion,
                     expectedVersion = before.version,
+                    source = cn.vectory.calwidget.core.storage.ContactWriteSource.CONFLICT,
                 )
             }
             else -> before

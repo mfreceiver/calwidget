@@ -175,7 +175,7 @@ fun AccountSettingsScreen(
     }
 }
 
-/** 发现结果面板：失败 → 诊断文案；成功 → 日历列表（色点、名称、只读标签）与 principal / 日历集合地址。 */
+/** 发现结果面板：失败 → 诊断文案；已连接但服务器上还没有日历或清单 → 明确提示（不是错误，可保存）；成功 → 日历列表（色点、名称、只读标签）与 principal / 日历集合地址。 */
 @Composable
 private fun DiscoveryResultPanel(state: AccountUiState) {
     when (val outcome = state.outcome) {
@@ -189,6 +189,15 @@ private fun DiscoveryResultPanel(state: AccountUiState) {
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onErrorContainer,
             )
+        }
+        is DiscoveryOutcome.Connected -> SettingsCardGroup(contentPadding = PaddingValues(16.dp)) {
+            SettingsSectionHeader(DiscoveryMessages.CONNECTED_NO_LISTS)
+            val detail = listOfNotNull(
+                outcome.result.principalUrl?.let { "用户地址：$it" },
+                outcome.result.homeSetUrl?.let { "日历集合：$it" },
+            ).joinToString("\n")
+            if (detail.isNotEmpty()) SettingsHint(detail)
+            SettingsHint("鉴权与路径都已验证，账户可以保存；服务器上出现日历或清单后在「日历管理」里重新发现即可导入")
         }
         is DiscoveryOutcome.Success -> SettingsCardGroup(contentPadding = PaddingValues(bottom = 4.dp)) {
             val calendars = outcome.result.calendars

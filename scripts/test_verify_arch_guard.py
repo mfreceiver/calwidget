@@ -1910,11 +1910,11 @@ class RealRepositoryTest(unittest.TestCase):
         counts, violations = guard.count_patterns(files)
         self.assertEqual(violations, [])
         self.assertEqual(guard.check_cancellation_guards(files), [])
-        # 16 files with 38 direct member accesses, 13 swallowed catches each behind a canonical rethrow,
+        # 16 files with 37 direct member accesses, 12 swallowed catches each behind a canonical rethrow,
         # one guarded runCatching chain — exactly what the committed baseline records.
         self.assertEqual(len(counts["app_graph"]["files"]), 16)
-        self.assertEqual(sum(counts["app_graph"]["files"].values()), 38)
-        self.assertEqual(sum(counts["ignored_catch"]["app"].values()), 13)
+        self.assertEqual(sum(counts["app_graph"]["files"].values()), 37)
+        self.assertEqual(sum(counts["ignored_catch"]["app"].values()), 12)
         self.assertEqual(counts["run_catching_cancellation_guarded"]["app"], 1)
         baseline = json.loads((REPO / guard.BASELINE_NAME).read_text(encoding="utf-8"))
         self.assertEqual(counts["app_graph"]["files"], baseline["app_graph"]["files"])

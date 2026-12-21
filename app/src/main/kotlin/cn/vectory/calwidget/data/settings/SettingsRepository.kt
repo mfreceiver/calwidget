@@ -5,15 +5,24 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import cn.vectory.calwidget.core.domain.AllDayDurationOption
 import cn.vectory.calwidget.core.domain.QuickDurationOption
 import cn.vectory.calwidget.core.model.AppSettings
+import cn.vectory.calwidget.core.model.ContactNameOrder
+import cn.vectory.calwidget.core.model.ContactSort
+import cn.vectory.calwidget.core.model.PendingTodoListCreate
+import cn.vectory.calwidget.core.sync.TodoListSettings
 import cn.vectory.calwidget.core.model.ReminderOptions
 import cn.vectory.calwidget.core.model.ReminderSpec
 import cn.vectory.calwidget.core.model.ThemeMode
+import cn.vectory.calwidget.core.model.TodoDefaultDue
+import cn.vectory.calwidget.core.model.TodoDefaultPriority
+import cn.vectory.calwidget.core.model.TodoDefaultReminder
+import cn.vectory.calwidget.core.model.TodoSortMode
 import cn.vectory.calwidget.core.model.WeekStart
 import cn.vectory.calwidget.core.sync.SyncIssue
 import cn.vectory.calwidget.core.sync.SyncIssueKind
@@ -33,19 +42,31 @@ private val Context.settingsDataStore: DataStore<Preferences> by preferencesData
  * 设置持久化（Preferences DataStore）。编解码逻辑集中在 [SettingsCodec]（纯函数，JVM 可测）。
  * 最近一次同步状态（时间、是否成功）也存放于此，供顶部同步指示器冷启动展示。
  */
-class SettingsRepository(context: Context) {
+class SettingsRepository internal constructor(private val store: DataStore<Preferences>) : TodoListSettings {
     // 只持有 applicationContext，避免 DataStore 单例持有 Activity/Service 上下文
-    private val context: Context = context.applicationContext
+    constructor(context: Context) : this(context.applicationContext.settingsDataStore)
 
-    val settings: Flow<AppSettings> = context.settingsDataStore.data.map { SettingsCodec.decode(it) }
+    val settings: Flow<AppSettings> = store.data.map { SettingsCodec.decode(it) }
 
-    suspend fun current(): AppSettings = settings.first()
+    override suspend fun current(): AppSettings = settings.first()
 
     suspend fun update(transform: (AppSettings) -> AppSettings) {
-        context.settingsDataStore.edit { prefs -> SettingsCodec.encode(prefs, transform(SettingsCodec.decode(prefs))) }
+        store.edit { prefs -> SettingsCodec.encode(prefs, transform(SettingsCodec.decode(prefs))) }
     }
 
-    val syncDiagnostics: Flow<SyncDiagnostics> = context.settingsDataStore.data.map(SettingsCodec::decodeSync)
+    /**
+     * 比对并置换待决的「新建待办清单」意图（DESIGN §14.3）：在同一次 DataStore 更新内比对完整三元组 href / name / createdAtMs，
+     * 与 [expected] 一致才写入 [next]（`null` 即清空三键）并返回 true，否则不写入任何键并返回 false。
+     * 「无意图」（三键全缺）与「损坏意图」（href 缺失但 name / createdAtMs 残留）是不同的当前值，调用方以 [expected] 区分，
+     * 损坏意图不会被当作空而覆盖。逻辑是 [SettingsCodec] 内的纯函数（JVM 可测），此处只负责包进一次原子更新。
+     */
+    override suspend fun compareAndSetPending(expected: PendingTodoListCreate?, next: PendingTodoListCreate?): Boolean {
+        var replaced = false
+        store.edit { prefs -> replaced = SettingsCodec.compareAndSetPending(prefs, expected, next) }
+        return replaced
+    }
+
+    val syncDiagnostics: Flow<SyncDiagnostics> = store.data.map(SettingsCodec::decodeSync)
 
     /**
      * 记录一轮实际执行的同步。[reset] 为 true 表示本轮执行了重置：游标已在此之前清空，之后任何一轮同步都会按需全量拉取，
@@ -53,21 +74,21 @@ class SettingsRepository(context: Context) {
      * （离线等原因被跳过的轮次不会走到这里，标记保留到联网补做。）
      */
     suspend fun recordSyncResult(atMs: Long, source: SyncSource, report: SyncReport, reset: Boolean) {
-        context.settingsDataStore.edit { prefs ->
+        store.edit { prefs ->
             SettingsCodec.encodeSync(prefs, atMs, source, report)
             if (reset) prefs.remove(SettingsCodec.KEY_RESET_PENDING)
         }
     }
 
     suspend fun beginSyncReset() {
-        context.settingsDataStore.edit { prefs ->
+        store.edit { prefs ->
             SettingsCodec.clearSync(prefs, keepSuccess = true)
             prefs[SettingsCodec.KEY_RESET_PENDING] = true
         }
     }
 
     suspend fun clearSyncDiagnostics() {
-        context.settingsDataStore.edit { SettingsCodec.clearSync(it) }
+        store.edit { SettingsCodec.clearSync(it) }
     }
 }
 
@@ -101,6 +122,18 @@ object SettingsCodec {
     private val KEY_CONTACTS_SERVER_SYNC_ENABLED = booleanPreferencesKey("contacts_server_sync_enabled")
     private val KEY_CONTACTS_SYSTEM_SYNC_ENABLED = booleanPreferencesKey("contacts_system_sync_enabled")
     private val KEY_TODOS_SERVER_SYNC_ENABLED = booleanPreferencesKey("todos_server_sync_enabled")
+    private val todoIdKey = stringPreferencesKey("default_todo_calendar_id")
+    private val expandedKey = booleanPreferencesKey("todo_completed_expanded")
+    private val hrefKey = stringPreferencesKey("pending_todo_list_create_href")
+    private val nameKey = stringPreferencesKey("pending_todo_list_create_name")
+    private val atKey = longPreferencesKey("pending_todo_list_create_created_at_ms")
+    private val generationKey = intPreferencesKey("pending_todo_list_create_account_generation")
+    private val todoDefaultDueKey = stringPreferencesKey("todo_default_due")
+    private val todoDefaultReminderKey = stringPreferencesKey("todo_default_reminder")
+    private val todoDefaultPriorityKey = stringPreferencesKey("todo_default_priority")
+    private val todoSortKey = stringPreferencesKey("todo_sort")
+    private val contactNameOrderKey = stringPreferencesKey("contact_name_order")
+    private val contactSortKey = stringPreferencesKey("contact_sort")
     val KEY_LAST_SYNC_MS = longPreferencesKey("last_sync_ms")
     val KEY_LAST_SYNC_PROBLEMS = booleanPreferencesKey("last_sync_problems")
 
@@ -199,6 +232,15 @@ object SettingsCodec {
             contactsServerSyncEnabled = contactsServerSync,
             contactsSystemSyncEnabled = contactsSystemSync,
             todosServerSyncEnabled = prefs[KEY_TODOS_SERVER_SYNC_ENABLED] ?: false,
+            defaultTodoCalendarId = prefs[todoIdKey]?.takeIf { it.isNotBlank() },
+            todoCompletedExpanded = prefs[expandedKey] ?: false,
+            pendingTodoListCreate = decodePending(prefs),
+            todoDefaultDue = TodoDefaultDue.fromStorageKey(prefs[todoDefaultDueKey]),
+            todoDefaultReminder = TodoDefaultReminder.fromStorageKey(prefs[todoDefaultReminderKey]),
+            todoDefaultPriority = TodoDefaultPriority.fromStorageKey(prefs[todoDefaultPriorityKey]),
+            todoSort = TodoSortMode.fromStorageKey(prefs[todoSortKey]),
+            contactNameOrder = ContactNameOrder.fromStorageKey(prefs[contactNameOrderKey]),
+            contactSort = ContactSort.fromStorageKey(prefs[contactSortKey]),
         )
     }
 
@@ -217,6 +259,45 @@ object SettingsCodec {
         // 联动：服务器同步关闭时系统同步无从生效，一并落盘为 false，避免日后重新开启服务器同步时悄悄恢复系统同步。
         prefs[KEY_CONTACTS_SYSTEM_SYNC_ENABLED] = settings.contactsServerSyncEnabled && settings.contactsSystemSyncEnabled
         prefs[KEY_TODOS_SERVER_SYNC_ENABLED] = settings.todosServerSyncEnabled
+        setNullable(prefs, todoIdKey, settings.defaultTodoCalendarId)
+        prefs[expandedKey] = settings.todoCompletedExpanded
+        encodePending(prefs, settings.pendingTodoListCreate)
+        prefs[todoDefaultDueKey] = settings.todoDefaultDue.storageKey
+        prefs[todoDefaultReminderKey] = settings.todoDefaultReminder.storageKey
+        prefs[todoDefaultPriorityKey] = settings.todoDefaultPriority.storageKey
+        prefs[todoSortKey] = settings.todoSort.storageKey
+        prefs[contactNameOrderKey] = settings.contactNameOrder.storageKey
+        prefs[contactSortKey] = settings.contactSort.storageKey
+    }
+
+    /**
+     * 待决创建意图的读取：href 存在 → 完整三元组（name 缺省空串、createdAtMs 缺省 0）；
+     * href 缺失但 name / createdAtMs 残留 → 损坏意图（href 为空串的非空对象，调用方只提示核对，禁止联网或另建）；
+     * 三键全缺 → null（无意图）；账户世代键缺失按 0（未记录）解码。
+     */
+    private fun decodePending(prefs: Preferences): PendingTodoListCreate? =
+        prefs[hrefKey]?.let { href ->
+            PendingTodoListCreate(href, prefs[nameKey].orEmpty(), prefs[atKey] ?: 0L, prefs[generationKey] ?: 0)
+        } ?: if (prefs[nameKey] != null || prefs[atKey] != null) PendingTodoListCreate("", "", 0L) else null
+
+    /** 待决创建意图的写入：`null` 即清空全部意图键。 */
+    private fun encodePending(prefs: androidx.datastore.preferences.core.MutablePreferences, pending: PendingTodoListCreate?) {
+        setNullable(prefs, hrefKey, pending?.href)
+        setNullable(prefs, nameKey, pending?.name)
+        if (pending == null) prefs.remove(atKey) else prefs[atKey] = pending.createdAtMs
+        if (pending == null || pending.accountGeneration == 0) prefs.remove(generationKey) else prefs[generationKey] = pending.accountGeneration
+    }
+
+    /**
+     * 比对并置换待决创建意图（CAS，DESIGN §14.3「回读注册后比对原意图再清空」）：
+     * 仅当当前存储的完整三元组与 [expected] 一致时写入 [next]（`null` 即清空三键）并返回 true；不一致时不触碰任何键并返回 false。
+     * 只读写三个意图键，不重编码其他设置；[SettingsRepository.compareAndSetPending] 把它放进同一次 DataStore 更新内调用。
+     */
+    fun compareAndSetPending(prefs: androidx.datastore.preferences.core.MutablePreferences,
+                             expected: PendingTodoListCreate?, next: PendingTodoListCreate?): Boolean {
+        if (decodePending(prefs) != expected) return false
+        encodePending(prefs, next)
+        return true
     }
 
     /** 定时提醒：`none` / `on_time` / `minutes:N`。 */

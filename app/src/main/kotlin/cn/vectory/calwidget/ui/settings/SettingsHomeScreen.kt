@@ -4,6 +4,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CalendarMonth
+import androidx.compose.material.icons.filled.CheckBox
+import androidx.compose.material.icons.filled.Contacts
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Sync
@@ -19,7 +21,12 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.hilt.navigation.compose.hiltViewModel
 import cn.vectory.calwidget.ui.common.HyperOsPermissionCard
 
-/** 设置首页：同步与日历、体验与偏好、提醒保障。 */
+/**
+ * 设置首页（REQUIREMENTS §7 三组）：
+ * - 「账户与同步」：账户、同步；
+ * - 「分类设置」：日历管理、待办、通讯录；
+ * - 「体验与偏好」：日程新建默认值、视图与外观。
+ */
 @Composable
 fun SettingsHomeScreen(
     onBack: () -> Unit,
@@ -29,6 +36,8 @@ fun SettingsHomeScreen(
     onOpenView: () -> Unit,
     onOpenSync: () -> Unit,
     modifier: Modifier = Modifier,
+    onOpenTodos: () -> Unit = {},
+    onOpenContacts: () -> Unit = {},
     viewModel: SettingsHomeViewModel = hiltViewModel(),
 ) {
     val state by viewModel.ui.collectAsStateWithLifecycle()
@@ -36,19 +45,12 @@ fun SettingsHomeScreen(
 
     SettingsScaffold(title = "设置", onBack = onBack, modifier = modifier) {
         SettingsCardGroup {
-            SettingsSectionHeader("同步与日历")
+            SettingsSectionHeader("账户与同步")
             SettingsNavRow(
                 icon = Icons.Filled.Person,
                 title = "账户",
                 supporting = state.accountSummary,
                 onClick = onOpenAccount,
-            )
-            SettingsDivider(Modifier.padding(start = 52.dp))
-            SettingsNavRow(
-                icon = Icons.Filled.CalendarMonth,
-                title = "日历管理",
-                supporting = state.calendarSummary,
-                onClick = onOpenCalendars,
             )
             SettingsDivider(Modifier.padding(start = 52.dp))
             SettingsNavRow(
@@ -60,10 +62,33 @@ fun SettingsHomeScreen(
             )
         }
         SettingsCardGroup {
+            SettingsSectionHeader("分类设置")
+            SettingsNavRow(
+                icon = Icons.Filled.CalendarMonth,
+                title = "日历管理",
+                supporting = state.calendarSummary,
+                onClick = onOpenCalendars,
+            )
+            SettingsDivider(Modifier.padding(start = 52.dp))
+            SettingsNavRow(
+                icon = Icons.Filled.CheckBox,
+                title = "待办",
+                supporting = "待办清单、默认值与提醒",
+                onClick = onOpenTodos,
+            )
+            SettingsDivider(Modifier.padding(start = 52.dp))
+            SettingsNavRow(
+                icon = Icons.Filled.Contacts,
+                title = "通讯录",
+                supporting = "姓名显示、排序方式与地址簿显隐",
+                onClick = onOpenContacts,
+            )
+        }
+        SettingsCardGroup {
             SettingsSectionHeader("体验与偏好")
             SettingsNavRow(
                 icon = Icons.Filled.Tune,
-                title = "新建默认值",
+                title = "日程新建默认值",
                 supporting = "默认日历、持续时间与提醒",
                 onClick = onOpenDefaults,
             )
@@ -76,7 +101,7 @@ fun SettingsHomeScreen(
             )
         }
         Column {
-            SettingsSectionHeader("提醒保障")
+            SettingsSectionHeader("提醒与延迟优化")
             HyperOsPermissionCard(Modifier.padding(horizontal = 16.dp))
         }
     }

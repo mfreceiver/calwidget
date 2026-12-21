@@ -123,6 +123,7 @@ class TodoSyncEngineTest {
                 sortOrder = 0,
                 updatedAtMs = 1L,
                 declaredComponents = Calendar.DeclaredComponents.BOTH,
+                todoCompat = cn.vectory.calwidget.core.model.TodoCompat.ON,
                 eventsEnabled = true,
                 todosEnabled = true,
                 eventsInitialized = false,
@@ -168,6 +169,38 @@ class TodoSyncEngineTest {
             contentFp = todoEditor.representationFingerprint(ics).orEmpty(),
             fields = todoEditor.index(ics, uid, zone).toTodoFields(),
         ).todo
+
+    @Test
+    fun frozenCalendarBlocksTodoPushUntilRediscovered() = runBlocking {
+        // 删除屏障（docs/DESIGN.md §14.5）：清单处于 remote_missing 冻结时，待办 outbox 条目不推送、不消耗、不改退避。
+        val master = seedCleanTodo()
+        todos.updateLocal(master.id, master.icalendarData, todoEditor.index(master.icalendarData, "rec-1", zone).toTodoFields().copy(summary = "冻结期间的本地编辑"))
+        assertEquals(1, todoOutbox.listAll().size)
+        assertTrue(requireNotNull(calendars.markRemoteMissing(cal.id, true)).remoteMissing)
+
+        var puts = 0
+        handler = { req ->
+            if (req.method == "PUT") puts++
+            MockResponse().setResponseCode(204).addHeader("ETag", "\"e2\"")
+        }
+
+        val frozen = todoSync.pushPending(zone)
+
+        assertEquals(0, puts)
+        assertEquals(0, frozen.pushed)
+        val pending = todoOutbox.listAll()
+        assertEquals(1, pending.size)
+        assertEquals(0, pending.single().attemptCount)
+
+        // 解冻（用户确认身份后）：条目原样恢复推送。
+        db.transaction { tx ->
+            assertTrue(calendars.clearRemoteMissingVerified(tx, cal.id, Account.SINGLE_ACCOUNT_ID, cal.remoteUrl, cal.displayName))
+        }
+        val thawed = todoSync.pushPending(zone)
+        assertEquals(1, puts)
+        assertEquals(1, thawed.pushed)
+        assertTrue(todoOutbox.listAll().isEmpty())
+    }
 
     @Test
     fun recurringCount3CreatesArchiveFreezesVersionAndConvergesToDone() = runBlocking {

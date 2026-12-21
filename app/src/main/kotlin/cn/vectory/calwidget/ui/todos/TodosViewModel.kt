@@ -1,10 +1,17 @@
 package cn.vectory.calwidget.ui.todos
 
+import cn.vectory.calwidget.ui.common.mapFailure
+
 import android.util.Log
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import cn.vectory.calwidget.core.ical.VTodoEditor
+import cn.vectory.calwidget.core.model.AppSettings
 import cn.vectory.calwidget.core.model.Calendar
+import cn.vectory.calwidget.core.model.TodoListPolicy
+import cn.vectory.calwidget.core.model.TodoSortMode
+import cn.vectory.calwidget.core.storage.AccountRepository
 import cn.vectory.calwidget.core.storage.CalendarRepository
 import cn.vectory.calwidget.core.storage.SqlDatabase
 import cn.vectory.calwidget.core.storage.TodoOutboxRepository
@@ -17,6 +24,7 @@ import cn.vectory.calwidget.core.sync.SyncRunState
 import cn.vectory.calwidget.core.sync.VTodoRecurrenceAdvancer
 import cn.vectory.calwidget.core.sync.toTodoFields
 import cn.vectory.calwidget.data.settings.SettingsRepository
+import cn.vectory.calwidget.data.settings.visibleTodoCalendars
 import cn.vectory.calwidget.di.SuiteMutationDispatcher
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
@@ -46,6 +54,9 @@ data class TodosUiState(
     val message: String? = null,
     val nowMs: Long = System.currentTimeMillis(),
     val zone: ZoneId = ZoneId.systemDefault(),
+    val canCreateTodo: Boolean = false,
+    val sort: TodoSortMode = TodoSortMode.DUE,
+    val expansionInitialized: Boolean = false,
 ) {
     /** 当前正在查看详情的待办条目（自动反映最新列表数据）。 */
     val selectedItem: TodoTreeItem?
@@ -87,6 +98,8 @@ data class TodosUiState(
 @HiltViewModel
 class TodosViewModel @Inject constructor(
     private val db: SqlDatabase,
+    private val accountRepository: AccountRepository,
+    private val savedStateHandle: SavedStateHandle,
     @Suppress("unused") private val settingsRepository: SettingsRepository,
     private val syncCoordinator: SyncCoordinator,
     private val mutationDispatcher: SuiteMutationDispatcher,
@@ -111,6 +124,11 @@ class TodosViewModel @Inject constructor(
     @Volatile
     private var lastActiveRecurrenceIds: Set<String> = emptySet()
 
+    @Volatile
+    private var latestSettings: AppSettings = AppSettings.DEFAULT
+
+    private var refreshSequence = 0
+
     init {
         viewModelScope.launch {
             syncCoordinator.state.collect { runState ->
@@ -122,45 +140,103 @@ class TodosViewModel @Inject constructor(
                 }
             }
         }
+        viewModelScope.launch {
+            settingsRepository.settings.collect { settings ->
+                latestSettings = settings
+                val restoredExpanded = savedStateHandle.get<Boolean>(KEY_COMPLETED_EXPANDED)
+                val alreadyInitialized = _state.value.expansionInitialized || restoredExpanded != null
+                _state.update { current ->
+                    val expanded = if (current.expansionInitialized) {
+                        current.completedExpanded
+                    } else if (restoredExpanded != null) {
+                        restoredExpanded
+                    } else {
+                        settings.todoCompletedExpanded
+                    }
+                    val sortChanged = current.sort != settings.todoSort
+                    val nextProjection = if (sortChanged) {
+                        buildTodoListProjection(
+                            todos = lastRawTodos,
+                            calendars = lastCalendars,
+                            collapsedIds = current.collapsedIds,
+                            activeRecurrenceMasterIds = lastActiveRecurrenceIds,
+                            nowMs = current.nowMs,
+                            zone = current.zone,
+                            sort = settings.todoSort,
+                        )
+                    } else {
+                        current.projection
+                    }
+                    current.copy(
+                        completedExpanded = expanded,
+                        expansionInitialized = true,
+                        sort = settings.todoSort,
+                        projection = nextProjection,
+                    )
+                }
+                if (!alreadyInitialized) {
+                    savedStateHandle[KEY_COMPLETED_EXPANDED] = _state.value.completedExpanded
+                    savedStateHandle[KEY_EXPANSION_INITIALIZED] = true
+                }
+            }
+        }
         refresh()
     }
 
     /** 重新从本地 SQLite 加载可见待办清单与全部待办记录。 */
     fun refresh() {
+        val sequence = ++refreshSequence
         viewModelScope.launch {
             val nowMs = System.currentTimeMillis()
             val zone = ZoneId.systemDefault()
             val loaded = withContext(Dispatchers.IO) {
+                val settings = try { settingsRepository.current() } catch (failure: Exception) { mapFailure(failure) { latestSettings } }
+                val account = accountRepository.get()
                 val allCalendars = calendars.list()
-                val visibleTodoCals = allCalendars.filter { it.isVisible && it.todosEnabled }
+                val visibleTodoCals = visibleTodoCalendars(account?.id, allCalendars)
                 val rawTodos = visibleTodoCals.flatMap { todos.listByCalendar(it.id, includeDeleted = false) }
                 val activeOpMasterIds = recurrenceOps.listActive().mapTo(HashSet()) { it.masterTodoId }
-                Triple(allCalendars, rawTodos, activeOpMasterIds)
+                val canCreate = TodoListPolicy.candidates(settings, account?.id.orEmpty(), allCalendars).isNotEmpty()
+                LoadedTodos(settings, allCalendars, visibleTodoCals.isNotEmpty(), rawTodos, activeOpMasterIds, canCreate)
             }
-            val (allCalendars, rawTodos, activeOpMasterIds) = loaded
-            lastCalendars = allCalendars
-            lastRawTodos = rawTodos
-            lastActiveRecurrenceIds = activeOpMasterIds
+            if (sequence != refreshSequence) return@launch
+            latestSettings = loaded.settings
+            lastCalendars = loaded.allCalendars
+            lastRawTodos = loaded.rawTodos
+            lastActiveRecurrenceIds = loaded.activeOpMasterIds
             _state.update { current ->
+                val sort = loaded.settings.todoSort
                 val projection = buildTodoListProjection(
-                    todos = rawTodos,
-                    calendars = allCalendars,
+                    todos = loaded.rawTodos,
+                    calendars = loaded.allCalendars,
                     collapsedIds = current.collapsedIds,
-                    activeRecurrenceMasterIds = activeOpMasterIds,
+                    activeRecurrenceMasterIds = loaded.activeOpMasterIds,
                     nowMs = nowMs,
                     zone = zone,
+                    sort = sort,
                 )
                 current.copy(
                     loading = false,
                     projection = projection,
-                    allCalendars = allCalendars,
-                    hasVisibleTodoList = allCalendars.any { it.isVisible && it.todosEnabled },
+                    allCalendars = loaded.allCalendars,
+                    hasVisibleTodoList = loaded.hasVisibleTodoList,
+                    canCreateTodo = loaded.canCreateTodo,
+                    sort = sort,
                     nowMs = nowMs,
                     zone = zone,
                 )
             }
         }
     }
+
+    private data class LoadedTodos(
+        val settings: AppSettings,
+        val allCalendars: List<Calendar>,
+        val hasVisibleTodoList: Boolean,
+        val rawTodos: List<TodoRecord>,
+        val activeOpMasterIds: Set<String>,
+        val canCreateTodo: Boolean,
+    )
 
     /** 切换父任务的折叠/展开状态。 */
     fun toggleCollapse(todoId: String) {
@@ -179,14 +255,18 @@ class TodosViewModel @Inject constructor(
                     activeRecurrenceMasterIds = lastActiveRecurrenceIds,
                     nowMs = current.nowMs,
                     zone = current.zone,
+                    sort = current.sort,
                 ),
             )
         }
     }
 
-    /** 切换底部「已完成」折叠区。 */
+    /** 切换底部「已完成」折叠区；本导航项内记住用户选择。 */
     fun toggleCompletedExpanded() {
-        _state.update { it.copy(completedExpanded = !it.completedExpanded) }
+        val next = !_state.value.completedExpanded
+        savedStateHandle[KEY_COMPLETED_EXPANDED] = next
+        savedStateHandle[KEY_EXPANSION_INITIALIZED] = true
+        _state.update { it.copy(completedExpanded = next, expansionInitialized = true) }
     }
 
     /** 切换主分组（逾期/今日/未来到期/无截止日期）折叠状态。 */
@@ -331,5 +411,7 @@ class TodosViewModel @Inject constructor(
 
     private companion object {
         const val TAG = "CalWidgetTodos"
+        const val KEY_COMPLETED_EXPANDED = "todos_completed_expanded"
+        const val KEY_EXPANSION_INITIALIZED = "todos_expansion_initialized"
     }
 }

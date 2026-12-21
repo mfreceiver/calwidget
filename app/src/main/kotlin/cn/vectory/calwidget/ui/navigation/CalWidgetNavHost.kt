@@ -55,9 +55,12 @@ import cn.vectory.calwidget.ui.quickcreate.QuickCreateHost
 import cn.vectory.calwidget.ui.quickcreate.QuickCreateRequest
 import cn.vectory.calwidget.ui.settings.AccountSettingsScreen
 import cn.vectory.calwidget.ui.settings.CalendarManagementScreen
+import cn.vectory.calwidget.ui.settings.ContactSettingsScreen
 import cn.vectory.calwidget.ui.settings.DefaultsSettingsScreen
 import cn.vectory.calwidget.ui.settings.SettingsHomeScreen
 import cn.vectory.calwidget.ui.settings.SyncSettingsScreen
+import cn.vectory.calwidget.ui.settings.TodoListsScreen
+import cn.vectory.calwidget.ui.settings.TodoSettingsScreen
 import cn.vectory.calwidget.ui.settings.ViewSettingsScreen
 import cn.vectory.calwidget.ui.todos.TodoEditorScreen
 import cn.vectory.calwidget.ui.todos.TodosScreen
@@ -174,6 +177,8 @@ fun CalWidgetNavHost(navController: NavHostController, modifier: Modifier = Modi
                 onOpenSettings = { navController.navigate(Routes.SETTINGS) },
                 onOpenEditor = { todoId -> navController.navigate(Routes.todoEditor(todoId)) },
                 onCreateTodo = { navController.navigate(Routes.todoEditor(null)) },
+                onOpenTodoLists = { navController.openSettings(Routes.SETTINGS_TODO_LISTS) },
+                onOpenTodoSync = { navController.openSettings(Routes.settingsSync(Routes.FOCUS_TODOS), syncFocus = Routes.FOCUS_TODOS) },
             )
         }
 
@@ -187,6 +192,8 @@ fun CalWidgetNavHost(navController: NavHostController, modifier: Modifier = Modi
                 todoId = todoId,
                 onSaved = { navController.popBackStack() },
                 onCancelled = { navController.popBackStack() },
+                onOpenTodoLists = { navController.openSettings(Routes.SETTINGS_TODO_LISTS) },
+                onOpenTodoSync = { navController.openSettings(Routes.settingsSync(Routes.FOCUS_TODOS), syncFocus = Routes.FOCUS_TODOS) },
             )
         }
 
@@ -273,10 +280,12 @@ fun CalWidgetNavHost(navController: NavHostController, modifier: Modifier = Modi
             SettingsHomeScreen(
                 onBack = { navController.popBackStack() },
                 onOpenAccount = { navController.navigate(Routes.SETTINGS_ACCOUNT) },
-                onOpenCalendars = { navController.navigate(Routes.SETTINGS_CALENDARS) },
+                onOpenCalendars = { navController.openSettings(Routes.SETTINGS_CALENDARS) },
                 onOpenDefaults = { navController.navigate(Routes.SETTINGS_DEFAULTS) },
                 onOpenView = { navController.navigate(Routes.SETTINGS_VIEW) },
-                onOpenSync = { navController.navigate(Routes.SETTINGS_SYNC) },
+                onOpenSync = { navController.openSettings(Routes.SETTINGS_SYNC) },
+                onOpenTodos = { navController.openSettings(Routes.SETTINGS_TODOS) },
+                onOpenContacts = { navController.navigate(Routes.SETTINGS_CONTACTS) },
             )
         }
 
@@ -291,6 +300,25 @@ fun CalWidgetNavHost(navController: NavHostController, modifier: Modifier = Modi
             CalendarManagementScreen(
                 onBack = { navController.popBackStack() },
                 onOpenAccount = { navController.navigate(Routes.SETTINGS_ACCOUNT) },
+                onOpenTodoLists = { navController.openSettings(Routes.SETTINGS_TODO_LISTS) },
+            )
+        }
+
+        composable(
+            Routes.SETTINGS_CALENDARS_PATTERN,
+            arguments = listOf(navArgument(Routes.ARG_CALENDAR_ID) {
+                type = NavType.StringType
+                nullable = true
+                defaultValue = null
+            }),
+            enterTransition = SlideIn, exitTransition = SlideOut,
+            popEnterTransition = PopSlideIn, popExitTransition = PopSlideOut,
+        ) { entry ->
+            CalendarManagementScreen(
+                onBack = { navController.popBackStack() },
+                onOpenAccount = { navController.navigate(Routes.SETTINGS_ACCOUNT) },
+                focusCalendarId = entry.optionalString(Routes.ARG_CALENDAR_ID),
+                onOpenTodoLists = { navController.openSettings(Routes.SETTINGS_TODO_LISTS) },
             )
         }
 
@@ -303,15 +331,75 @@ fun CalWidgetNavHost(navController: NavHostController, modifier: Modifier = Modi
         }
 
         composable(Routes.SETTINGS_SYNC, enterTransition = SlideIn, exitTransition = SlideOut, popEnterTransition = PopSlideIn, popExitTransition = PopSlideOut) {
-            SyncSettingsScreen(
+            RoutedSyncSettings(navController)
+        }
+
+        // 契约 §6：带定位参数的同步页（`settings/sync?focus=…`），参数可空，未知值由页面忽略。
+        composable(
+            Routes.SETTINGS_SYNC_PATTERN,
+            arguments = listOf(navArgument(Routes.ARG_SYNC_FOCUS) { type = NavType.StringType; nullable = true; defaultValue = null }),
+            enterTransition = SlideIn,
+            exitTransition = SlideOut,
+            popEnterTransition = PopSlideIn,
+            popExitTransition = PopSlideOut,
+        ) { entry ->
+            RoutedSyncSettings(navController, focus = entry.optionalString(Routes.ARG_SYNC_FOCUS))
+        }
+
+        composable(Routes.SETTINGS_TODOS, enterTransition = SlideIn, exitTransition = SlideOut, popEnterTransition = PopSlideIn, popExitTransition = PopSlideOut) {
+            TodoSettingsScreen(
                 onBack = { navController.popBackStack() },
-                onOpenConflicts = { eventId -> navController.navigate(Routes.recovery(eventId)) },
-                onOpenAccount = { navController.navigate(Routes.SETTINGS_ACCOUNT) },
-                onOpenTodos = { navController.navigateToTopLevel(Routes.TODOS) },
-                onOpenContacts = { navController.navigateToTopLevel(Routes.CONTACTS) },
+                onOpenLists = { navController.openSettings(Routes.SETTINGS_TODO_LISTS) },
+                onOpenSync = { navController.openSettings(Routes.settingsSync(Routes.FOCUS_TODOS), syncFocus = Routes.FOCUS_TODOS) },
+            )
+        }
+
+        composable(Routes.SETTINGS_TODO_LISTS, enterTransition = SlideIn, exitTransition = SlideOut, popEnterTransition = PopSlideIn, popExitTransition = PopSlideOut) {
+            TodoListsScreen(
+                onBack = { navController.popBackStack() },
+                onOpenSync = { navController.openSettings(Routes.settingsSync(Routes.FOCUS_TODOS), syncFocus = Routes.FOCUS_TODOS) },
+                onOpenCalendar = { id -> navController.openCalendar(id) },
+            )
+        }
+
+        composable(Routes.SETTINGS_CONTACTS, enterTransition = SlideIn, exitTransition = SlideOut, popEnterTransition = PopSlideIn, popExitTransition = PopSlideOut) {
+            ContactSettingsScreen(
+                onBack = { navController.popBackStack() },
+                onOpenSync = { focus -> navController.navigate(Routes.settingsSync(focus)) },
             )
         }
     }
+}
+
+@Composable
+private fun RoutedSyncSettings(navController: NavHostController, focus: String? = null) {
+    SyncSettingsScreen(
+        onBack = { navController.popBackStack() },
+        onOpenConflicts = { eventId -> navController.navigate(Routes.recovery(eventId)) },
+        onOpenAccount = { navController.navigate(Routes.SETTINGS_ACCOUNT) },
+        onOpenTodos = { navController.navigateToTopLevel(Routes.TODOS) },
+        onOpenContacts = { navController.navigateToTopLevel(Routes.CONTACTS) },
+        focus = focus,
+        onOpenTodoSettings = { navController.openSettings(Routes.SETTINGS_TODOS) },
+    )
+}
+
+/** 站内跳转：若上一项正是目标且定位一致则返回，避免来回堆叠；否则 launchSingleTop。 */
+private fun NavHostController.openSettings(route: String, syncFocus: String? = null) {
+    val prev = previousBackStackEntry
+    val same = prev != null && (
+        prev.destination.route == route ||
+            (syncFocus != null && prev.destination.route == Routes.SETTINGS_SYNC_PATTERN &&
+                prev.arguments?.getString(Routes.ARG_SYNC_FOCUS) == syncFocus)
+        )
+    if (same) popBackStack() else navigate(route) { launchSingleTop = true }
+}
+
+private fun NavHostController.openCalendar(id: String) {
+    val prev = previousBackStackEntry
+    val same = prev != null && prev.destination.route == Routes.SETTINGS_CALENDARS_PATTERN &&
+        prev.arguments?.getString(Routes.ARG_CALENDAR_ID) == id
+    if (same) popBackStack() else navigate(Routes.settingsCalendars(id)) { launchSingleTop = true }
 }
 
 private fun NavHostController.openEditor(id: String, occurrence: OccurrenceId?) {

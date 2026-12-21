@@ -49,6 +49,9 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Button
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TimePicker
@@ -57,6 +60,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -74,10 +78,15 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.material3.Surface
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import cn.vectory.calwidget.ui.common.CalendarColors
 import cn.vectory.calwidget.ui.common.EventText
 import cn.vectory.calwidget.ui.theme.CalInsetDivider
+import cn.vectory.calwidget.ui.settings.NoTodoListEmptyState
+import cn.vectory.calwidget.ui.settings.TodoTargetWarning
 import cn.vectory.calwidget.ui.theme.CalSectionCard
 import java.time.DayOfWeek
 import java.time.Instant
@@ -101,17 +110,33 @@ fun TodoEditorScreen(
     onSaved: () -> Unit,
     onCancelled: () -> Unit,
     modifier: Modifier = Modifier,
+    onOpenTodoLists: () -> Unit = {},
+    onOpenTodoSync: () -> Unit = {},
 ) {
     val vm: TodoEditorViewModel = hiltViewModel()
     val state by vm.state.collectAsStateWithLifecycle()
+    val snackbarHostState = remember { SnackbarHostState() }
+    val lifecycleOwner = LocalLifecycleOwner.current
     var datePickerFor by remember { mutableStateOf<String?>(null) }
     var showTimePicker by remember { mutableStateOf(false) }
 
     LaunchedEffect(todoId) {
         vm.initialize(todoId)
     }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) vm.refreshTargets()
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     LaunchedEffect(state.saved) {
         if (state.saved) onSaved()
+    }
+    LaunchedEffect(state.fallbackMessage) {
+        val msg = state.fallbackMessage ?: return@LaunchedEffect
+        vm.consumeFallback()
+        snackbarHostState.showSnackbar(msg)
     }
 
     datePickerFor?.let { target ->
@@ -177,6 +202,7 @@ fun TodoEditorScreen(
 
     Scaffold(
         modifier = modifier,
+        snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(
                 title = { Text(if (state.isNew) "新建待办" else "编辑待办") },
@@ -243,6 +269,33 @@ fun TodoEditorScreen(
                     )
                 }
             }
+            !state.initialized && state.error != null -> {
+                Box(
+                    Modifier.fillMaxSize().padding(innerPadding).padding(24.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Text(
+                            state.error.orEmpty(),
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                        Button(onClick = { vm.initialize(todoId) }) {
+                            Text("重试")
+                        }
+                    }
+                }
+            }
+            state.isNew && state.calendars.isEmpty() -> {
+                NoTodoListEmptyState(
+                    onOpenTodoLists = onOpenTodoLists,
+                    onOpenTodoSync = onOpenTodoSync,
+                    modifier = Modifier.fillMaxSize().padding(innerPadding).padding(24.dp),
+                )
+            }
             else -> {
                 Column(
                     modifier = Modifier
@@ -277,6 +330,14 @@ fun TodoEditorScreen(
                                 modifier = Modifier.fillMaxWidth(),
                             )
                         }
+                    }
+
+                    if (!state.targetValid) {
+                        TodoTargetWarning(
+                            message = "所选清单已不可用，请重新选择",
+                            onOpenTodoLists = onOpenTodoLists,
+                            onOpenTodoSync = onOpenTodoSync,
+                        )
                     }
 
                     // 所属待办清单与父任务关联

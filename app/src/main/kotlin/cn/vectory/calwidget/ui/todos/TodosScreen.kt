@@ -69,6 +69,8 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import cn.vectory.calwidget.core.storage.ResourceSyncStatus
 import cn.vectory.calwidget.ui.common.CalendarColors
+import cn.vectory.calwidget.ui.settings.NoTodoListEmptyState
+import cn.vectory.calwidget.ui.settings.TodoTargetWarning
 import cn.vectory.calwidget.ui.theme.CalInsetDivider
 import cn.vectory.calwidget.ui.theme.CalSectionCard
 
@@ -86,6 +88,8 @@ fun TodosScreen(
     onOpenEditor: (todoId: String) -> Unit,
     onCreateTodo: () -> Unit,
     modifier: Modifier = Modifier,
+    onOpenTodoLists: () -> Unit = {},
+    onOpenTodoSync: () -> Unit = {},
 ) {
     val vm: TodosViewModel = hiltViewModel()
     val state by vm.state.collectAsStateWithLifecycle()
@@ -149,7 +153,7 @@ fun TodosScreen(
             )
         },
         floatingActionButton = {
-            if (state.hasVisibleTodoList) {
+            if (state.canCreateTodo) {
                 FloatingActionButton(
                     onClick = onCreateTodo,
                     modifier = Modifier.semantics { contentDescription = "新建待办" },
@@ -168,9 +172,11 @@ fun TodosScreen(
                     CircularProgressIndicator()
                 }
             }
-            !state.hasVisibleTodoList -> {
+            !state.hasVisibleTodoList ||
+                (!state.canCreateTodo && state.projection.sections.isEmpty() && state.projection.completed.isEmpty()) -> {
                 NoTodoListEmptyState(
-                    onOpenSettings = onOpenSettings,
+                    onOpenTodoLists = onOpenTodoLists,
+                    onOpenTodoSync = onOpenTodoSync,
                     modifier = Modifier.fillMaxSize().padding(innerPadding).padding(24.dp),
                 )
             }
@@ -185,6 +191,15 @@ fun TodosScreen(
                     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
+                    if (!state.canCreateTodo) {
+                        item(key = "todo_target_warning") {
+                            TodoTargetWarning(
+                                message = "当前没有可新建待办的清单，请检查清单管理或同步设置。",
+                                onOpenTodoLists = onOpenTodoLists,
+                                onOpenTodoSync = onOpenTodoSync,
+                            )
+                        }
+                    }
                     for (section in state.projection.sections) {
                         val groupCollapsed = section.group in state.collapsedGroups
                         item(key = "header_${section.group.name}") {
@@ -543,37 +558,6 @@ private fun MiniBadge(text: String, container: Color, content: Color) {
             color = content,
             modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
         )
-    }
-}
-
-@Composable
-private fun NoTodoListEmptyState(
-    onOpenSettings: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Column(
-        modifier = modifier,
-        verticalArrangement = Arrangement.Center,
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Icon(
-            Icons.Outlined.TaskAlt,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.size(48.dp),
-        )
-        Spacer(Modifier.height(12.dp))
-        Text("尚未开启待办清单", style = MaterialTheme.typography.titleMedium)
-        Spacer(Modifier.height(6.dp))
-        Text(
-            "请前往设置开启待办同步，或启用至少一个可见的待办清单集合。",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Spacer(Modifier.height(16.dp))
-        Button(onClick = onOpenSettings) {
-            Text("前往设置")
-        }
     }
 }
 

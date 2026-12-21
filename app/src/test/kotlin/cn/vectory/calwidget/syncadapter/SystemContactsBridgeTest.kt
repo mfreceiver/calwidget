@@ -191,6 +191,19 @@ class SystemContactsBridgeTest {
     }
 
     @Test
+    fun hiddenAddressBookStillIntakesSystemEdits() {
+        val base = vcard("hidden", "原姓名")
+        val snapshot = ContactThreeWayMerger.snapshotFromVcard(base)!!
+        val contact = (contacts.upsertFromRemote(ab.id, "hidden", "/dav/contacts/hidden.vcf", "e1", base, VcardEditor.contentFingerprint(base)) as cn.vectory.calwidget.core.storage.ContactUpsertResult.Inserted).contact
+        links.upsert(SystemContactLinkRecord(contact.id, 1, 10L, "hidden", 1, snapshot.toJson(), base, "e1", 1L))
+        store.rows[10L] = SystemRawContact(10L, "hidden", version = 2, dirty = true, deleted = false, snapshot = snapshot.copy(displayName = "新姓名"))
+        addressBooks.updateVisibility(ab.id, false)
+        val report = bridge.recoverAndIntake(accountType, accountName)
+        assertEquals(1, report.intakedUpdated)
+        assertNotNull(outbox.get(contact.id))
+    }
+
+    @Test
     fun systemDeletePhoneAAndRemoteAddPhoneCMergesCleanlyAndPromotesBaseline() {
         val baseV = vcard("u1", "张三", phones = listOf("111"))
         val remoteV = vcard("u1", "张三", phones = listOf("111", "333"))

@@ -16,3 +16,9 @@
 - [ ] **测试覆盖补强：9j-附请求序列固化与 9n 3595「DELETE 412 后重读 503」独立对照（Round 30 终审延后 P3）**
   - **风险**：不影响生产代码正确性；当前 412 复查窗口已由 `secondPreconditionFailureNeverSendsAThirdDelete` 与 `changedTargetDuring412RecheckIsSavedWithTargetProvenance` 覆盖，9n 3595 覆盖预检期 503 窗口。
   - **触发条件**：下次维护 `WorkCalendarFidelityTest` 时一并补齐独立对照用例。
+
+## 分类设置与独立待办清单（第二期）
+
+- [ ] 用 `todo_list_ops` 实现清单操作两阶段崩溃恢复与幂等清理。
+- [ ] 补齐远端移除后的重新核对、移除本地副本与重新出现解冻流程，并实现成员盘点比对。
+- [ ] 评估把通用 `PUT` / 资源 `DELETE` 接入集合单发守卫（1.1.0 第一期按契约仅覆盖 `MKCALENDAR` / 扩展 `MKCOL` / `PROPPATCH` / 集合 `DELETE`；两者以 href 为键幂等，307/308 后的通用跟随重发属既有路径）。

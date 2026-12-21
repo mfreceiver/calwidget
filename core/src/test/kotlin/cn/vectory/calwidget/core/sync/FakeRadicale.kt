@@ -35,6 +35,11 @@ class FakeRadicale {
         val color: String? = null,
         /** `supported-calendar-component-set` 里宣告的组件（如 `listOf("VTODO")`）；为空则不宣告该属性。 */
         val components: List<String> = emptyList(),
+        /**
+         * 为 true 时把 `supported-calendar-component-set` 放在单独的 404 propstat 里（服务器明确表示不支持该属性，
+         * 即协议允许全部组件 → ABSENT 证据）；与 [components] 为空（完全省略属性 → UNKNOWN）区分。
+         */
+        val componentSetAbsent: Boolean = false,
     ) {
         /** href（以 `/` 开头的绝对路径）→ 资源。 */
         val resources = linkedMapOf<String, Resource>()
@@ -98,9 +103,10 @@ class FakeRadicale {
         writable: Boolean = true,
         color: String? = null,
         components: List<String> = emptyList(),
+        componentSetAbsent: Boolean = false,
     ): FakeCalendar {
         require(path.startsWith("/") && path.endsWith("/")) { "calendar path must be like /user/work/" }
-        return FakeCalendar(path, displayName, writable, color, components).also { calendars[path] = it }
+        return FakeCalendar(path, displayName, writable, color, components, componentSetAbsent).also { calendars[path] = it }
     }
 
     /** 直接写入远端资源（模拟其他客户端的修改），name 形如 `abc.ics`。 */
@@ -285,7 +291,7 @@ class FakeRadicale {
             if (full) {
                 if (!omitPrivileges) append("<d:current-user-privilege-set>$privileges</d:current-user-privilege-set>")
                 cal.color?.let { append("<c:calendar-color>$it</c:calendar-color>") }
-                if (cal.components.isNotEmpty()) {
+                if (cal.components.isNotEmpty() && !cal.componentSetAbsent) {
                     append("<c:supported-calendar-component-set>")
                     cal.components.forEach { append("<c:comp name=\"$it\"/>") }
                     append("</c:supported-calendar-component-set>")
@@ -294,7 +300,14 @@ class FakeRadicale {
             append("<cs:getctag>${ctag(cal)}</cs:getctag>")
             if (advertiseSyncToken) append("<d:sync-token>${counter.get()}</d:sync-token>")
         }
-        return response(cal.path, props)
+        return if (cal.componentSetAbsent && full) {
+            "<d:response><d:href>${cal.path}</d:href>" +
+                "<d:propstat><d:prop>$props</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>" +
+                "<d:propstat><d:prop><c:supported-calendar-component-set/></d:prop><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat>" +
+                "</d:response>"
+        } else {
+            response(cal.path, props)
+        }
     }
 
     private fun itemResponse(href: String, res: Resource) =

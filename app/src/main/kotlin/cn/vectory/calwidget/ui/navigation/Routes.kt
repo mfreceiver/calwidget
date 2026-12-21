@@ -31,14 +31,52 @@ object Routes {
     const val SETTINGS = "settings"
     const val SETTINGS_ACCOUNT = "settings/account"
     const val SETTINGS_CALENDARS = "settings/calendars"
+    const val ARG_CALENDAR_ID = "calendarId"
+    /** 第 3 轮契约 §1：日历管理带本地日历 ID 定位（`settings/calendars?calendarId=…`），与无参入口共用同一页面。 */
+    const val SETTINGS_CALENDARS_PATTERN = "$SETTINGS_CALENDARS?$ARG_CALENDAR_ID={$ARG_CALENDAR_ID}"
+    /** ID 经 RFC 3986 编码一次（与 `Uri.encode` 一致），导航图由 NavType 自动解码一次；空白 ID 视为无参。 */
+    fun settingsCalendars(calendarId: String? = null): String =
+        if (calendarId.isNullOrBlank()) SETTINGS_CALENDARS
+        else "$SETTINGS_CALENDARS?$ARG_CALENDAR_ID=${encodeCalendarId(calendarId)}"
+
+    private fun encodeCalendarId(value: String): String = buildString {
+        for (byte in value.toByteArray(Charsets.UTF_8)) {
+            val c = byte.toInt() and 0xFF
+            val ch = c.toChar()
+            if (ch.isLetterOrDigit() && c < 0x80 || ch in "-_.!~*'()") {
+                append(ch)
+            } else {
+                append('%')
+                append(HEX[c shr 4])
+                append(HEX[c and 0x0F])
+            }
+        }
+    }
+
+    private const val HEX = "0123456789ABCDEF"
     const val SETTINGS_DEFAULTS = "settings/defaults"
     const val SETTINGS_VIEW = "settings/view"
     const val SETTINGS_SYNC = "settings/sync"
+    /** 1.1.0 第一期（契约 §6）：分类设置子页。 */
+    const val SETTINGS_TODOS = "settings/todos"
+    const val SETTINGS_TODO_LISTS = "settings/todos/lists"
+    const val SETTINGS_CONTACTS = "settings/contacts"
+    const val ARG_SYNC_FOCUS = "focus"
+    /** 同步页带定位参数：`settings/sync?focus=todos|contacts|contact_diagnostics|contact_conflicts`；无参仍用 [SETTINGS_SYNC]。 */
+    const val SETTINGS_SYNC_PATTERN = "$SETTINGS_SYNC?$ARG_SYNC_FOCUS={$ARG_SYNC_FOCUS}"
+    const val FOCUS_TODOS = "todos"
+    const val FOCUS_CONTACTS = "contacts"
+    const val FOCUS_CONTACT_DIAGNOSTICS = "contact_diagnostics"
+    const val FOCUS_CONTACT_CONFLICTS = "contact_conflicts"
+    fun settingsSync(focus: String? = null): String =
+        if (focus == null) SETTINGS_SYNC else "$SETTINGS_SYNC?$ARG_SYNC_FOCUS=$focus"
+
+    /** 合法的同步页定位目标；未知 focus 由页面忽略（契约 §6）。 */
+    val SYNC_FOCUSES: Set<String> = setOf(FOCUS_TODOS, FOCUS_CONTACTS, FOCUS_CONTACT_DIAGNOSTICS, FOCUS_CONTACT_CONFLICTS)
 
     const val ARG_EVENT_ID = "eventId"
     const val ARG_DATE = "date"
     const val ARG_TIME = "time"
-    const val ARG_CALENDAR_ID = "calendarId"
 
     const val ARG_CONFLICT = "conflict"
 

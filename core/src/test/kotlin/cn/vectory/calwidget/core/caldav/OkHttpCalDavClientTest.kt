@@ -282,6 +282,44 @@ class OkHttpCalDavClientTest {
     }
 
     @Test
+    fun `304 305 306 带 Location 不是重定向：通用读与写原样返回状态码，不发第二次请求`() {
+        for (code in listOf(304, 305, 306)) {
+            for (call in listOf<suspend () -> DavResponse>(
+                { client.propfind(url("/cal/"), depth = 1, body = "<d:propfind/>") },
+                { client.report(url("/cal/"), "<C:calendar-query/>") },
+                { client.put(url("/cal/a.ics"), "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n") },
+                { client.delete(url("/cal/a.ics")) },
+                { client.get(url("/cal/a.ics")) },
+                { client.options(url("/cal/")) },
+            )) {
+                val before = server.requestCount
+                server.enqueue(MockResponse().setResponseCode(code).setHeader("Location", url("/elsewhere/")))
+                val response = runBlocking { call() }
+                assertEquals("HTTP $code 不得被当作重定向跟随", code, response.code)
+                assertEquals("HTTP $code 只发一次请求", before + 1, server.requestCount)
+                server.takeRequest(5, TimeUnit.SECONDS)!!
+                assertNull("HTTP $code 不得产生第二次请求", server.takeRequest(200, TimeUnit.MILLISECONDS))
+            }
+        }
+    }
+
+    @Test
+    fun `isRedirect 与 isAnyRedirect 的分界`() {
+        for (code in listOf(301, 302, 303, 307, 308)) {
+            assertTrue(DavResponse(code, emptyMap(), "").isRedirect)
+            assertTrue(DavResponse(code, emptyMap(), "").isAnyRedirect)
+        }
+        for (code in listOf(300, 304, 305, 306)) {
+            assertFalse("HTTP $code 不是手动跟随意义上的重定向", DavResponse(code, emptyMap(), "").isRedirect)
+            assertTrue("HTTP $code 仍属 3xx", DavResponse(code, emptyMap(), "").isAnyRedirect)
+        }
+        for (code in listOf(200, 201, 204, 207, 401, 403, 404, 407, 421, 503)) {
+            assertFalse(DavResponse(code, emptyMap(), "").isRedirect)
+            assertFalse(DavResponse(code, emptyMap(), "").isAnyRedirect)
+        }
+    }
+
+    @Test
     fun `跨源 302 被拒绝且第二台服务器收不到任何请求与 Authorization`() {
         val other = MockWebServer()
         other.start()

@@ -50,7 +50,7 @@ fun DefaultsSettingsScreen(
         if (current != null && base.none { it.value == current }) base + Choice<ReminderSpec?>(current, ReminderChoices.allDayLabel(current)) else base
     }
 
-    SettingsScaffold(title = "新建默认值", onBack = onBack, modifier = modifier, snackbarHostState = snackbarHostState) {
+    SettingsScaffold(title = "日程新建默认值", onBack = onBack, modifier = modifier, snackbarHostState = snackbarHostState) {
         if (!state.loaded) {
             SettingsProgress(visible = true)
             return@SettingsScaffold

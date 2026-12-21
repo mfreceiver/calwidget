@@ -84,6 +84,26 @@ data class DavResponseElement(
         }
         return texts.distinct().singleOrNull()
     }
+
+    /**
+     * 集合证据（清单管理的回读、发现链的日历列表）用的严格属性读取：只认**恰好出现一次**、命名空间恰为 [namespace]、
+     * 且位于显式声明成功（[DavPropstat.statusDeclared] 且 2xx）的 propstat 中的属性；其余一律 null——
+     * 属性缺失（404）与无法核实（没有明示状态、重复、200 与 403 各报一次的矛盾、只以外来命名空间出现、前缀未声明
+     * 触发非命名空间回退解析）对调用方没有区别：都不得据此得出任何结论。
+     * 不同属性分属多个成功 propstat 的合法场景不受影响（这里只看含该属性的 propstat）。
+     */
+    fun verifiedProp(namespace: String, name: String): DavProp? {
+        val key = name.lowercase()
+        val found = ArrayList<Pair<DavPropstat, DavProp>>(2)
+        for (propstat in propstats) {
+            if (key in propstat.duplicated) return null
+            val prop = propstat.props[key] ?: continue
+            if (!propstat.statusDeclared) return null
+            if (prop.namespace == namespace) found += propstat to prop
+        }
+        val (propstat, prop) = found.singleOrNull() ?: return null
+        return prop.takeIf { propstat.status in 200..299 }
+    }
 }
 
 class DavMultistatus(
@@ -128,6 +148,13 @@ fun DavProp.childText(namespace: String?, name: String): String? =
 fun DavProp.childTexts(name: String): List<String> =
     element.children().filter { it.davMatches(null, name) }.map { davTextOf(it).trim() }.filter { it.isNotEmpty() }
 
+/**
+ * [childTexts] 的严格版：**保留首尾空白**，供调用方先对原始文本做预检（`HttpUrl` 会静默剔除首尾空白与控制符）再决定是否规范化。
+ * 只过滤完全为空的文本。
+ */
+fun DavProp.childTextsRaw(name: String): List<String> =
+    element.children().filter { it.davMatches(null, name) }.map(::davTextOf).filter { it.isNotEmpty() }
+
 /** 是否存在名为 [name]（任意命名空间）的后代元素（不含自身）。 */
 fun DavProp.hasDescendant(name: String): Boolean = hasDescendant(null, name)
 
@@ -137,6 +164,23 @@ fun DavProp.hasDescendant(name: String): Boolean = hasDescendant(null, name)
  */
 fun DavProp.hasDescendant(namespace: String?, name: String): Boolean =
     element.descendants().drop(1).any { it.davMatches(namespace, name) }
+
+/**
+ * 严格版：是否存在命名空间**恰为** [namespace]（不接受未声明前缀的空命名空间，也不接受外来命名空间）且名为 [name] 的后代元素。
+ * 集合证据（`resourcetype` 的 `calendar`、`current-user-privilege-set` 的权限等）只用它。
+ */
+fun DavProp.hasStrictDescendant(namespace: String, name: String): Boolean =
+    element.descendants().drop(1).any { it.davLocalName().equals(name, ignoreCase = true) && it.namespaceURI == namespace }
+
+/**
+ * 严格版的资源类型声明：是否存在命名空间**恰为** [namespace]、名为 [name] 的**直接**子元素，且该子元素自身没有子元素
+ * （`resourcetype` 的子元素按 RFC 4918 都是空元素；嵌套在其他类型里的同名元素是伪嵌套，不算声明）。
+ */
+fun DavProp.hasDirectType(namespace: String, name: String): Boolean =
+    element.children().any { it.davLocalName().equals(name, ignoreCase = true) && it.namespaceURI == namespace && !it.hasElementChildren() }
+
+/** `resourcetype` 的直接子元素个数（全部命名空间）；供正向核实「恰只有一个类型声明」。 */
+internal fun DavProp.directChildCount(): Int = element.children().size
 
 object DavXml {
     /** WebDAV 核心命名空间（RFC 4918）。 */
@@ -251,7 +295,7 @@ private fun mergeDavProps(propstats: List<DavPropstat>): Map<String, DavProp> {
     return merged
 }
 
-private fun Element.davLocalName(): String = localName ?: nodeName.substringAfter(':', nodeName)
+internal fun Element.davLocalName(): String = localName ?: nodeName.substringAfter(':', nodeName)
 
 private fun Element.davMatches(expectedNamespace: String?, localName: String): Boolean {
     if (!davLocalName().equals(localName, ignoreCase = true)) return false
@@ -260,7 +304,7 @@ private fun Element.davMatches(expectedNamespace: String?, localName: String): B
     return ns.isNullOrEmpty() || ns == expectedNamespace || ns !in DAV_KNOWN_NAMESPACES
 }
 
-private fun Element.children(): List<Element> {
+internal fun Element.children(): List<Element> {
     val result = ArrayList<Element>(childNodes.length)
     for (i in 0 until childNodes.length) {
         val node = childNodes.item(i)
@@ -269,7 +313,7 @@ private fun Element.children(): List<Element> {
     return result
 }
 
-private fun Element.hasElementChildren(): Boolean {
+internal fun Element.hasElementChildren(): Boolean {
     for (i in 0 until childNodes.length) if (childNodes.item(i) is Element) return true
     return false
 }

@@ -228,7 +228,7 @@ object AppGraph {
         }
     }
 
-    suspend fun changeAccount(change: () -> Unit) {
+    suspend fun changeAccount(change: suspend () -> Unit) {
         syncCoordinator.changeAccount {
             settingsRepository.clearSyncDiagnostics()
             change()

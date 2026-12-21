@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import cn.vectory.calwidget.core.caldav.CalendarDiscovery
 import cn.vectory.calwidget.core.caldav.DiscoveryOutcome
+import cn.vectory.calwidget.core.caldav.DiscoveryResult
 import cn.vectory.calwidget.core.model.Account
 import cn.vectory.calwidget.core.storage.AccountRepository
 import cn.vectory.calwidget.core.storage.CalendarRepository
@@ -45,9 +46,11 @@ data class AccountUiState(
     val savedSummary: String? get() = if (hasSavedAccount) "服务器：$savedServerUrl\n用户名：$savedUsername" else null
     val form: AccountForm get() = AccountForm(serverUrl, username, password)
     val canTest: Boolean get() = loaded && form.isCompleteAllowingSavedPassword(hasSavedAccount) && !isTesting && !isSaving
-    val canSave: Boolean get() = form.isVerifiedAllowingSavedPassword(verifiedFingerprint, hasSavedAccount) && outcome is DiscoveryOutcome.Success && !isSaving
+    val canSave: Boolean get() = form.isVerifiedAllowingSavedPassword(verifiedFingerprint, hasSavedAccount) && DiscoveryMessages.resultOf(outcome) != null && !isSaving
     val failureText: String? get() = (outcome as? DiscoveryOutcome.Failure)?.let { DiscoveryMessages.describe(it) }
-    val discovered get() = (outcome as? DiscoveryOutcome.Success)?.result?.calendars.orEmpty()
+    val discovered get() = DiscoveryMessages.resultOf(outcome)?.calendars.orEmpty()
+    /** 已连接（含「服务器上还没有日历或清单」）但没有任何日历可导入：不是错误，账户可以保存。 */
+    val connectedWithoutLists: Boolean get() = outcome is DiscoveryOutcome.Connected
 }
 
 @HiltViewModel
@@ -56,6 +59,7 @@ class AccountSettingsViewModel @Inject constructor(
     private val accountRepository: AccountRepository,
     private val calendarRepository: CalendarRepository,
     private val discovery: CalendarDiscovery,
+    private val calendarRediscovery: CalendarRediscovery,
 ) : ViewModel() {
 
     private val _ui = MutableStateFlow(AccountUiState())
@@ -118,7 +122,8 @@ class AccountSettingsViewModel @Inject constructor(
                 return@launch
             }
             when (val result = discovery.discoverSafely(trimmed.serverUrl, trimmed.username, effectivePassword)) {
-                is DiscoveryOutcome.Success -> _ui.update {
+                // Connected：鉴权与路径都正确，只是服务器上还没有日历或清单——同样是测试成功
+                is DiscoveryOutcome.Success, is DiscoveryOutcome.Connected -> _ui.update {
                     it.copy(
                         isTesting = false,
                         outcome = result,
@@ -132,32 +137,43 @@ class AccountSettingsViewModel @Inject constructor(
         }
     }
 
-    /** 「重新发现日历」：用已保存的凭据发现并只补入新日历。 */
+    /** 「重新发现日历」：用已保存的凭据发现并按第 2 轮共享合并入口刷新本地集合。 */
     fun rediscover() {
         if (_ui.value.isTesting) return
         _ui.update { it.copy(isTesting = true, outcome = null, addedCount = null) }
         viewModelScope.launch {
-            val stored = withContext(Dispatchers.IO) { credentialStore.get() }
-            if (stored == null) {
-                _ui.update { it.copy(isTesting = false, message = "请先配置账户", hasSavedAccount = false) }
-                return@launch
-            }
-            when (val result = discovery.discoverSafely(stored.serverUrl, stored.username, stored.password)) {
-                is DiscoveryOutcome.Success -> {
-                    val added = withContext(Dispatchers.IO) { CalendarImport.importNew(calendarRepository, result.result.calendars, System.currentTimeMillis()) }
-                    // 表单若仍是已保存账户且密码留空，则这次成功同样视为「已测试」，允许直接保存。
-                    val fingerprint = AccountForm.savedPasswordFingerprint(stored.serverUrl, stored.username)
-                    _ui.update { it.copy(isTesting = false, outcome = result, addedCount = added, verifiedFingerprint = fingerprint) }
+            try {
+                val stored = withContext(Dispatchers.IO) { credentialStore.get() }
+                if (stored == null) {
+                    _ui.update { it.copy(isTesting = false, message = "请先配置账户", hasSavedAccount = false) }
+                    return@launch
                 }
-                is DiscoveryOutcome.Failure -> _ui.update { it.copy(isTesting = false, outcome = result) }
+                val beforeIds = withContext(Dispatchers.IO) { calendarRepository.list().map { it.id }.toSet() }
+                val discovered = calendarRediscovery.rediscover()
+                when (discovered) {
+                    is DiscoveryOutcome.Success, is DiscoveryOutcome.Connected -> {
+                        val added = withContext(Dispatchers.IO) {
+                            calendarRepository.list().count { it.id !in beforeIds }
+                        }
+                        // 表单若仍是已保存账户且密码留空，则这次成功同样视为「已测试」，允许直接保存。
+                        val fingerprint = AccountForm.savedPasswordFingerprint(stored.serverUrl, stored.username)
+                        _ui.update { it.copy(isTesting = false, outcome = discovered, addedCount = added, verifiedFingerprint = fingerprint) }
+                    }
+                    is DiscoveryOutcome.Failure -> _ui.update { it.copy(isTesting = false, outcome = discovered) }
+                }
+            } catch (e: CancellationException) {
+                _ui.update { it.copy(isTesting = false) }
+                throw e
+            } catch (e: Exception) {
+                _ui.update { it.copy(isTesting = false, message = "重新发现失败，请重试") }
             }
         }
     }
 
-    /** 「保存」：须凭据完整（已保存账户留空复用原密码）且当前输入已测试成功。 */
+    /** 「保存」：须凭据完整（已保存账户留空复用原密码）且当前输入已测试成功（含「已连接尚无清单」）。 */
     fun save() {
         val state = _ui.value
-        val result = state.outcome as? DiscoveryOutcome.Success ?: return
+        val result = DiscoveryMessages.resultOf(state.outcome) ?: return
         if (!state.canSave) return
         val trimmed = state.form.trimmed
         val useSavedPassword = state.hasSavedAccount && trimmed.password.isEmpty()
@@ -195,22 +211,25 @@ class AccountSettingsViewModel @Inject constructor(
         }
     }
 
-    private fun persist(form: AccountForm, result: DiscoveryOutcome.Success) {
+    private suspend fun persist(form: AccountForm, result: DiscoveryResult) {
         credentialStore.save(StoredCredentials(serverUrl = form.serverUrl, username = form.username, password = form.password))
         val now = System.currentTimeMillis()
+        val existing = accountRepository.get()
+        val generation = nextAccountGeneration(existing, form.serverUrl, form.username)
         accountRepository.upsert(
             Account(
                 id = Account.SINGLE_ACCOUNT_ID,
                 serverUrl = form.serverUrl,
                 username = form.username,
                 displayName = form.username,
-                principalUrl = result.result.principalUrl,
-                homeSetUrl = result.result.homeSetUrl,
+                principalUrl = result.principalUrl,
+                homeSetUrl = result.homeSetUrl,
                 createdAtMs = now,
                 updatedAtMs = now,
+                accountGeneration = generation,
             ),
         )
-        CalendarImport.importNew(calendarRepository, result.result.calendars, now)
+        calendarRediscovery.mergeDiscovered(result)
     }
 
     /**
@@ -239,3 +258,14 @@ class AccountSettingsViewModel @Inject constructor(
         _ui.update { it.copy(message = null) }
     }
 }
+
+/**
+ * 保存账户时决定落库代次：同一服务器与用户名沿用原代次；换服务器或换用户名视为重建账户，代次单调递增，
+ * 使旧账户的待决清单创建意图与系统通讯录映射自动失效（禁止旧确认串绑到新身份）。
+ */
+internal fun nextAccountGeneration(existing: Account?, serverUrl: String, username: String): Int =
+    if (existing != null && existing.serverUrl == serverUrl && existing.username == username) {
+        existing.accountGeneration
+    } else {
+        (existing?.accountGeneration ?: 0) + 1
+    }

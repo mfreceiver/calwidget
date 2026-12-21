@@ -1,10 +1,8 @@
 package cn.vectory.calwidget.core.sync
 
 import cn.vectory.calwidget.core.caldav.CalDavClient
-import cn.vectory.calwidget.core.caldav.DiscoveredCalendar
 import cn.vectory.calwidget.core.caldav.DiscoveryFailure
 import cn.vectory.calwidget.core.caldav.DiscoveryOutcome
-import cn.vectory.calwidget.core.caldav.RemoteCalendarPermission
 import cn.vectory.calwidget.core.caldav.discoverCalendars
 import cn.vectory.calwidget.core.caldav.DavResponse
 import cn.vectory.calwidget.core.caldav.EtagNormalizer
@@ -15,7 +13,6 @@ import cn.vectory.calwidget.core.ical.IcsDocument
 import cn.vectory.calwidget.core.ical.IcsSemantic
 import cn.vectory.calwidget.core.model.Account
 import cn.vectory.calwidget.core.model.Calendar
-import cn.vectory.calwidget.core.model.CalendarColor
 import cn.vectory.calwidget.core.model.Event
 import cn.vectory.calwidget.core.model.OutboxEntry
 import cn.vectory.calwidget.core.model.OutboxOpKind
@@ -33,7 +30,6 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
-import java.util.UUID
 
 /**
  * 默认同步引擎，严格按 DESIGN §6.2 的顺序执行：
@@ -58,14 +54,19 @@ class DefaultSyncEngine(
     private val outbox: OutboxRepository,
     private val icsEditor: IcsEditor = DefaultIcsEditor(),
     private val clock: () -> Long = System::currentTimeMillis,
-    private val backoffMillis: (attempt: Int) -> Long = { DefaultSyncEngine.defaultBackoff(it) },
+    private val backoffMillis: (attempt: Int) -> Long = { defaultBackoff(it) },
     private val zoneProvider: () -> ZoneId = ZoneId::systemDefault,
     private val todoSync: TodoSyncEngine? = null,
     private val contactSync: ContactSyncEngine? = null,
+    /** 待决清单创建的只读恢复（持锁时调用；由组合根延迟注入以避免协调器与引擎的构造环）。 */
+    private val pendingCreateRecovery: (suspend () -> ListResult?)? = null,
+    /** 当前待决创建的 href（持锁时读取）：恢复后仍未决的路径在普通发现 / 导入中暂停，不得被普通发现吞掉意图。 */
+    private val pendingCreateHref: (suspend () -> String?)? = null,
 ) : SyncEngine {
 
     /** 账户服务器根 URL（相对 href 的解析基准）。 */
     private val origin: String get() = client.serverUrl
+    private val discoveryMerger = CalendarDiscoveryMerger(calendars) { origin }
 
     override suspend fun sync(request: SyncRequest): SyncReport {
         val startedAt = clock()
@@ -82,7 +83,16 @@ class DefaultSyncEngine(
             )
         }
         val forceFullPull = request.forceFullPull || request.reset
-        val todoPushReport = if (wantsTodos) todoSync.pushPending(zoneProvider()) else null
+        // 待决清单创建的只读恢复（持锁）先于一切普通同步动作执行；之后仍未决的 href 进入本轮排除集，
+        // 待办推送、拉取与导入按同源规范路径统一过滤（已登记行同样过滤）。仅请求通讯录时不恢复（不联网）。
+        val recovery = if (wantsEvents || wantsTodos) recoverPendingCreate(allowTodos = wantsTodos) else RecoveryOutcome()
+        // 删除屏障（docs/DESIGN.md §14.5）：todo_outbox 条目已按冻结清单过滤（TodoOutboxRepository.listDue），
+        // 引用冻结清单或未决创建路径的重复推进日志由 TodoSyncEngine 按清单跳过，其他清单照常推送。
+        val todoPushReport = if (wantsTodos) {
+            todoSync?.pushPending(zoneProvider(), skipCalendarIds = recovery.excludedCalendarIds)
+        } else {
+            null
+        }
         // 仅请求通讯录时不触碰日历发现与拉取（日历服务器同步可独立关闭）
         val base = if (wantsEvents || wantsTodos) {
             syncInternal(
@@ -91,6 +101,9 @@ class DefaultSyncEngine(
                 allowEvents = wantsEvents,
                 allowTodos = wantsTodos,
                 suiteCategories = request.suiteCategories,
+                pendingHref = recovery.excludedHrefs.singleOrNull(),
+                excludedCalendarIds = recovery.excludedCalendarIds,
+                preflightIssues = recovery.issues,
             )
         } else {
             SyncReport(startedAtMs = startedAt, finishedAtMs = clock())
@@ -166,18 +179,59 @@ class DefaultSyncEngine(
             ContactSyncReport(errors = listOf(issue.message), issues = listOf(issue))
         }
 
-    override suspend fun sync(credentials: CalDavCredentials, forceFullPull: Boolean): SyncReport =
-        syncInternal(
-            credentials = credentials,
-            forceFullPull = forceFullPull,
-            allowEvents = true,
-            allowTodos = todoSync != null,
-            // 两参便捷入口视为「本引擎支持的全部类别均已启用」。
-            suiteCategories = buildSet {
-                add(SyncCategory.EVENTS)
-                if (todoSync != null) add(SyncCategory.TODOS)
-            },
-        )
+    override suspend fun sync(credentials: CalDavCredentials, forceFullPull: Boolean): SyncReport {
+        // 两参便捷入口视为「本引擎支持的全部类别均已启用」，并复用完整同步入口以执行待决创建的只读恢复等前置步骤。
+        val categories = buildSet {
+            add(SyncCategory.EVENTS)
+            if (todoSync != null) add(SyncCategory.TODOS)
+        }
+        return sync(SyncRequest(credentials, forceFullPull, categories = categories, suiteCategories = categories))
+    }
+
+    /** 本轮的排除集：仍未决的创建 href（同源规范路径）与引用它的本地清单 id，推送 / 拉取 / 导入统一过滤。 */
+    private class RecoveryOutcome(
+        val excludedHrefs: Set<String> = emptySet(),
+        val excludedCalendarIds: Set<String> = emptySet(),
+        val issues: List<SyncIssue> = emptyList(),
+    )
+
+    /**
+     * 待决清单创建的只读恢复（持锁）先于待办推送、普通发现与拉取执行：[pendingCreateRecovery] 只做只读核验，绝不发写请求；
+     * 随后重新读取剩余待决 href（恢复可能已结算），连同引用该 href 的本地清单 id 一起构成排除集。
+     * 恢复或读取失败的按「无排除」继续，但问题项记入诊断，不吞掉本轮同步。
+     */
+    private suspend fun recoverPendingCreate(allowTodos: Boolean): RecoveryOutcome {
+        val issues = mutableListOf<SyncIssue>()
+        if (allowTodos && pendingCreateRecovery != null) {
+            try {
+                pendingCreateRecovery.invoke()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                issues += syncIssue(SyncPhase.DISCOVERY, e)
+            }
+        }
+        val pendingHref = try {
+            pendingCreateHref?.invoke()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            issues += syncIssue(SyncPhase.DISCOVERY, e)
+            null
+        }?.trimEnd('/')
+        if (pendingHref == null) return RecoveryOutcome(issues = issues)
+        val excludedCalendarIds = try {
+            calendars.list()
+                .filter { canonical(it.remoteUrl)?.trimEnd('/') == pendingHref }
+                .map { it.id }
+                .toSet()
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            issues += syncIssue(SyncPhase.DISCOVERY, e)
+            emptySet()
+        }
+        return RecoveryOutcome(excludedHrefs = setOf(pendingHref), excludedCalendarIds = excludedCalendarIds, issues = issues)
+    }
 
     private suspend fun syncInternal(
         credentials: CalDavCredentials,
@@ -185,6 +239,9 @@ class DefaultSyncEngine(
         allowEvents: Boolean,
         allowTodos: Boolean,
         suiteCategories: Set<SyncCategory>,
+        pendingHref: String?,
+        excludedCalendarIds: Set<String>,
+        preflightIssues: List<SyncIssue>,
     ): SyncReport {
         val progress = Progress(
             zoneProvider(),
@@ -193,12 +250,21 @@ class DefaultSyncEngine(
             suiteEvents = SyncCategory.EVENTS in suiteCategories,
             suiteTodos = SyncCategory.TODOS in suiteCategories,
         )
+        progress.issues += preflightIssues
         val startedAt = clock()
+        // 仍有未决创建 href 时，普通发现 / 导入对该路径暂停（不得被普通发现吞掉意图；已登记同路径的本地行同样不拉取、不导入）
         val discovery = discoverCalendars(client, credentials.serverUrl)
         if (discovery is DiscoveryOutcome.Success) {
             discovery.result.calendars.forEachIndexed { index, collection ->
                 try {
-                    upsertDiscoveredCalendar(collection, index, startedAt, progress)
+                    when (discoveryMerger.merge(collection, index, startedAt, progress.suiteEvents, progress.suiteTodos, pendingHref)) {
+                        is CalendarDiscoveryMerger.Outcome.Added -> {
+                            progress.calendarsAdded++
+                            progress.calendarsDiscovered++
+                        }
+                        is CalendarDiscoveryMerger.Outcome.Updated -> progress.calendarsDiscovered++
+                        is CalendarDiscoveryMerger.Outcome.SkippedPending -> Unit
+                    }
                 } catch (e: Exception) {
                     progress.issues += syncIssue(SyncPhase.DISCOVERY, e)
                 }
@@ -226,8 +292,8 @@ class DefaultSyncEngine(
                 progress.issues += syncIssue(SyncPhase.PULL, e)
                 emptyMap()
             }
-            if (allowEvents) pushOutbox(progress)
-            pullCalendars(forceFullPull, progress)
+            if (allowEvents) pushOutbox(progress, excludedCalendarIds)
+            pullCalendars(forceFullPull, progress, excludedCalendarIds)
             if (allowEvents) {
                 refreshObservedSnapshots(progress, snapshotBaseline)
                 recheckBlockedRestoreSnapshots(blockedSnapshots, progress)
@@ -248,6 +314,9 @@ class DefaultSyncEngine(
                 } else {
                     progress.issues += issue
                 }
+            } else if (discovery is DiscoveryOutcome.Connected) {
+                // 已连接但家目录没有任何清单（不是失败）：以 NOTICE 保留「未发现日历」诊断，不计入问题、不重试
+                progress.issues += SyncIssue(SyncPhase.DISCOVERY, SyncIssueKind.NO_CALENDARS, severity = SyncSeverity.NOTICE, retryable = false)
             }
         }
         return progress.report(startedAt, clock())
@@ -299,75 +368,11 @@ class DefaultSyncEngine(
         }
     }
 
-    private fun upsertDiscoveredCalendar(collection: DiscoveredCalendar, index: Int, now: Long, p: Progress) {
-        val existing = calendars.getByRemoteUrl(collection.href)
-            ?: calendars.list().firstOrNull { canonical(it.remoteUrl)?.trimEnd('/') == collection.href.trimEnd('/') }
-        if (existing == null) {
-            // 新集合的启用通道按服务器宣告能力推导（独立待办集合开待办、纯日程集合开日程、混合/未声明两者都开），
-            // 再按全局套件的同步类别开关过滤：类别关闭时对应通道不默认开启，否则「集合通道开、类别关」会让引擎扣住共享游标每轮全量重拉；
-            // 类别随后开启时由 applyDeclaredChannelDefaultsToUnclassified 补开并触发完整对账。
-            // 过滤依据是全局开关而非本次请求的类别：单类别请求（如仅待办）不得改写集合分类。
-            // 已入库的集合不走这里，用户在「日历管理」里的分类永远不会被同步覆盖。
-            val declared = Calendar.DeclaredComponents.fromStorageKey(collection.declaredComponents.storageKey)
-            calendars.upsert(
-                Calendar(
-                    id = "cal-" + UUID.randomUUID(),
-                    accountId = Account.SINGLE_ACCOUNT_ID,
-                    remoteUrl = collection.href,
-                    displayName = collection.displayName ?: defaultName(collection.href),
-                    remoteColor = CalendarColor.fromCalDav(collection.color),
-                    localColor = null,
-                    isVisible = true,
-                    isLocalReadonly = collection.permission == RemoteCalendarPermission.READ_ONLY,
-                    remoteReadonly = !collection.remoteWritable,
-                    supportsSyncToken = collection.syncToken != null,
-                    ctag = null,
-                    syncToken = null,
-                    sortOrder = index,
-                    updatedAtMs = now,
-                    declaredComponents = declared,
-                    eventsEnabled = p.suiteEvents && Calendar.defaultEventsEnabled(declared),
-                    todosEnabled = p.suiteTodos && Calendar.defaultTodosEnabled(declared),
-                ),
-            )
-            p.calendarsAdded++
-        } else {
-            // 仅刷新远端展示元数据；sync-token / ctag 与本地标志一律不触碰，避免覆盖并发还原刚重置的游标
-            calendars.updateDiscoveredMeta(
-                id = existing.id,
-                displayName = collection.displayName ?: existing.displayName,
-                // 远端给出颜色时按存储约定转换；缺失或无法解析时保留已有颜色。
-                remoteColor = collection.color?.let(CalendarColor::fromCalDav) ?: existing.remoteColor,
-                remoteReadonly = when (collection.permission) {
-                    RemoteCalendarPermission.UNKNOWN -> existing.remoteReadonly
-                    RemoteCalendarPermission.READ_ONLY -> true
-                    RemoteCalendarPermission.WRITABLE -> false
-                },
-                declaredComponents = Calendar.DeclaredComponents.fromStorageKey(collection.declaredComponents.storageKey),
-            )
-            // 从未由用户分类（channel_revision = 0）的既有集合同样跟随服务器宣告与全局套件类别开关：
-            // 覆盖旧规则（一律 events_enabled=1 / todos_enabled=0）留在库里的初始值，升级后或类别开关变化后的发现即修正；
-            // 用户分类过的集合（revision > 0）在上面只刷新远端元数据，不碰其通道开关。
-            if (existing.channelRevision == 0L) {
-                val declared = Calendar.DeclaredComponents.fromStorageKey(collection.declaredComponents.storageKey)
-                val eventsEnabled = p.suiteEvents && Calendar.defaultEventsEnabled(declared)
-                val todosEnabled = p.suiteTodos && Calendar.defaultTodosEnabled(declared)
-                if (eventsEnabled != existing.eventsEnabled || todosEnabled != existing.todosEnabled) {
-                    calendars.applyAutoChannelFlags(existing.id, eventsEnabled, todosEnabled)
-                }
-            }
-        }
-        p.calendarsDiscovered++
-    }
-
-    private fun defaultName(href: String): String =
-        href.trimEnd('/').substringAfterLast('/').takeIf { it.isNotBlank() } ?: "日历"
-
     // ---------------------------------------------------------------------------------------------
     // Phase B：推送 outbox
     // ---------------------------------------------------------------------------------------------
 
-    private suspend fun pushOutbox(p: Progress) {
+    private suspend fun pushOutbox(p: Progress, excludedCalendarIds: Set<String> = emptySet()) {
         val due = try {
             outbox.pushOrder(outbox.listDue(clock()))
         } catch (e: Exception) {
@@ -376,9 +381,18 @@ class DefaultSyncEngine(
         }
         // 步骤 2 被暂缓的 MOVE（兄弟行目标写入尚未获确认）：主循环结束后再试，兄弟行在同一轮稍后获确认时即可就地完成清理
         val deferredMoveCleanups = mutableListOf<String>()
+        // 删除屏障：事件所属清单处于 remote_missing 冻结，或清单路径仍有未决创建意图时，不推送、不清理、不改退避，
+        // 条目原样留到解冻 / 意图结算或清理之后
+        val frozenCalendarIds = try {
+            (calendars.list().filter { it.remoteMissing }.map { it.id } + excludedCalendarIds).toSet()
+        } catch (e: Exception) {
+            p.issues += syncIssue(SyncPhase.PUSH, e)
+            return
+        }
         for (op in due) {
             try {
                 val event = events.get(op.eventId)
+                if (event != null && event.calendarId in frozenCalendarIds) continue
                 when (event?.syncStatus) {
                     null, SyncStatus.CLEAN -> outbox.delete(op.eventId)
                     SyncStatus.ERROR, SyncStatus.CONFLICT -> Unit
@@ -2919,7 +2933,7 @@ class DefaultSyncEngine(
     // Phase C：拉取
     // ---------------------------------------------------------------------------------------------
 
-    private suspend fun pullCalendars(forceFullPull: Boolean, p: Progress) {
+    private suspend fun pullCalendars(forceFullPull: Boolean, p: Progress, excludedCalendarIds: Set<String> = emptySet()) {
         val list = try {
             calendars.list()
         } catch (e: Exception) {
@@ -2927,6 +2941,11 @@ class DefaultSyncEngine(
             return
         }
         for (cal in list) {
+            // 删除屏障（docs/DESIGN.md §14.5）：远端删除结果不明的清单保持 remote_missing 冻结，普通同步不得对它拉取、
+            // 不得自动解冻；解冻只能由只读核实（TodoListManager.recoverPendingCreateLocked：重新读到 200 + ONLY + 可写 + 身份一致，
+            // 经 CalendarRepository.clearRemoteMissingVerified）或用户核验完成。普通发现不会解冻。
+            // 路径仍有未决创建意图的清单（已登记行同样）本轮也不拉取、不导入。
+            if (cal.remoteMissing || cal.id in excludedCalendarIds) continue
             p.pulls += try {
                 pullCalendar(cal, forceFullPull, p)
             } catch (e: Exception) {

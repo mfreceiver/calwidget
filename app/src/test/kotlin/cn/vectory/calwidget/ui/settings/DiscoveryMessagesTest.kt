@@ -47,6 +47,22 @@ class DiscoveryMessagesTest {
     }
 
     @Test
+    fun `已连接尚无清单 显示为连接成功而非错误且可供保存`() {
+        val result = DiscoveryResult("/user/", "/user/calendars/", emptyList(), DiscoveryResult.Route.WELL_KNOWN_CHAIN)
+        val outcome: DiscoveryOutcome = DiscoveryOutcome.Connected(result)
+        assertEquals("连接成功，服务器上还没有日历或清单", DiscoveryMessages.describe(outcome))
+        assertEquals(result, DiscoveryMessages.resultOf(outcome))
+    }
+
+    @Test
+    fun `resultOf 仅对成功与已连接返回结果`() {
+        val result = DiscoveryResult(null, "/home/", listOf(calendar("/a/")), DiscoveryResult.Route.WELL_KNOWN_CHAIN)
+        assertEquals(result, DiscoveryMessages.resultOf(DiscoveryOutcome.Success(result)))
+        assertEquals(null, DiscoveryMessages.resultOf(failure(DiscoveryFailure.AUTH)))
+        assertEquals(null, DiscoveryMessages.resultOf(null))
+    }
+
+    @Test
     fun `每类失败都有非空中文文案`() {
         DiscoveryFailure.entries.forEach { failureType ->
             val text = DiscoveryMessages.describe(failure(failureType, "x"))

@@ -1,6 +1,7 @@
 package cn.vectory.calwidget.reminder
 
 import cn.vectory.calwidget.core.domain.AlarmId
+import cn.vectory.calwidget.core.domain.AlarmIdCodec
 import cn.vectory.calwidget.core.domain.AlarmIdentity
 import cn.vectory.calwidget.core.domain.ReminderPlanner
 import cn.vectory.calwidget.core.ical.DefaultIcsEditor
@@ -99,6 +100,8 @@ class TodoReminderDeliveryTest {
                     updatedAtMs = 0L,
                     eventsEnabled = true,
                     todosEnabled = true,
+                    declaredComponents = Calendar.DeclaredComponents.BOTH,
+                    todoCompat = cn.vectory.calwidget.core.model.TodoCompat.ON,
                 ),
             )
         }
@@ -443,6 +446,48 @@ class TodoReminderDeliveryTest {
 
         // 检查旧事件路径在未安装待办时依旧返回 false/安全退出
         assertFalse(ReminderPlanner.planTodos(now, emptyList(), { true }, { false }, emitSnoozes = true).isNotEmpty())
+    }
+
+    @Test
+    fun `远端缺失的冻结集合不再计划也不投递待办提醒`() = TestStore().use { store ->
+        val ics = store.todoEditor.create(
+            VTodoDraft(
+                summary = "冻结清单任务",
+                due = VTodoTime.InstantTime(Instant.parse("2026-12-20T09:15:00Z")),
+                reminders = listOf(VTodoReminder.BeforeDue(15)),
+            ),
+            uid = "frozen-todo",
+            now = now,
+            systemZone = utc,
+        )
+        store.insertTodo("frozen-todo", ics)
+        val planned = readTodoPlan(store.todos, store.todoEditor, store.calendars, store.fired::isFired, now, utc).single()
+        val appt = UnifiedAlarmAppointment(planned.identity, planned.triggerAt)
+        store.calendars.markRemoteMissing("cal", true)
+
+        assertTrue(readTodoPlan(store.todos, store.todoEditor, store.calendars, store.fired::isFired, now, utc).isEmpty())
+        val out = RecordedOutput()
+        val delivery = store.delivery(out)
+        assertEquals(DeliveryResult.DONE, delivery.handle(ReminderRequest.Todo(ReminderAction.FIRE, appt), now, utc))
+        assertTrue(out.postedTodos.isEmpty())
+        assertFalse(store.fired.isFired(appt.firedKey))
+    }
+
+    @Test
+    fun `关闭待办兼容仅选中该集合的待办延后 保留日程与其它集合`() {
+        val todoKey = AlarmIdCodec.encodeIdentity(AlarmIdentity.TodoAlarm("td-1", "slot", "alarm"))
+        val otherTodoKey = AlarmIdCodec.encodeIdentity(AlarmIdentity.TodoAlarm("td-2", "slot", "alarm"))
+        val eventKey = AlarmIdCodec.encodeIdentity(
+            AlarmIdentity.EventAlarm(AlarmId(OccurrenceId.Single(SeriesKey("cal", "ev")), 0, AlarmSpec.Relative(Duration.ZERO))),
+        )
+        val rows = listOf(
+            Snooze("cal", todoKey, 10L, 20L),
+            Snooze("cal", eventKey, 10L, 20L),
+            Snooze("other", otherTodoKey, 10L, 20L),
+            Snooze("other", todoKey, 10L, 20L),
+        )
+        assertEquals(listOf(todoKey), filterTodoSnoozes("cal", rows).map { it.alarmKey })
+        assertTrue(filterTodoSnoozes("cal", emptyList()).isEmpty())
     }
 
     private fun eventDisplayAlarm(trigger: String): String =

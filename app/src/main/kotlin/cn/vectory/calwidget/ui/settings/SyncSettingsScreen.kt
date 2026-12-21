@@ -8,6 +8,8 @@ import android.provider.ContactsContract
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -37,6 +39,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
@@ -49,6 +52,7 @@ import cn.vectory.calwidget.ui.onboarding.OnboardingPrefs
 import cn.vectory.calwidget.ui.contacts.ContactConflictSheet
 import cn.vectory.calwidget.ui.onboarding.OnboardingSyncMatrixSheet
 import cn.vectory.calwidget.ui.onboarding.hasContactsPermissions
+import cn.vectory.calwidget.ui.navigation.Routes
 import kotlinx.coroutines.launch
 import java.time.ZoneId
 
@@ -57,6 +61,7 @@ import java.time.ZoneId
  * - 最近一次同步状态 + 多类别待上传与冲突中心；
  * - 「同步类别与系统接管」卡片（含 7 项诊断状态、系统账户设置与系统联系人快捷入口）；
  * - 「立即同步」/「重置同步状态」（二次确认）。
+ * - [focus]（契约 §6，`Routes.settingsSync(focus)`）：进入时把对应卡片定位到可见位置，只定位一次；未知值忽略。
  */
 @Composable
 fun SyncSettingsScreen(
@@ -66,7 +71,9 @@ fun SyncSettingsScreen(
     modifier: Modifier = Modifier,
     onOpenTodos: () -> Unit = {},
     onOpenContacts: () -> Unit = {},
+    focus: String? = null,
     viewModel: SyncSettingsViewModel = hiltViewModel(),
+    onOpenTodoSettings: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -77,6 +84,29 @@ fun SyncSettingsScreen(
     var showMatrixSheet by rememberSaveable { mutableStateOf(false) }
     var showContactConflicts by rememberSaveable { mutableStateOf(false) }
     var permissionHint by rememberSaveable { mutableStateOf<String?>(null) }
+
+    // 契约 §6：带 focus 进入时把对应卡片滚到可见位置；只定位一次（配置变更 / 从子页返回后不重复），未知值忽略。
+    // 定位必须同时等两件事：状态已加载（通讯录系统状态快照已到，或读取已失败）且目标节点已完成布局——
+    // 首帧目标尚未挂载时 bringIntoView 无处可滚，定位请求却会被白白消耗；contact_conflicts 在确无冲突时落在稳定落点。
+    val focusKey = focus?.takeIf { it in Routes.SYNC_FOCUSES }
+    val locateRequester = remember(focusKey) { BringIntoViewRequester() }
+    val locator = remember(focusKey) { SyncFocusLocator(requested = focusKey != null) }
+    var targetLaidOut by remember(focusKey) { mutableStateOf(false) }
+    val stateLoaded = state.contactsSystemStatus != null || state.readFailed
+    LaunchedEffect(focusKey, stateLoaded, targetLaidOut) {
+        if (locator.consume(stateLoaded, targetLaidOut)) {
+            locateRequester.bringIntoView()
+        }
+    }
+    val locate: (String) -> Modifier = { key ->
+        if (focusKey == key) {
+            Modifier
+                .onGloballyPositioned { if (it.isAttached) targetLaidOut = true }
+                .bringIntoViewRequester(locateRequester)
+        } else {
+            Modifier
+        }
+    }
 
     // 冲突消解结果提示（一次性 Snackbar）
     val conflictMessage = state.message
@@ -133,10 +163,12 @@ fun SyncSettingsScreen(
                 openSystemContacts(context) { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } }
             },
             onOpenContactConflicts = { showContactConflicts = true },
+            locate = locate,
         )
         SuiteSyncCategoriesCard(
             state = state,
             permissionHint = permissionHint,
+            locate = locate,
             onCalendarServerSync = viewModel::setCalendarServerSync,
             onContactsServerSync = { enabled ->
                 permissionHint = null
@@ -166,6 +198,7 @@ fun SyncSettingsScreen(
                 openSystemContacts(context) { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } }
             },
             onOpenMatrixGuide = { showMatrixSheet = true },
+            onOpenTodoSettings = onOpenTodoSettings,
         )
         SettingsCardGroup(contentPadding = PaddingValues(bottom = 8.dp)) {
             SettingsSectionHeader("同步操作")
@@ -247,9 +280,12 @@ private fun SuiteSyncCategoriesCard(
     onOpenSystemAccountSettings: () -> Unit,
     onOpenSystemContacts: () -> Unit,
     onOpenMatrixGuide: () -> Unit,
+    onOpenTodoSettings: () -> Unit = {},
+    locate: (String) -> Modifier = { Modifier },
 ) {
     val settings = state.settings
     val status = state.contactsSystemStatus
+    val diagnosticsStatus = status?.takeIf { settings.contactsServerSyncEnabled || it.accountExists }
     SettingsCardGroup(contentPadding = PaddingValues(bottom = 8.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(end = 8.dp),
@@ -280,6 +316,9 @@ private fun SuiteSyncCategoriesCard(
             },
             checked = settings.contactsServerSyncEnabled,
             onCheckedChange = onContactsServerSync,
+            // 诊断块未显示时，contact_diagnostics 定位回退到通讯录开关行
+            modifier = locate(Routes.FOCUS_CONTACTS)
+                .then(if (diagnosticsStatus != null) Modifier else locate(Routes.FOCUS_CONTACT_DIAGNOSTICS)),
         )
         SwitchRow(
             title = "同步到系统 ContactsContract",
@@ -295,8 +334,8 @@ private fun SuiteSyncCategoriesCard(
         if (permissionHint != null) {
             SettingsHint(permissionHint, color = MaterialTheme.colorScheme.error)
         }
-        if (status != null && (settings.contactsServerSyncEnabled || status.accountExists)) {
-            ContactsDiagnosticsBlock(status)
+        if (diagnosticsStatus != null) {
+            ContactsDiagnosticsBlock(diagnosticsStatus, modifier = locate(Routes.FOCUS_CONTACT_DIAGNOSTICS))
         }
         SettingsButtonRow {
             OutlinedButton(onClick = onOpenSystemAccountSettings) {
@@ -316,7 +355,11 @@ private fun SuiteSyncCategoriesCard(
             subtitle = "优先独立集合，兼容混合集合",
             checked = settings.todosServerSyncEnabled,
             onCheckedChange = onTodosServerSync,
+            modifier = locate(Routes.FOCUS_TODOS),
         )
+        SettingsButtonRow {
+            OutlinedButton(onClick = onOpenTodoSettings) { Text("待办设置") }
+        }
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -342,13 +385,16 @@ private fun SuiteSyncCategoriesCard(
 }
 
 @Composable
-private fun ContactsDiagnosticsBlock(status: ContactsSystemSyncStatus) {
+private fun ContactsDiagnosticsBlock(status: ContactsSystemSyncStatus, modifier: Modifier = Modifier) {
     val syncableLabel = when (status.isSyncable) {
         1 -> "可同步"
         0 -> "不可同步"
         else -> "未知"
     }
-    Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+    Column(
+        modifier = modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
         Text(
             text = "通讯录系统同步诊断",
             style = MaterialTheme.typography.labelLarge,
@@ -392,6 +438,7 @@ private fun SyncStatusCard(
     onOpenContacts: () -> Unit,
     onOpenSystemContacts: () -> Unit,
     onOpenContactConflicts: () -> Unit,
+    locate: (String) -> Modifier = { Modifier },
 ) {
     SettingsCardGroup(contentPadding = PaddingValues(vertical = 8.dp)) {
         SettingsSectionHeader("最近一次同步")
@@ -415,7 +462,8 @@ private fun SyncStatusCard(
         }
         val pendingSuffix = if (pendingBreakdown.isEmpty()) "" else "（${pendingBreakdown.joinToString(" · ")}）"
         SettingsHint("待上传 ${state.pendingCount} 项$pendingSuffix")
-        if (state.totalConflictCount == 0) SettingsHint("没有冲突")
+        // 确无冲突时联系人冲突行不挂载：为 contact_conflicts 定位提供稳定落点（标题行）。
+        if (state.totalConflictCount == 0) SettingsHint("没有冲突", modifier = locate(Routes.FOCUS_CONTACT_CONFLICTS))
     }
 
     if (state.totalConflictCount == 0) return
@@ -428,7 +476,9 @@ private fun SyncStatusCard(
             text = "冲突中心（共 ${state.totalConflictCount} 项）",
             style = MaterialTheme.typography.titleMedium,
             color = MaterialTheme.colorScheme.onErrorContainer,
-            modifier = Modifier.padding(bottom = 4.dp),
+            modifier = Modifier
+                .padding(bottom = 4.dp)
+                .then(if (state.contactConflictCount > 0) Modifier else locate(Routes.FOCUS_CONTACT_CONFLICTS)),
         )
         val eventConflictId = state.firstConflictId
         if (state.conflictCount > 0 && eventConflictId != null) {
@@ -458,6 +508,7 @@ private fun SyncStatusCard(
                     else -> null
                 },
                 onSecondaryAction = if (takenOver) onOpenSystemContacts else onOpenContacts,
+                modifier = locate(Routes.FOCUS_CONTACT_CONFLICTS),
             )
         }
     }
@@ -470,9 +521,10 @@ private fun ConflictSummaryRow(
     onAction: () -> Unit,
     secondaryActionLabel: String? = null,
     onSecondaryAction: () -> Unit = {},
+    modifier: Modifier = Modifier,
 ) {
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -497,7 +549,8 @@ private fun ConflictSummaryRow(
     }
 }
 
-private fun openSystemSyncSettings(context: Context, onError: (String) -> Unit) {
+/** 打开系统「账户与同步」设置；系统入口不可用时经 [onError] 提示（通讯录设置页复用）。 */
+internal fun openSystemSyncSettings(context: Context, onError: (String) -> Unit) {
     try {
         context.startActivity(Intent(Settings.ACTION_SYNC_SETTINGS))
     } catch (e: ActivityNotFoundException) {
@@ -505,7 +558,8 @@ private fun openSystemSyncSettings(context: Context, onError: (String) -> Unit) 
     }
 }
 
-private fun openSystemContacts(context: Context, onError: (String) -> Unit) {
+/** 打开系统联系人应用；系统入口不可用时经 [onError] 提示（通讯录设置页复用）。 */
+internal fun openSystemContacts(context: Context, onError: (String) -> Unit) {
     try {
         context.startActivity(Intent(Intent.ACTION_VIEW, ContactsContract.Contacts.CONTENT_URI))
     } catch (e: ActivityNotFoundException) {

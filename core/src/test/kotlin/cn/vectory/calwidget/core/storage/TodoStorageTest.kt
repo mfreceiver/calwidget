@@ -58,6 +58,7 @@ class TodoStorageTest {
                        VALUES ('cal-disabled', 'single', 'https://dav.example.com/cal/disabled/', '停用待办', 1, 0, ?)""",
                     now,
                 )
+                tx.exec("UPDATE calendars SET declared_components = 'VTODO_ONLY'")
             }
         }
 
@@ -84,6 +85,42 @@ class TodoStorageTest {
             }
             return checkNotNull(todos.get(id))
         }
+    }
+
+    @Test
+    fun userWritesRecheckListPermissionsAndLeaveSyncAvailable() {
+        for (column in listOf("is_visible", "is_local_readonly", "remote_readonly", "todos_enabled", "remote_missing")) {
+            val h = Harness()
+            val todo = h.insertRawTodo("stale")
+            val value = if (column == "is_visible" || column == "todos_enabled") 0 else 1
+            h.db.transaction { it.exec("UPDATE calendars SET $column = ? WHERE id = 'cal-1'", value) }
+            assertThrows(IllegalStateException::class.java) {
+                h.todos.updateLocal(todo.id, "changed", TodoFields(summary = "changed"))
+            }
+            assertThrows(IllegalStateException::class.java) { h.todos.markDeletedLocal(todo.id) }
+            assertThrows(IllegalStateException::class.java) {
+                h.todos.insertLocal("cal-1", "new", "/new.ics", "ics")
+            }
+            assertEquals(todo, h.todos.get(todo.id))
+            assertNull(h.outbox.get(todo.id))
+            if (column != "remote_missing") {
+                h.todos.upsertFromRemote("cal-1", "remote", "/remote.ics", "e", "ics", "fp")
+                assertNotNull(h.todos.get(todo.id))
+            }
+        }
+    }
+
+    @Test
+    fun legacyAllowsExistingEditsButRejectsCreationAndMoveTarget() {
+        val h = Harness()
+        val todo = h.insertRawTodo("legacy")
+        h.db.transaction { it.exec("UPDATE calendars SET declared_components = 'VEVENT,VTODO', todo_compat = 'LEGACY' WHERE id IN ('cal-1', 'cal-2')") }
+        h.todos.updateLocal(todo.id, "edited", TodoFields(summary = "edited"))
+        assertThrows(IllegalStateException::class.java) { h.todos.insertLocal("cal-1", "new", "/new.ics", "ics") }
+        assertThrows(IllegalStateException::class.java) {
+            h.todos.updateLocal(todo.id, "moved", TodoFields(), targetCalendarId = "cal-2", targetHref = "/moved.ics")
+        }
+        assertEquals("cal-1", h.todos.get(todo.id)!!.calendarId)
     }
 
     // -----------------------------------------------------------------------------------------

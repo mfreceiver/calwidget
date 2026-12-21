@@ -1,12 +1,21 @@
 package cn.vectory.calwidget.data.settings
 
 import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.mutablePreferencesOf
+import androidx.datastore.preferences.core.stringPreferencesKey
 import cn.vectory.calwidget.core.domain.AllDayDurationOption
 import cn.vectory.calwidget.core.domain.QuickDurationOption
 import cn.vectory.calwidget.core.model.AppSettings
+import cn.vectory.calwidget.core.model.ContactNameOrder
+import cn.vectory.calwidget.core.model.ContactSort
+import cn.vectory.calwidget.core.model.PendingTodoListCreate
 import cn.vectory.calwidget.core.model.ReminderSpec
 import cn.vectory.calwidget.core.model.ThemeMode
+import cn.vectory.calwidget.core.model.TodoDefaultDue
+import cn.vectory.calwidget.core.model.TodoDefaultPriority
+import cn.vectory.calwidget.core.model.TodoDefaultReminder
+import cn.vectory.calwidget.core.model.TodoSortMode
 import cn.vectory.calwidget.core.model.WeekStart
 import cn.vectory.calwidget.core.sync.SyncIssue
 import cn.vectory.calwidget.core.sync.SyncIssueKind
@@ -43,6 +52,15 @@ class SettingsCodecTest {
             contactsServerSyncEnabled = true,
             contactsSystemSyncEnabled = true,
             todosServerSyncEnabled = true,
+            defaultTodoCalendarId = "tasks",
+            todoCompletedExpanded = true,
+            pendingTodoListCreate = PendingTodoListCreate("/dav/calendars/todo-abc/", "任务", 1_700_000_000_000L),
+            todoDefaultDue = TodoDefaultDue.TOMORROW,
+            todoDefaultReminder = TodoDefaultReminder.AT_DUE,
+            todoDefaultPriority = TodoDefaultPriority.HIGH,
+            todoSort = TodoSortMode.PRIORITY,
+            contactNameOrder = ContactNameOrder.GIVEN_FIRST,
+            contactSort = ContactSort.FAMILY,
         )
         assertTrue(settings.effectiveContactsSystemSyncEnabled)
         val prefs = mutablePreferencesOf()
@@ -51,6 +69,14 @@ class SettingsCodecTest {
         assertTrue(prefs[booleanPreferencesKey("contacts_server_sync_enabled")] == true)
         assertTrue(prefs[booleanPreferencesKey("contacts_system_sync_enabled")] == true)
         assertTrue(prefs[booleanPreferencesKey("todos_server_sync_enabled")] == true)
+        assertEquals("tasks", prefs[stringPreferencesKey("default_todo_calendar_id")])
+        assertTrue(prefs[booleanPreferencesKey("todo_completed_expanded")] == true)
+        assertEquals("tomorrow", prefs[stringPreferencesKey("todo_default_due")])
+        assertEquals("at_due", prefs[stringPreferencesKey("todo_default_reminder")])
+        assertEquals("high", prefs[stringPreferencesKey("todo_default_priority")])
+        assertEquals("priority", prefs[stringPreferencesKey("todo_sort")])
+        assertEquals("given_first", prefs[stringPreferencesKey("contact_name_order")])
+        assertEquals("family", prefs[stringPreferencesKey("contact_sort")])
         assertEquals(settings, SettingsCodec.decode(prefs))
     }
 
@@ -62,6 +88,8 @@ class SettingsCodecTest {
         assertNull(decoded.timedReminderMinutes)
         assertNull(decoded.allDayReminder)
         assertNull(decoded.defaultCalendarId)
+        assertNull(decoded.defaultTodoCalendarId)
+        assertFalse(prefs.asMap().containsKey(stringPreferencesKey("default_todo_calendar_id")))
     }
 
     @Test
@@ -73,6 +101,208 @@ class SettingsCodecTest {
         assertNull(SettingsCodec.decodeAllDayReminder("custom:x:y"))
         assertEquals(ThemeMode.SYSTEM, ThemeMode.fromStorageKey("nope"))
         assertEquals(WeekStart.MONDAY, WeekStart.fromStorageKey(null))
+    }
+
+    // ---- 1.1.0 套件偏好：旧设置（无新键）读取为默认；新枚举键非法时回落首值；空白默认待办清单 ID 视为未选择 ----
+
+    @Test
+    fun `旧设置没有新键时套件偏好全部读取为默认`() {
+        val prefs = mutablePreferencesOf(
+            stringPreferencesKey("default_calendar_id") to "cal-1",
+            booleanPreferencesKey("todos_server_sync_enabled") to true,
+        )
+        val decoded = SettingsCodec.decode(prefs)
+        assertEquals("cal-1", decoded.defaultCalendarId)
+        assertTrue(decoded.todosServerSyncEnabled)
+        assertNull(decoded.defaultTodoCalendarId)
+        assertFalse(decoded.todoCompletedExpanded)
+        assertNull(decoded.pendingTodoListCreate)
+        assertEquals(TodoDefaultDue.NONE, decoded.todoDefaultDue)
+        assertEquals(TodoDefaultReminder.NONE, decoded.todoDefaultReminder)
+        assertEquals(TodoDefaultPriority.NONE, decoded.todoDefaultPriority)
+        assertEquals(TodoSortMode.DUE, decoded.todoSort)
+        assertEquals(ContactNameOrder.FN, decoded.contactNameOrder)
+        assertEquals(ContactSort.DISPLAY, decoded.contactSort)
+        assertEquals(AppSettings.DEFAULT.copy(defaultCalendarId = "cal-1", todosServerSyncEnabled = true), decoded)
+    }
+
+    @Test
+    fun `套件枚举键按存储值解码，非法值回落首值`() {
+        val stored = mutablePreferencesOf(
+            stringPreferencesKey("todo_default_due") to "tomorrow",
+            stringPreferencesKey("todo_default_reminder") to "at_due",
+            stringPreferencesKey("todo_default_priority") to "low",
+            stringPreferencesKey("todo_sort") to "priority",
+            stringPreferencesKey("contact_name_order") to "family_first",
+            stringPreferencesKey("contact_sort") to "given",
+        )
+        val decoded = SettingsCodec.decode(stored)
+        assertEquals(TodoDefaultDue.TOMORROW, decoded.todoDefaultDue)
+        assertEquals(TodoDefaultReminder.AT_DUE, decoded.todoDefaultReminder)
+        assertEquals(TodoDefaultPriority.LOW, decoded.todoDefaultPriority)
+        assertEquals(TodoSortMode.PRIORITY, decoded.todoSort)
+        assertEquals(ContactNameOrder.FAMILY_FIRST, decoded.contactNameOrder)
+        assertEquals(ContactSort.GIVEN, decoded.contactSort)
+        val corrupted = mutablePreferencesOf(
+            stringPreferencesKey("todo_default_due") to "next_week",
+            stringPreferencesKey("todo_default_reminder") to "yes",
+            stringPreferencesKey("todo_default_priority") to "urgent",
+            stringPreferencesKey("todo_sort") to "name",
+            stringPreferencesKey("contact_name_order") to "last_first",
+            stringPreferencesKey("contact_sort") to "phone",
+        )
+        val fallback = SettingsCodec.decode(corrupted)
+        assertEquals(TodoDefaultDue.NONE, fallback.todoDefaultDue)
+        assertEquals(TodoDefaultReminder.NONE, fallback.todoDefaultReminder)
+        assertEquals(TodoDefaultPriority.NONE, fallback.todoDefaultPriority)
+        assertEquals(TodoSortMode.DUE, fallback.todoSort)
+        assertEquals(ContactNameOrder.FN, fallback.contactNameOrder)
+        assertEquals(ContactSort.DISPLAY, fallback.contactSort)
+    }
+
+    @Test
+    fun `默认待办清单 ID 空白在解码时视为未选择`() {
+        assertNull(SettingsCodec.decode(mutablePreferencesOf(stringPreferencesKey("default_todo_calendar_id") to "   ")).defaultTodoCalendarId)
+        assertNull(SettingsCodec.decode(mutablePreferencesOf(stringPreferencesKey("default_todo_calendar_id") to "")).defaultTodoCalendarId)
+        // 契约：encode 只按 null 删键，非 null 原样落盘；空串往返后仍读作未选择
+        val encoded = mutablePreferencesOf()
+        SettingsCodec.encode(encoded, AppSettings(defaultTodoCalendarId = "  "))
+        assertEquals("  ", encoded[stringPreferencesKey("default_todo_calendar_id")])
+        assertNull(SettingsCodec.decode(encoded).defaultTodoCalendarId)
+        SettingsCodec.encode(encoded, AppSettings(defaultTodoCalendarId = "tasks"))
+        assertEquals("tasks", SettingsCodec.decode(encoded).defaultTodoCalendarId)
+        SettingsCodec.encode(encoded, AppSettings(defaultTodoCalendarId = null))
+        assertFalse(encoded.asMap().containsKey(stringPreferencesKey("default_todo_calendar_id")))
+    }
+
+    // ---- 待决「新建待办清单」意图：三键全缺才是无意图；损坏意图只提示核对 ----
+
+    private val pendingHrefKey = stringPreferencesKey("pending_todo_list_create_href")
+    private val pendingNameKey = stringPreferencesKey("pending_todo_list_create_name")
+    private val pendingAtKey = longPreferencesKey("pending_todo_list_create_created_at_ms")
+
+    private fun pendingKeysPresent(prefs: androidx.datastore.preferences.core.Preferences): Set<String> =
+        prefs.asMap().keys.filter { it.name.startsWith("pending_todo_list_create_") }.map { it.name }.toSet()
+
+    @Test
+    fun `待决意图三键全缺才是无意图`() {
+        assertNull(SettingsCodec.decode(mutablePreferencesOf()).pendingTodoListCreate)
+        val prefs = mutablePreferencesOf()
+        SettingsCodec.encode(prefs, AppSettings.DEFAULT)
+        assertNull(SettingsCodec.decode(prefs).pendingTodoListCreate)
+        assertEquals(emptySet<String>(), pendingKeysPresent(prefs))
+    }
+
+    @Test
+    fun `待决意图完整三元组往返一致`() {
+        val intent = PendingTodoListCreate("/dav/calendars/todo-abc/", "任务", 1_700_000_000_000L)
+        val prefs = mutablePreferencesOf()
+        SettingsCodec.encode(prefs, AppSettings.DEFAULT.copy(pendingTodoListCreate = intent))
+        assertEquals("/dav/calendars/todo-abc/", prefs[pendingHrefKey])
+        assertEquals("任务", prefs[pendingNameKey])
+        assertEquals(1_700_000_000_000L, prefs[pendingAtKey])
+        assertEquals(intent, SettingsCodec.decode(prefs).pendingTodoListCreate)
+    }
+
+    @Test
+    fun `意图只有 href 时 name 与 createdAtMs 取缺省`() {
+        val prefs = mutablePreferencesOf(pendingHrefKey to "/dav/x/")
+        assertEquals(PendingTodoListCreate("/dav/x/", "", 0L), SettingsCodec.decode(prefs).pendingTodoListCreate)
+    }
+
+    @Test
+    fun `损坏意图：href 缺失但 name 或 createdAtMs 残留时解码为 href 空串的非空对象，不当作无意图`() {
+        val nameOnly = mutablePreferencesOf(pendingNameKey to "任务")
+        assertEquals(PendingTodoListCreate("", "", 0L), SettingsCodec.decode(nameOnly).pendingTodoListCreate)
+        val atOnly = mutablePreferencesOf(pendingAtKey to 7L)
+        assertEquals(PendingTodoListCreate("", "", 0L), SettingsCodec.decode(atOnly).pendingTodoListCreate)
+        val both = mutablePreferencesOf(pendingNameKey to "任务", pendingAtKey to 7L)
+        assertEquals(PendingTodoListCreate("", "", 0L), SettingsCodec.decode(both).pendingTodoListCreate)
+    }
+
+    @Test
+    fun `确认后清空意图会移除三键`() {
+        val prefs = mutablePreferencesOf()
+        SettingsCodec.encode(prefs, AppSettings.DEFAULT.copy(pendingTodoListCreate = PendingTodoListCreate("/dav/x/", "x", 1L)))
+        assertEquals(setOf(pendingHrefKey.name, pendingNameKey.name, pendingAtKey.name), pendingKeysPresent(prefs))
+        SettingsCodec.encode(prefs, AppSettings.DEFAULT)
+        assertEquals(emptySet<String>(), pendingKeysPresent(prefs))
+        assertNull(SettingsCodec.decode(prefs).pendingTodoListCreate)
+    }
+
+    // ---- compareAndSetPending：同一次更新内比对完整三元组 ----
+
+    @Test
+    fun `compareAndSetPending 命中：当前意图与 expected 完整三元组一致才写入 next`() {
+        val prefs = mutablePreferencesOf()
+        val intent = PendingTodoListCreate("/dav/a/", "A", 1L)
+        val next = PendingTodoListCreate("/dav/b/", "B", 2L)
+        // 无意图 → 登记新意图
+        assertTrue(SettingsCodec.compareAndSetPending(prefs, null, intent))
+        assertEquals(intent, SettingsCodec.decode(prefs).pendingTodoListCreate)
+        // 完整三元组一致 → 置换
+        assertTrue(SettingsCodec.compareAndSetPending(prefs, intent, next))
+        assertEquals(next, SettingsCodec.decode(prefs).pendingTodoListCreate)
+    }
+
+    @Test
+    fun `compareAndSetPending 命中时只触碰三个意图键，其他设置保持不变`() {
+        val intent = PendingTodoListCreate("/dav/a/", "A", 1L)
+        val next = PendingTodoListCreate("/dav/b/", "B", 2L)
+        val prefs = mutablePreferencesOf()
+        SettingsCodec.encode(prefs, AppSettings.DEFAULT.copy(showLunar = false, todoDefaultDue = TodoDefaultDue.TODAY, pendingTodoListCreate = intent))
+        assertTrue(SettingsCodec.compareAndSetPending(prefs, intent, next))
+        assertEquals(
+            AppSettings.DEFAULT.copy(showLunar = false, todoDefaultDue = TodoDefaultDue.TODAY, pendingTodoListCreate = next),
+            SettingsCodec.decode(prefs),
+        )
+    }
+
+    @Test
+    fun `compareAndSetPending 不命中：三元组任一字段不同或 expected 为 null 时都不写入`() {
+        val intent = PendingTodoListCreate("/dav/a/", "A", 1L)
+        val next = PendingTodoListCreate("/dav/b/", "B", 2L)
+        val stale = listOf(
+            null,
+            intent.copy(href = "/dav/other/"),
+            intent.copy(name = "B"),
+            intent.copy(createdAtMs = 2L),
+            PendingTodoListCreate("", "", 0L),
+        )
+        for (expected in stale) {
+            val prefs = mutablePreferencesOf()
+            SettingsCodec.encode(prefs, AppSettings.DEFAULT.copy(pendingTodoListCreate = intent))
+            val before = prefs.asMap().toMap()
+            assertFalse("expected=$expected", SettingsCodec.compareAndSetPending(prefs, expected, next))
+            assertEquals("expected=$expected", before, prefs.asMap().toMap())
+            assertEquals(intent, SettingsCodec.decode(prefs).pendingTodoListCreate)
+        }
+    }
+
+    @Test
+    fun `compareAndSetPending 清空：expected 命中后传 null 移除三键，重复清空幂等`() {
+        val intent = PendingTodoListCreate("/dav/a/", "A", 1L)
+        val prefs = mutablePreferencesOf()
+        SettingsCodec.encode(prefs, AppSettings.DEFAULT.copy(pendingTodoListCreate = intent))
+        assertTrue(SettingsCodec.compareAndSetPending(prefs, intent, null))
+        assertEquals(emptySet<String>(), pendingKeysPresent(prefs))
+        assertNull(SettingsCodec.decode(prefs).pendingTodoListCreate)
+        assertTrue(SettingsCodec.compareAndSetPending(prefs, null, null))
+        assertFalse(SettingsCodec.compareAndSetPending(prefs, intent, null))
+    }
+
+    @Test
+    fun `损坏意图不会被当作无意图覆盖：expected=null 时不命中，按损坏值比对才能清空`() {
+        // 契约：损坏意图统一解码为 PendingTodoListCreate("", "", 0L)（不携带残留的 name / createdAtMs），与 null 是不同状态
+        val prefs = mutablePreferencesOf(pendingNameKey to "任务", pendingAtKey to 5L)
+        val corrupted = PendingTodoListCreate("", "", 0L)
+        assertEquals(corrupted, SettingsCodec.decode(prefs).pendingTodoListCreate)
+        assertFalse(SettingsCodec.compareAndSetPending(prefs, null, PendingTodoListCreate("/dav/new/", "新", 9L)))
+        assertEquals(corrupted, SettingsCodec.decode(prefs).pendingTodoListCreate)
+        assertFalse(SettingsCodec.compareAndSetPending(prefs, PendingTodoListCreate("", "任务", 5L), null))
+        assertTrue(SettingsCodec.compareAndSetPending(prefs, corrupted, null))
+        assertEquals(emptySet<String>(), pendingKeysPresent(prefs))
+        assertNull(SettingsCodec.decode(prefs).pendingTodoListCreate)
     }
 
     // ---- 服务器同步开关：缺省保留 0.7.2 行为；通讯录系统同步依赖通讯录服务器同步，编解码两侧都强制联动 ----

@@ -101,7 +101,7 @@ class TodoRepository(
     private val safety: ResourceSafetyStore = ResourceSafetyStore(db, ResourceTableSet.TODO, clock),
     private val outbox: TodoOutboxRepository = TodoOutboxRepository(db, clock),
     private val recurrenceOps: TodoRecurrenceOpRepository = TodoRecurrenceOpRepository(db, clock),
-) {
+) : TodoListContents {
 
     fun get(id: String): TodoRecord? = db.transaction { tx -> tx.selectTodoById(id) }
 
@@ -208,6 +208,7 @@ class TodoRepository(
         require(targetHref.isNotBlank()) { "本地新建待办 targetHref 不能为空" }
         val now = clock()
         return db.transaction { tx ->
+            tx.requireUserTodoWritable(calendarId, newTask = true)
             if (!fields.parentUid.isNullOrBlank() && tx.wouldCreateParentCycleInTx(calendarId, uid, fields.parentUid)) {
                 throw IllegalStateException("子任务关系成环：uid=$uid, parentUid=${fields.parentUid}")
             }
@@ -277,6 +278,9 @@ class TodoRepository(
             check(!existing.isQuarantined) { "隔离待办只读，禁止修改：${existing.quarantineReason}" }
             check(!existing.isDeleted) { "已删除待办禁止修改：$id" }
             val nextCalendarId = targetCalendarId ?: existing.calendarId
+            // 冻结屏障（docs/DESIGN.md §14.5）：源清单与移动目标清单任一处于远端缺失冻结即拒绝，事务回滚、不产生 outbox
+            tx.requireUserTodoWritable(existing.calendarId)
+            if (nextCalendarId != existing.calendarId) tx.requireUserTodoWritable(nextCalendarId, newTask = true)
             val isMoving = nextCalendarId != existing.calendarId
             val isRruleModified = rruleChanged || fields.rrule != existing.rrule
 
@@ -375,6 +379,7 @@ class TodoRepository(
         val now = clock()
         return db.transaction { tx ->
             val existing = tx.selectTodoById(id) ?: return@transaction null
+            tx.requireUserTodoWritable(existing.calendarId)
             check(!tx.hasActiveRecurrenceOp(existing.id)) { "主任务存在活跃重复推进操作，禁止删除：$id" }
             val merged = outbox.enqueueInTx(
                 tx = tx,
@@ -697,6 +702,7 @@ class TodoRepository(
             check(existing.syncStatus == ResourceSyncStatus.CONFLICT || existing.syncStatus == ResourceSyncStatus.ERROR) {
                 "待办当前不是冲突/错误状态：${existing.syncStatus}"
             }
+            tx.requireUserTodoWritable(existing.calendarId)
             if (existing.conflictRemoteDeleted) {
                 val recreateHref = newTargetHrefForRecreate ?: existing.remoteHref
                     ?: throw IllegalStateException("远端已删重建时必须提供目标 href")
@@ -793,6 +799,7 @@ class TodoRepository(
         val now = clock()
         return db.transaction { tx ->
             val existing = tx.selectTodoById(id) ?: throw NoSuchElementException("待办不存在：$id")
+            tx.requireUserTodoWritable(existing.calendarId, newTask = true)
             val resolved = tx.applyKeepRemote(id, remoteFields, remoteContentFp, now)
                 ?: throw IllegalStateException("远端已删除，无法在恢复原行的同时另存副本：$id")
             val copy = TodoRecord(
@@ -847,9 +854,10 @@ class TodoRepository(
         }
     }
 
-    /** 物理删除待办行；若存在活跃 `todo_recurrence_ops`，禁止硬删并抛出 `IllegalStateException`。 */
+    /** 物理删除待办行；若存在活跃 `todo_recurrence_ops` 或所属清单处于冻结，禁止硬删并抛出 `IllegalStateException`。 */
     fun deleteHard(id: String): Boolean = db.transaction { tx ->
         check(!tx.hasActiveRecurrenceOp(id)) { "主任务存在活跃重复推进操作，禁止硬删：$id" }
+        tx.selectTodoById(id)?.let { tx.requireListWritable(it.calendarId) }
         tx.exec("DELETE FROM todos WHERE id = ?", id)
         tx.changes() > 0
     }
@@ -1034,6 +1042,9 @@ class TodoRepository(
             check(!master.isQuarantined) { "隔离待办只读，禁止完成推进：${master.quarantineReason}" }
             check(!master.isDeleted) { "已删除待办禁止完成推进：$masterId" }
             check(!tx.hasActiveRecurrenceOp(masterId)) { "主任务存在活跃重复推进操作，禁止再次完成：$masterId" }
+            // 冻结屏障（docs/DESIGN.md §14.5）：主任务与归档副本所属清单任一处于远端缺失冻结即拒绝，事务回滚
+            tx.requireUserTodoWritable(master.calendarId)
+            tx.requireUserTodoWritable(originCalendarId)
 
             // 1) 插入归档副本及 CREATE outbox
             val archive = TodoRecord(
@@ -1245,6 +1256,7 @@ class TodoRepository(
         check(existing.syncStatus == ResourceSyncStatus.CONFLICT || existing.syncStatus == ResourceSyncStatus.ERROR) {
             "待办当前不是冲突/错误状态：${existing.syncStatus}"
         }
+        requireUserTodoWritable(existing.calendarId)
         exec("DELETE FROM todo_outbox WHERE todo_id = ?", id)
         safety.clearPutAttemptsInTx(this, id)
         safety.clearRecreateBaselinesInTx(this, id)
@@ -1357,9 +1369,29 @@ class TodoRepository(
         return false
     }
 
+    /** 清单删除判空：`COUNT(*) WHERE calendar_id = ?`，不筛状态（含已完成、已取消、归档与隔离行）。 */
+    override fun countByCalendar(calendarId: String): Long = db.transaction { tx -> countByCalendar(tx, calendarId) }
+
+    /** 同 [countByCalendar]，在调用方事务内执行。 */
+    override fun countByCalendar(tx: SqlTx, calendarId: String): Long =
+        tx.query("SELECT COUNT(*) FROM todos WHERE calendar_id = ?", calendarId) { it.long(0) }.firstOrNull() ?: 0L
+
+    /** 该清单是否存在处于 CONFLICT 状态的任务（含已完成/归档行，不筛状态）。 */
+    override fun hasConflicts(tx: SqlTx, calendarId: String): Boolean =
+        tx.query("SELECT 1 FROM todos WHERE calendar_id = ? AND sync_status = ? LIMIT 1", calendarId, ResourceSyncStatus.CONFLICT.storageKey) {
+            it.long(0)
+        }.firstOrNull() != null
+
     companion object {
         const val DEFAULT_REMOTE_MASTER_DELETED_REASON = "主任务已被远端删除，请人工核对归档副本"
     }
+}
+
+/** 清单管理（docs/DESIGN.md §14.5 判空与依赖复核）对 `todos` 的只读窄接口；由 [TodoRepository] 实现。 */
+interface TodoListContents {
+    fun countByCalendar(calendarId: String): Long
+    fun countByCalendar(tx: SqlTx, calendarId: String): Long
+    fun hasConflicts(tx: SqlTx, calendarId: String): Boolean
 }
 
 private const val TODO_COLUMNS =
@@ -1375,6 +1407,25 @@ private const val SELECT_TODO = "SELECT $TODO_COLUMNS FROM todos"
 
 private fun SqlTx.selectTodoById(id: String): TodoRecord? =
     query("$SELECT_TODO WHERE id = ? LIMIT 1", id) { it.toTodoRecord() }.firstOrNull()
+
+/**
+ * 冻结屏障（docs/DESIGN.md §14.5「写保护」）：清单处于远端缺失冻结（`remote_missing = 1`，删除结果不明待核对）时，
+ * 任何本地待办写入（新建、编辑、移动、删除、冲突消解、重复推进、硬删）都在写事务内拒绝并抛 [IllegalStateException]，
+ * 使事务整体回滚且不产生 outbox / recurrence 记录。不存在的清单 ID 不受此守卫约束（由外键或后续读取处理）。
+ */
+internal fun SqlTx.requireListWritable(calendarId: String) {
+    val frozen = query(
+        "SELECT 1 FROM calendars WHERE id = ? AND remote_missing = 1 LIMIT 1", calendarId,
+    ) { it.long(0) }.firstOrNull() != null
+    check(!frozen) { "清单处于删除待核对状态（远端缺失冻结），禁止写入待办：$calendarId" }
+}
+
+internal fun SqlTx.requireUserTodoWritable(calendarId: String, newTask: Boolean = false) {
+    val calendar = selectCalendarById(calendarId) ?: throw IllegalStateException("清单不存在：$calendarId")
+    check(calendar.canWriteTodo(newTask)) {
+        "清单当前不可写入待办：$calendarId"
+    }
+}
 
 private fun SqlTx.selectTodoByHref(calendarId: String, href: String): TodoRecord? =
     query(

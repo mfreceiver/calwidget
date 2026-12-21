@@ -336,4 +336,50 @@ class AddressBookRepositoryTest {
             assertTrue(f.repo.list().isEmpty())
         }
     }
+
+    // ------------------------------------------------------------------- 本地展示覆盖（显隐 / 配色）
+
+    @Test
+    fun visibilityAndLocalColorRoundTripAndSurviveRediscovery() {
+        withFixture { f ->
+            // 新插入行：默认可见、无本地配色
+            val inserted = f.repo.upsert(fresh(AB_WORK, URL_WORK).copy(isVisible = false, localColor = "#112233"))
+            assertFalse(inserted.isVisible)
+            assertEquals("#112233", inserted.localColor)
+            assertFalse(f.repo.get(AB_WORK)!!.isVisible)
+            assertEquals("#112233", f.repo.getByRemoteUrl(URL_WORK)!!.localColor)
+            assertEquals(listOf(0, "#112233"), f.query("SELECT is_visible, local_color FROM addressbooks") { listOf(it.long(0).toInt(), it.string(1)) }.single())
+
+            // 重新发现走整行 upsert（入参是发现得到的默认值）：显隐与配色保留现值
+            f.tick()
+            val rediscovered = f.repo.upsert(fresh(AB_WORK, URL_WORK, "Work").copy(remoteReadonly = true))
+            assertFalse(rediscovered.isVisible)
+            assertEquals("#112233", rediscovered.localColor)
+            assertTrue(rediscovered.remoteReadonly)
+            assertEquals("Work", rediscovered.displayName)
+
+            // updateVisibility / updateLocalColor 只改各自的列
+            f.tick()
+            val shown = f.repo.updateVisibility(AB_WORK, true)
+            assertTrue(shown!!.isVisible)
+            assertEquals("#112233", shown.localColor)
+            assertEquals(f.now, shown.updatedAtMs)
+            val recolored = f.repo.updateLocalColor(AB_WORK, "#AABBCC")
+            assertEquals("#AABBCC", recolored!!.localColor)
+            assertTrue(recolored.isVisible)
+            assertTrue(recolored.remoteReadonly)
+
+            // 颜色 null 恢复默认
+            val reset = f.repo.updateLocalColor(AB_WORK, null)
+            assertNull(reset!!.localColor)
+            assertEquals(listOf(1, null), f.query("SELECT is_visible, local_color FROM addressbooks") { listOf(it.long(0).toInt(), it.stringOrNull(1)) }.single())
+
+            // 不存在的 id：返回 null、不抛异常、不改动其他行
+            f.repo.upsert(fresh(AB_HOME, URL_HOME))
+            assertNull(f.repo.updateVisibility("nope", false))
+            assertNull(f.repo.updateLocalColor("nope", "#000000"))
+            assertEquals(listOf(true, true), f.repo.list().map { it.isVisible })
+            assertEquals(listOf(null, null), f.repo.list().map { it.localColor })
+        }
+    }
 }

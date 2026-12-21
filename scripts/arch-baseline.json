@@ -62,16 +62,11 @@
     {
       "from": "app.ui",
       "to": "app.reminder",
-      "count": 2
-    },
-    {
-      "from": "app.ui",
-      "to": "app.root",
       "count": 1
     },
     {
       "from": "app.ui",
-      "to": "app.widget",
+      "to": "app.root",
       "count": 1
     },
     {
@@ -190,7 +185,7 @@
       "app/src/main/kotlin/cn/vectory/calwidget/ui/quickcreate/QuickCreateHost.kt": 3,
       "app/src/main/kotlin/cn/vectory/calwidget/ui/quickcreate/QuickCreateViewModel.kt": 2,
       "app/src/main/kotlin/cn/vectory/calwidget/ui/settings/AccountSettingsViewModel.kt": 3,
-      "app/src/main/kotlin/cn/vectory/calwidget/ui/settings/CalendarManagementViewModel.kt": 2,
+      "app/src/main/kotlin/cn/vectory/calwidget/ui/settings/CalendarManagementViewModel.kt": 1,
       "app/src/main/kotlin/cn/vectory/calwidget/ui/settings/SyncSettingsViewModel.kt": 1,
       "app/src/main/kotlin/cn/vectory/calwidget/widget/WidgetAgendaLoader.kt": 3
     }
@@ -206,7 +201,6 @@
       "app/src/main/kotlin/cn/vectory/calwidget/ui/editor/FullEditorViewModel.kt": 1,
       "app/src/main/kotlin/cn/vectory/calwidget/ui/quickcreate/QuickCreateViewModel.kt": 1,
       "app/src/main/kotlin/cn/vectory/calwidget/ui/settings/AccountSettingsViewModel.kt": 1,
-      "app/src/main/kotlin/cn/vectory/calwidget/ui/settings/CalendarManagementViewModel.kt": 1,
       "app/src/main/kotlin/cn/vectory/calwidget/ui/settings/SyncSettingsViewModel.kt": 1
     }
   },

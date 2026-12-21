@@ -20,7 +20,9 @@ internal const val ACCOUNT_COLUMNS =
 internal const val CALENDAR_COLUMNS =
     "id, account_id, remote_url, display_name, remote_color, local_color, is_visible, is_local_readonly, remote_readonly, " +
         "supports_sync_token, ctag, sync_token, sort_order, updated_at_ms, " +
-        "declared_components, events_enabled, todos_enabled, events_initialized, todos_initialized, channel_revision"
+        "declared_components, events_enabled, todos_enabled, events_initialized, todos_initialized, channel_revision, " +
+        // v8：混合集合待办兼容授权（OFF/LEGACY/ON）与远端缺席冻结位
+        "todo_compat, remote_missing"
 internal const val EVENT_COLUMNS =
     "id, calendar_id, uid, remote_href, etag, icalendar_data, summary, description, location, is_all_day, start_epoch_ms, end_epoch_ms, " +
         "all_day_start_date, all_day_end_date_excl, timezone_id, is_floating, rrule, recurrence_id, reminder_minutes, sync_status, " +
@@ -67,6 +69,9 @@ internal fun SqlRow.toCalendar(): Calendar = Calendar(
     eventsInitialized = bool(17),
     todosInitialized = bool(18),
     channelRevision = long(19),
+    // v8：存储键与枚举名一致；未知键回落 OFF（与迁移 DEFAULT 'OFF' 一致）
+    todoCompat = Calendar.todoCompatOf(stringOrNull(20)),
+    remoteMissing = bool(21),
 )
 
 internal fun SqlRow.toEvent(): Event = Event(

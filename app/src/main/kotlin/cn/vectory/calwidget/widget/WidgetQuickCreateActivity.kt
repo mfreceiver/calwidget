@@ -52,6 +52,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -67,21 +68,29 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import cn.vectory.calwidget.core.caldav.HrefNormalizer
 import cn.vectory.calwidget.core.ical.VTodoDraft
 import cn.vectory.calwidget.core.ical.VTodoEditor
 import cn.vectory.calwidget.core.ical.VTodoTime
+import cn.vectory.calwidget.core.model.Account
 import cn.vectory.calwidget.core.model.AppSettings
 import cn.vectory.calwidget.core.model.Calendar
 import cn.vectory.calwidget.core.model.CalendarColor
 import cn.vectory.calwidget.core.model.ThemeMode
+import cn.vectory.calwidget.core.model.TodoDefaultReminder
+import cn.vectory.calwidget.core.model.TodoListPolicy
+import cn.vectory.calwidget.core.storage.AccountRepository
 import cn.vectory.calwidget.core.storage.CalendarRepository
 import cn.vectory.calwidget.core.storage.SqlDatabase
 import cn.vectory.calwidget.core.storage.TodoRepository
-import cn.vectory.calwidget.core.sync.SyncSource
+import cn.vectory.calwidget.core.sync.SyncCoordinator
 import cn.vectory.calwidget.core.sync.toTodoFields
 import cn.vectory.calwidget.data.settings.SettingsRepository
+import cn.vectory.calwidget.data.settings.todoFallbackMessage
 import cn.vectory.calwidget.di.SuiteMutationDispatcher
 import cn.vectory.calwidget.ui.editor.DraftHandoff
 import cn.vectory.calwidget.ui.navigation.DeepLink
@@ -98,6 +107,7 @@ import kotlinx.coroutines.withContext
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
+import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.UUID
 import javax.inject.Inject
@@ -107,15 +117,24 @@ class WidgetQuickCreateActivity : AppCompatActivity() {
     @Inject lateinit var settingsRepository: SettingsRepository
     @Inject lateinit var db: SqlDatabase
     @Inject lateinit var calendars: CalendarRepository
+    @Inject lateinit var accounts: AccountRepository
+    @Inject lateinit var todos: TodoRepository
+    @Inject lateinit var syncCoordinator: SyncCoordinator
     @Inject lateinit var mutationDispatcher: SuiteMutationDispatcher
 
     private val quickCreate: QuickCreateHost by viewModels()
-    private val todoRepo by lazy { TodoRepository(db) }
     private val todoEditor by lazy { VTodoEditor() }
 
     private var switchableDraft by mutableStateOf(SwitchableQuickCreateDraft())
     private var currentWidgetId: Int = 0
     private var readActiveEventTitle: (() -> String)? = null
+
+    /** 已初始化/刷新后的可写待办清单候选（按 TodoListPolicy 排序）。 */
+    private var todoLists by mutableStateOf<List<Calendar>>(emptyList())
+    private var todoListsLoaded by mutableStateOf(false)
+    private var todoSaving by mutableStateOf(false)
+    private var todoError by mutableStateOf<String?>(null)
+    private var todoFallbackMessage by mutableStateOf<String?>(null)
 
     companion object {
         const val EXTRA_DATE = "date"
@@ -157,52 +176,116 @@ class WidgetQuickCreateActivity : AppCompatActivity() {
                 ThemeMode.LIGHT -> false
                 ThemeMode.DARK -> true
             }
+            val sessionId = request?.sessionId
             val draft = switchableDraft
             val scope = rememberCoroutineScope()
+            var resumeTick by remember { mutableStateOf(0) }
+            val lifecycleOwner = LocalLifecycleOwner.current
+            DisposableEffect(lifecycleOwner, sessionId) {
+                val observer = LifecycleEventObserver { _, event ->
+                    if (event == Lifecycle.Event.ON_RESUME) resumeTick++
+                }
+                lifecycleOwner.lifecycle.addObserver(observer)
+                onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+            }
 
-            var writableTodoLists by remember { mutableStateOf<List<Calendar>>(emptyList()) }
-            var listsLoaded by remember { mutableStateOf(false) }
-            var savingTodo by remember { mutableStateOf(false) }
-            var todoError by remember { mutableStateOf<String?>(null) }
-
-            LaunchedEffect(draft.activeMode, draft.isSwitchable, currentWidgetId) {
-                if (draft.activeMode == QuickCreateMode.TODO || draft.isSwitchable) {
-                    val loaded = withContext(Dispatchers.IO) {
-                        try {
-                            calendars.list().filter { it.isTodoEditable }
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            Log.w(TAG, "加载可写待办清单失败", e)
-                            emptyList()
-                        }
+            // TODO 模式首次进入或切换回来时加载/刷新资格；只做一次预填，不因返回重复预填。
+            LaunchedEffect(
+                sessionId,
+                draft.activeMode,
+                draft.isSwitchable,
+                resumeTick,
+                settings.todosServerSyncEnabled,
+                settings.defaultTodoCalendarId,
+            ) {
+                if (sessionId == null || draft.activeMode != QuickCreateMode.TODO) return@LaunchedEffect
+                val loaded = withContext(Dispatchers.IO) {
+                    try {
+                        loadQuickTodo()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w(TAG, "加载待办快捷创建清单失败", e)
+                        null
                     }
-                    writableTodoLists = loaded
-                    listsLoaded = true
-                    if (switchableDraft.todoDraft.calendarId == null && loaded.isNotEmpty()) {
-                        // 默认清单：优先独立 VTODO 集合，其次混合 / 未声明集合（保持排序）
-                        val preferred = Calendar.preferIndependentTodoLists(loaded)
-                        val defaultList = settings.defaultCalendarId?.takeIf { id -> loaded.any { it.id == id } }
-                            ?: preferred.first().id
-                        switchableDraft = switchableDraft.updateTodoDraft { it.copy(calendarId = defaultList) }
+                }
+                if (quickCreate.request.value?.sessionId != sessionId) return@LaunchedEffect
+                if (loaded == null) {
+                    todoLists = emptyList()
+                    todoListsLoaded = true
+                    todoError = "加载待办清单失败，请重试"
+                    return@LaunchedEffect
+                }
+                todoLists = loaded.candidates
+                todoListsLoaded = true
+                todoError = null
+                val current = switchableDraft.todoDraft
+                if (!current.initialized) {
+                    if (loaded.account == null) {
+                        // 无账户时禁保存且不初始化目标；账户恢复后再首次初始化。
+                        todoFallbackMessage = null
+                        return@LaunchedEffect
+                    }
+                    val now = ZonedDateTime.now(ZoneId.systemDefault())
+                    val initialized = initializeTodoQuickDraft(
+                        draft = current,
+                        settings = loaded.settings,
+                        accountId = loaded.account.id,
+                        accountGeneration = loaded.account.accountGeneration,
+                        rows = loaded.candidates,
+                        now = now,
+                    ).copy(anchorDate = now.toLocalDate())
+                    val resolution = TodoListPolicy.resolve(loaded.settings, loaded.candidates)
+                    val fallback = if (initialized.fallbackConsumed) {
+                        null
+                    } else {
+                        todoFallbackMessage(resolution, loaded.candidates)
+                    }
+                    todoFallbackMessage = fallback
+                    switchableDraft = switchableDraft.updateTodoDraft {
+                        initialized.copy(fallbackConsumed = true)
+                    }
+                } else {
+                    var next = current
+                    if (next.anchorDate == null) next = next.copy(anchorDate = LocalDate.now())
+                    val account = loaded.account
+                    if (account == null) {
+                        // 身份不可用：旧目标不可自动沿用，待账户恢复后重新选择。
+                        next = next.copy(calendarId = null, accountGeneration = null)
+                    } else if (next.accountGeneration != account.accountGeneration) {
+                        // 账户换代：清目标并要求重新确认，保留用户其余输入与已有初始化标记。
+                        next = next.copy(
+                            calendarId = null,
+                            accountGeneration = account.accountGeneration,
+                        )
+                    }
+                    if (next != current) {
+                        switchableDraft = switchableDraft.updateTodoDraft { next }
                     }
                 }
             }
 
             CalWidgetTheme(darkTheme = darkTheme, dynamicColor = settings.dynamicColor) {
-                if (draft.activeMode == QuickCreateMode.TODO) {
+                val currentDraft = switchableDraft
+                if (currentDraft.activeMode == QuickCreateMode.TODO) {
+                    val todoDraft = currentDraft.todoDraft
+                    val selected = todoLists.firstOrNull { it.id == todoDraft.calendarId }
+                    val noCandidates = todoListsLoaded && todoLists.isEmpty()
                     TodoQuickCreateCard(
-                        draft = draft,
-                        todoLists = writableTodoLists,
-                        listsLoaded = listsLoaded,
-                        saving = savingTodo,
+                        draft = currentDraft,
+                        todoLists = todoLists,
+                        listsLoaded = todoListsLoaded,
+                        noCandidates = noCandidates,
+                        selectedList = selected,
+                        saving = todoSaving,
                         error = todoError,
+                        fallbackMessage = todoFallbackMessage,
                         onTitleChange = { title ->
                             todoError = null
                             switchableDraft = switchableDraft.updateTitle(title)
                         },
                         onSwitchToEvent = {
-                            if (draft.isSwitchable) {
+                            if (currentDraft.isSwitchable) {
                                 todoError = null
                                 val currentTitle = switchableDraft.sharedTitle
                                 request?.let { session ->
@@ -212,49 +295,94 @@ class WidgetQuickCreateActivity : AppCompatActivity() {
                             }
                         },
                         onDuePresetChange = { preset ->
-                            switchableDraft = switchableDraft.updateTodoDraft { it.copy(duePreset = preset) }
+                            todoError = null
+                            val today = LocalDate.now()
+                            switchableDraft = switchableDraft.updateTodoDraft {
+                                it.selectDue(preset, date = null, today = today)
+                            }
                         },
                         onCustomDateChange = { date ->
+                            todoError = null
+                            val today = LocalDate.now()
                             switchableDraft = switchableDraft.updateTodoDraft {
-                                it.copy(duePreset = TodoDuePreset.CUSTOM, customDate = date)
+                                it.selectDue(TodoDuePreset.CUSTOM, date = date, today = today)
                             }
                         },
                         onPriorityChange = { priority ->
+                            todoError = null
                             switchableDraft = switchableDraft.updateTodoDraft { it.copy(priority = priority) }
+                        },
+                        onReminderCancel = {
+                            todoError = null
+                            switchableDraft = switchableDraft.updateTodoDraft {
+                                it.copy(reminderCancelled = true)
+                            }
                         },
                         onCalendarChange = { calendarId ->
                             todoError = null
-                            switchableDraft = switchableDraft.updateTodoDraft { it.copy(calendarId = calendarId) }
+                            val generation = accountGenerationForSelection()
+                            switchableDraft = switchableDraft.updateTodoDraft {
+                                it.copy(
+                                    calendarId = calendarId,
+                                    accountGeneration = generation ?: it.accountGeneration,
+                                )
+                            }
                         },
                         onSave = {
+                            if (todoSaving) return@TodoQuickCreateCard
                             val title = switchableDraft.sharedTitle.trim()
-                            val selectedCalendarId = switchableDraft.todoDraft.calendarId
+                            val snapshot = switchableDraft.todoDraft
                             if (title.isEmpty()) {
                                 todoError = "请输入待办标题"
                                 return@TodoQuickCreateCard
                             }
-                            if (selectedCalendarId == null) {
-                                todoError = "当前没有可编辑的待办清单"
+                            if (!snapshot.initialized) {
+                                todoError = "当前没有可用的待办清单"
                                 return@TodoQuickCreateCard
                             }
-                            if (savingTodo) return@TodoQuickCreateCard
-                            savingTodo = true
+                            if (selected == null) {
+                                todoError = "所选清单已不可用，请重新选择"
+                                return@TodoQuickCreateCard
+                            }
+                            val activeSessionId = quickCreate.request.value?.sessionId
+                            todoSaving = true
                             todoError = null
                             scope.launch {
-                                val result = saveTodo(
-                                    title = title,
-                                    calendarId = selectedCalendarId,
-                                    todoDraft = switchableDraft.todoDraft,
-                                )
-                                savingTodo = false
-                                if (result == null) {
+                                val outcome = saveTodo(title = title, draft = snapshot)
+                                if (quickCreate.request.value?.sessionId != activeSessionId) {
+                                    return@launch
+                                }
+                                todoSaving = false
+                                if (outcome.saved) {
                                     mutationDispatcher.notifyChanged()
                                     request?.let { quickCreate.close(it.sessionId, saved = true) }
                                     finish()
                                 } else {
-                                    todoError = result
+                                    todoError = outcome.message
+                                    outcome.updatedLists?.let { todoLists = it }
+                                    if (outcome.resetTarget) {
+                                        switchableDraft = switchableDraft.updateTodoDraft { td ->
+                                            td.copy(
+                                                calendarId = null,
+                                                accountGeneration = outcome.accountGeneration,
+                                            )
+                                        }
+                                    }
                                 }
                             }
+                        },
+                        onOpenTodoLists = {
+                            startActivity(DeepLink.intent(this@WidgetQuickCreateActivity, Routes.SETTINGS_TODO_LISTS))
+                            finish()
+                        },
+                        onOpenTodoSync = {
+                            startActivity(
+                                DeepLink.intent(
+                                    this@WidgetQuickCreateActivity,
+                                    Routes.settingsSync(Routes.FOCUS_TODOS),
+                                ),
+                            )
+                            finish()
                         },
                         onCancel = {
                             request?.let { quickCreate.close(it.sessionId) }
@@ -279,7 +407,7 @@ class WidgetQuickCreateActivity : AppCompatActivity() {
                                 },
                                 onSaved = { if (quickCreate.close(session.sessionId, saved = true)) finish() },
                                 onCancelled = { if (quickCreate.close(session.sessionId)) finish() },
-                                headerContent = if (draft.isSwitchable) {
+                                headerContent = if (currentDraft.isSwitchable) {
                                     {
                                         Row(
                                             modifier = Modifier
@@ -337,21 +465,28 @@ class WidgetQuickCreateActivity : AppCompatActivity() {
         } else {
             switchableDraft.sharedTitle
         }
-        val sameActiveSession = incomingWidgetId == currentWidgetId &&
-            isSwitchable == switchableDraft.isSwitchable &&
-            (isSwitchable || initialMode == switchableDraft.activeMode) &&
+        val sameWidget = incomingWidgetId != 0 && incomingWidgetId == currentWidgetId
+        val sameMode = isSwitchable == switchableDraft.isSwitchable &&
+            (isSwitchable || initialMode == switchableDraft.activeMode)
+        val sameActiveSession = sameWidget && sameMode &&
             quickCreate.request.value != null
         if (sameActiveSession) {
-            // 同一挂件重复点击：保留双草稿与现有日程编辑器，仅同步标题，绝不清空用户已输入内容
+            // 同一挂件同一会话重复点击：保留双草稿与现有日程编辑器，仅同步标题，绝不清空用户已输入内容
             switchableDraft = switchableDraft.updateTitle(currentActiveTitle)
             return
         }
-        val preservedTitle = if (isSwitchable && incomingWidgetId == currentWidgetId) {
+        val preservedTitle = if (isSwitchable && sameWidget) {
             currentActiveTitle
         } else {
             ""
         }
         currentWidgetId = incomingWidgetId
+        lastLoadedAccountGeneration = null
+        todoLists = emptyList()
+        todoListsLoaded = false
+        todoSaving = false
+        todoError = null
+        todoFallbackMessage = null
         switchableDraft = SwitchableQuickCreateDraft(
             activeMode = initialMode,
             isSwitchable = isSwitchable,
@@ -366,48 +501,121 @@ class WidgetQuickCreateActivity : AppCompatActivity() {
         )
     }
 
+    private fun accountGenerationForSelection(): Int? = lastLoadedAccountGeneration
+
+    private var lastLoadedAccountGeneration: Int? = null
+
+    private data class QuickTodoLoad(
+        val account: Account?,
+        val settings: AppSettings,
+        val candidates: List<Calendar>,
+    )
+
+    private suspend fun loadQuickTodo(): QuickTodoLoad {
+        val account = accounts.get()
+        val settings = settingsRepository.current()
+        val rows = calendars.list()
+        val candidates = if (account == null) {
+            emptyList()
+        } else {
+            TodoListPolicy.candidates(settings, account.id, rows)
+        }
+        lastLoadedAccountGeneration = account?.accountGeneration
+        return QuickTodoLoad(account, settings, candidates)
+    }
+
+    private data class TodoSaveOutcome(
+        val saved: Boolean,
+        val message: String? = null,
+        val updatedLists: List<Calendar>? = null,
+        val resetTarget: Boolean = false,
+        val accountGeneration: Int? = null,
+    )
+
     private suspend fun saveTodo(
         title: String,
-        calendarId: String,
-        todoDraft: TodoQuickDraft,
-    ): String? = withContext(Dispatchers.IO) {
+        draft: TodoQuickDraft,
+    ): TodoSaveOutcome = withContext(Dispatchers.IO) {
         try {
-            val cal = calendars.get(calendarId) ?: return@withContext "所选待办清单不存在"
-            if (!cal.isTodoEditable) return@withContext "所选待办清单当前不可写"
-            val zone = ZoneId.systemDefault()
-            val today = LocalDate.now(zone)
-            val now = Instant.now()
-            val dueDate = todoDraft.resolveDueDate(today)
-            val uid = UUID.randomUUID().toString()
-            val targetHref = HrefNormalizer.collectionResourcePath(cal.remoteUrl, "$uid.ics")
-                ?: return@withContext "所属清单路径无效"
-            val vtodoDraft = VTodoDraft(
-                summary = title,
-                status = "NEEDS-ACTION",
-                priority = todoDraft.priority.rfcValue,
-                due = dueDate?.let { VTodoTime.AllDay(it) },
-            )
-            val ics = todoEditor.create(vtodoDraft, uid, now, zone)
-            val index = todoEditor.index(ics, uid, zone)
-            todoRepo.insertLocal(
-                calendarId = cal.id,
-                uid = uid,
-                targetHref = targetHref,
-                icalendarData = ics,
-                fields = index.toTodoFields(),
-            )
-            null
+            var outcome: TodoSaveOutcome? = null
+            syncCoordinator.runExclusive {
+                val account = accounts.get()
+                val settings = settingsRepository.current()
+                val rows = calendars.list()
+                val candidates = if (account == null) {
+                    emptyList()
+                } else {
+                    TodoListPolicy.candidates(settings, account.id, rows)
+                }
+                val generation = account?.accountGeneration
+                if (account == null || draft.accountGeneration == null || draft.accountGeneration != generation) {
+                    outcome = TodoSaveOutcome(
+                        saved = false,
+                        message = "所选清单已不可用，请重新选择",
+                        updatedLists = candidates,
+                        resetTarget = true,
+                        accountGeneration = generation,
+                    )
+                    return@runExclusive
+                }
+                val selectedId = draft.calendarId
+                val selected = selectedId?.let { id -> candidates.firstOrNull { it.id == id } }
+                if (selected == null) {
+                    outcome = TodoSaveOutcome(
+                        saved = false,
+                        message = "所选清单已不可用，请重新选择",
+                        updatedLists = candidates,
+                        accountGeneration = generation,
+                    )
+                    return@runExclusive
+                }
+                val now = Instant.now()
+                val zone = ZoneId.systemDefault()
+                val today = now.atZone(zone).toLocalDate()
+                val effectiveDraft = if (draft.anchorDate == null) draft.copy(anchorDate = today) else draft
+                val dueDate = effectiveDraft.resolveDueDate(today)
+                val reminders = effectiveDraft.reminders()
+                val uid = UUID.randomUUID().toString()
+                val targetHref = HrefNormalizer.collectionResourcePath(selected.remoteUrl, "$uid.ics")
+                    ?: run {
+                        outcome = TodoSaveOutcome(
+                            saved = false,
+                            message = "所属清单路径无效",
+                            updatedLists = candidates,
+                            accountGeneration = generation,
+                        )
+                        return@runExclusive
+                    }
+                val vtodoDraft = VTodoDraft(
+                    summary = title,
+                    status = "NEEDS-ACTION",
+                    priority = effectiveDraft.priority.rfcValue,
+                    due = dueDate?.let { VTodoTime.AllDay(it) },
+                    reminders = reminders,
+                )
+                val ics = todoEditor.create(vtodoDraft, uid, now, zone)
+                val index = todoEditor.index(ics, uid, zone)
+                todos.insertLocal(
+                    calendarId = selected.id,
+                    uid = uid,
+                    targetHref = targetHref,
+                    icalendarData = ics,
+                    fields = index.toTodoFields(),
+                )
+                outcome = TodoSaveOutcome(saved = true)
+            }
+            outcome ?: TodoSaveOutcome(saved = false, message = "保存待办失败，请重试")
         } catch (e: CancellationException) {
             throw e
         } catch (e: IllegalStateException) {
             Log.w(TAG, "快捷创建待办状态错误", e)
-            e.message ?: "当前状态不允许保存待办"
+            TodoSaveOutcome(saved = false, message = e.message ?: "当前状态不允许保存待办")
         } catch (e: IllegalArgumentException) {
             Log.w(TAG, "快捷创建待办参数错误", e)
-            e.message ?: "待办内容无效，请检查后重试"
+            TodoSaveOutcome(saved = false, message = e.message ?: "待办内容无效，请检查后重试")
         } catch (e: Exception) {
             Log.w(TAG, "快捷创建待办失败", e)
-            "保存待办失败，请重试"
+            TodoSaveOutcome(saved = false, message = "保存待办失败，请重试")
         }
     }
 }
@@ -440,22 +648,35 @@ private fun TodoQuickCreateCard(
     draft: SwitchableQuickCreateDraft,
     todoLists: List<Calendar>,
     listsLoaded: Boolean,
+    noCandidates: Boolean,
+    selectedList: Calendar?,
     saving: Boolean,
     error: String?,
+    fallbackMessage: String?,
     onTitleChange: (String) -> Unit,
     onSwitchToEvent: () -> Unit,
     onDuePresetChange: (TodoDuePreset) -> Unit,
     onCustomDateChange: (LocalDate) -> Unit,
     onPriorityChange: (TodoQuickPriority) -> Unit,
+    onReminderCancel: () -> Unit,
     onCalendarChange: (String) -> Unit,
     onSave: () -> Unit,
+    onOpenTodoLists: () -> Unit,
+    onOpenTodoSync: () -> Unit,
     onCancel: () -> Unit,
 ) {
     val context = LocalContext.current
-    val today = remember { LocalDate.now() }
+    val today = LocalDate.now()
+    val todoDraft = draft.todoDraft
+    val anchor = todoDraft.anchorDate ?: today
     var menuExpanded by remember { mutableStateOf(false) }
-    val selectedList = todoLists.firstOrNull { it.id == draft.todoDraft.calendarId }
     val dateFmt = remember { DateTimeFormatter.ofPattern("M月d日") }
+    val customSeed = todoDraft.customDate ?: today
+    val currentDueDate = todoDraft.resolveDueDate(today)
+    val reminderActive = todoDraft.reminderPreset == TodoDefaultReminder.AT_DUE &&
+        !todoDraft.reminderCancelled && currentDueDate != null
+    val invalidSelection = listsLoaded && !noCandidates &&
+        todoDraft.calendarId != null && selectedList == null
 
     Box(
         modifier = Modifier
@@ -522,6 +743,14 @@ private fun TodoQuickCreateCard(
                     enabled = !saving,
                 )
 
+                if (fallbackMessage != null) {
+                    Text(
+                        text = fallbackMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
                         text = "截止日期",
@@ -533,30 +762,64 @@ private fun TodoQuickCreateCard(
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         TodoDuePreset.entries.forEach { preset ->
-                            val label = if (preset == TodoDuePreset.CUSTOM && draft.todoDraft.duePreset == TodoDuePreset.CUSTOM) {
-                                (draft.todoDraft.customDate ?: today).format(dateFmt)
-                            } else {
-                                preset.label
+                            val label = when (preset) {
+                                TodoDuePreset.NONE -> preset.label
+                                TodoDuePreset.TODAY -> "今天 ${dateFmt.format(anchor)}"
+                                TodoDuePreset.TOMORROW -> "明天 ${dateFmt.format(anchor.plusDays(1))}"
+                                TodoDuePreset.CUSTOM -> if (todoDraft.duePreset == TodoDuePreset.CUSTOM) {
+                                    dateFmt.format(todoDraft.customDate ?: today)
+                                } else {
+                                    preset.label
+                                }
                             }
                             FilterChip(
-                                selected = draft.todoDraft.duePreset == preset,
+                                selected = todoDraft.duePreset == preset,
+                                enabled = !saving,
                                 onClick = {
                                     if (preset == TodoDuePreset.CUSTOM) {
-                                        val seed = draft.todoDraft.customDate ?: today
                                         DatePickerDialog(
                                             context,
                                             { _, year, month, day ->
                                                 onCustomDateChange(LocalDate.of(year, month + 1, day))
                                             },
-                                            seed.year,
-                                            seed.monthValue - 1,
-                                            seed.dayOfMonth,
+                                            customSeed.year,
+                                            customSeed.monthValue - 1,
+                                            customSeed.dayOfMonth,
                                         ).show()
                                     } else {
                                         onDuePresetChange(preset)
                                     }
                                 },
                                 label = { Text(label) },
+                            )
+                        }
+                    }
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "提醒",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        val reminderText = when {
+                            currentDueDate == null -> "无截止日期（不提醒）"
+                            reminderActive -> "当天 09:00"
+                            else -> "不提醒"
+                        }
+                        if (reminderActive) {
+                            TodoQuickReminderSummary(
+                                text = reminderText,
+                                onCancel = { if (!saving) onReminderCancel() },
+                            )
+                        } else {
+                            Text(
+                                text = reminderText,
+                                style = MaterialTheme.typography.bodyMedium,
                             )
                         }
                     }
@@ -571,7 +834,8 @@ private fun TodoQuickCreateCard(
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         TodoQuickPriority.entries.forEach { level ->
                             FilterChip(
-                                selected = draft.todoDraft.priority == level,
+                                selected = todoDraft.priority == level,
+                                enabled = !saving,
                                 onClick = { onPriorityChange(level) },
                                 label = { Text(level.label) },
                             )
@@ -589,18 +853,35 @@ private fun TodoQuickCreateCard(
                         CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
                     } else if (todoLists.isEmpty()) {
                         Text(
-                            text = "当前没有可编辑的待办清单",
+                            text = "当前没有可用的待办清单",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error,
                         )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = onOpenTodoLists,
+                                enabled = !saving,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("前往清单管理")
+                            }
+                            OutlinedButton(
+                                onClick = onOpenTodoSync,
+                                enabled = !saving,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("前往同步设置")
+                            }
+                        }
                     } else {
                         Box {
                             OutlinedButton(
                                 onClick = { menuExpanded = true },
+                                enabled = !saving,
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
-                                val dotColor = selectedList?.let { Color(CalendarColor.parseArgb(it.effectiveColor).toInt()) }
-                                    ?: MaterialTheme.colorScheme.primary
+                                val dotColor = selectedList?.let { Color(CalendarColor.parseArgb(it.effectiveColor)) }
+                                    ?: MaterialTheme.colorScheme.outline
                                 Box(
                                     modifier = Modifier
                                         .size(10.dp)
@@ -621,7 +902,7 @@ private fun TodoQuickCreateCard(
                                 onDismissRequest = { menuExpanded = false },
                             ) {
                                 todoLists.forEach { cal ->
-                                    val dotColor = Color(CalendarColor.parseArgb(cal.effectiveColor).toInt())
+                                    val dotColor = Color(CalendarColor.parseArgb(cal.effectiveColor))
                                     DropdownMenuItem(
                                         text = {
                                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -642,6 +923,13 @@ private fun TodoQuickCreateCard(
                                     )
                                 }
                             }
+                        }
+                        if (invalidSelection) {
+                            Text(
+                                text = "所选清单已不可用，请重新选择",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
                         }
                     }
                 }
@@ -666,7 +954,7 @@ private fun TodoQuickCreateCard(
                     Spacer(Modifier.width(8.dp))
                     Button(
                         onClick = onSave,
-                        enabled = !saving && todoLists.isNotEmpty(),
+                        enabled = !saving && selectedList != null && !noCandidates,
                     ) {
                         if (saving) {
                             CircularProgressIndicator(
@@ -681,5 +969,13 @@ private fun TodoQuickCreateCard(
                 }
             }
         }
+    }
+}
+
+@Composable
+internal fun TodoQuickReminderSummary(text: String, onCancel: () -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(text, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+        TextButton(onClick = onCancel) { Text("取消提醒") }
     }
 }

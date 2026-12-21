@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.SystemClock
 import android.util.Log
+import cn.vectory.calwidget.core.domain.AlarmIdCodec
 import cn.vectory.calwidget.core.domain.AlarmIdentity
 import cn.vectory.calwidget.core.domain.PlannedAlarm
 import cn.vectory.calwidget.core.domain.PlannedTodoAlarm
@@ -16,6 +17,8 @@ import cn.vectory.calwidget.core.series.Completeness
 import cn.vectory.calwidget.core.storage.CalendarRepository
 import cn.vectory.calwidget.core.storage.ReminderRead
 import cn.vectory.calwidget.core.storage.SeriesRepository
+import cn.vectory.calwidget.core.storage.Snooze
+import cn.vectory.calwidget.core.storage.SnoozeRepository
 import cn.vectory.calwidget.core.storage.TodoRepository
 import cn.vectory.calwidget.data.OCCURRENCE_READ_BUDGET
 import cn.vectory.calwidget.data.OCCURRENCE_RETRY_SECONDS
@@ -110,6 +113,14 @@ object ReminderScheduler {
         val output = AndroidReminderOutput(context.applicationContext)
         AppGraph.reminderDeps().snoozes.removeCalendar(calendarId).forEach(output::cancel)
         output.cancelCalendarNotices(calendarId)
+    }
+
+    /** 关闭待办兼容时只撤销该集合的待办延后与通知，保留日程提醒与延后。 */
+    suspend fun hideTodos(context: Context, calendarId: String, snoozes: SnoozeRepository) = lock.withLock {
+        val output = AndroidReminderOutput(context.applicationContext)
+        filterTodoSnoozes(calendarId, snoozes.list())
+            .forEach { row -> if (snoozes.removeIfCurrent(row)) output.cancel(row) }
+        output.cancelTodoNotices(calendarId)
     }
 
     private fun delivery(context: Context, deps: AppGraph.ReminderDeps) = ReminderDelivery(
@@ -311,11 +322,15 @@ internal fun readTodoPlan(
     return ReminderPlanner.planTodos(
         now = now,
         candidates = candidates,
-        isCalendarVisible = { calId -> calMap[calId]?.let { it.isVisible && it.todosEnabled } == true },
+        isCalendarVisible = { calId -> calMap[calId]?.let { it.isVisible && it.todosEnabled && !it.remoteMissing } == true },
         wasFired = isFired,
         emitSnoozes = true,
     )
 }
+
+/** 关闭待办兼容时仅选取该集合的待办延后；日程延后与其它集合保持不变。 */
+internal fun filterTodoSnoozes(calendarId: String, rows: List<Snooze>) =
+    rows.filter { it.calendarId == calendarId && AlarmIdCodec.decodeIdentity(it.alarmKey) is AlarmIdentity.TodoAlarm }
 
 internal fun readReminderCandidates(series: SeriesRepository, now: Instant, zone: ZoneId): ReminderRead =
     series.queryReminderCandidates(

@@ -276,7 +276,7 @@ internal class ReminderDelivery(
             return null
         }
         if (todo.effectiveDueEpochMs == null) return null
-        val calendar = calendarRepo.get(todo.calendarId)?.takeIf { it.isVisible && it.todosEnabled } ?: return null
+        val calendar = calendarRepo.get(todo.calendarId)?.takeIf { it.isVisible && it.todosEnabled && !it.remoteMissing } ?: return null
         val matched = extractTodoAlarmCandidates(todo, todoEditor, zone).any { candidate ->
             candidate.slotKey == identity.slotKey &&
                 candidate.alarmKey == identity.alarmKey &&
@@ -329,7 +329,7 @@ internal class ReminderDelivery(
         val resolved = read.result
         if (resolved is ResolveResult.Indeterminate) return retryIf(resolved.reason.isRetryable())
         val occurrence = (resolved as? ResolveResult.Found)?.occurrence ?: return DeliveryResult.DONE
-        val calendar = read.calendar?.takeIf { it.isVisible } ?: return DeliveryResult.DONE
+        val calendar = read.calendar?.takeIf { it.isVisible && it.eventsEnabled && !it.remoteMissing } ?: return DeliveryResult.DONE
         if (occurrence.ownerEvent.id != request.ref.eventId && occurrence.seriesMasterEvent?.id != request.ref.eventId) {
             return DeliveryResult.DONE
         }
@@ -363,7 +363,7 @@ internal class ReminderDelivery(
 private fun retryIf(retry: Boolean): DeliveryResult = if (retry) DeliveryResult.RETRY else DeliveryResult.DONE
 
 private fun validatedNotice(read: DetailRead, appointment: AlarmAppointment, zone: ZoneId): ReminderNotice? {
-    val calendar = read.calendar?.takeIf { it.isVisible } ?: return null
+    val calendar = read.calendar?.takeIf { it.isVisible && it.eventsEnabled && !it.remoteMissing } ?: return null
     val occurrence = (read.result as? ResolveResult.Found)?.occurrence ?: return null
     if (occurrence.id != appointment.id.occurrenceId || calendar.id != occurrence.id.seriesKey.calendarId) return null
     val alarm = occurrence.effective.alarms.singleOrNull { it.index == appointment.id.index && it.trigger == appointment.id.trigger }

@@ -70,14 +70,26 @@ class TodoSyncEngine(
     private val ids: () -> String = { UUID.randomUUID().toString() },
     private val editor: VTodoEditor = VTodoEditor(),
 ) {
-    /** 推送所有活跃重复推进日志与到期 `todo_outbox`。 */
-    suspend fun pushPending(systemZone: ZoneId = ZoneId.systemDefault()): TodoSyncReport {
+    /**
+     * 推送所有活跃重复推进日志与到期 `todo_outbox`。
+     *
+     * 删除屏障（docs/DESIGN.md §14.5）：[skipCalendarIds] 内的清单（远端缺失冻结、或仍有未决创建意图的同源路径）上，
+     * 其 `todo_outbox` 已由 [TodoOutboxRepository.listDue] 按清单过滤，这里再按清单暂停**引用这些清单的**重复推进日志
+     * （原集合、归档集合任一命中即跳过，不做远端读写）；其他清单的推送照常进行。
+     */
+    suspend fun pushPending(
+        systemZone: ZoneId = ZoneId.systemDefault(),
+        skipCalendarIds: Set<String> = emptySet(),
+    ): TodoSyncReport {
         val state = MutableReport()
 
         // 1. 先收敛活跃重复待办两步日志（互斥保护：相关主任务与归档由 advancer 接管）
         val protectedMasterIds = mutableSetOf<String>()
         val protectedArchiveIds = mutableSetOf<String>()
         for (op in recurrenceOps.listActive()) {
+            if (op.originCalendarId in skipCalendarIds) continue
+            val archiveCalendarId = op.archiveTodoId?.let { todos.get(it)?.calendarId }
+            if (archiveCalendarId != null && archiveCalendarId in skipCalendarIds) continue
             protectedMasterIds += op.masterTodoId
             op.archiveTodoId?.let { protectedArchiveIds += it }
             when (advancer.reconcileRemoteOp(client, op, systemZone)) {
@@ -104,6 +116,8 @@ class TodoSyncEngine(
                 outbox.complete(op.todoId, op.generation)
                 continue
             }
+            // 源清单与目标清单（移动）任一属于本轮排除的清单：不推送、不改退避，条目原样留到解冻 / 清理之后
+            if (todo.calendarId in skipCalendarIds || op.targetCalendarId in skipCalendarIds || op.oldCalendarId in skipCalendarIds) continue
             if (todo.isQuarantined && op.opKind != ResourceOpKind.DELETE) {
                 failPermanent(op, state, "隔离待办只读，禁止推送：${todo.quarantineReason}", SyncIssueKind.INVALID_TARGET)
                 continue

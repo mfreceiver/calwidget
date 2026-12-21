@@ -2,6 +2,7 @@ package cn.vectory.calwidget.ui.todos
 
 import cn.vectory.calwidget.core.ical.RruleSummaryFormatter
 import cn.vectory.calwidget.core.model.Calendar
+import cn.vectory.calwidget.core.model.TodoSortMode
 import cn.vectory.calwidget.core.storage.ResourceSyncStatus
 import cn.vectory.calwidget.core.storage.TodoRecord
 import java.time.Instant
@@ -101,6 +102,32 @@ val TodoRecordComparator: Comparator<TodoRecord> = Comparator { a, b ->
 }
 
 /**
+ * 按偏好返回列表排序比较器（第 3 轮契约 §3.3）：
+ * - [TodoSortMode.DUE]：有效截止 → RFC 优先级 → 创建时间 → ID；
+ * - [TodoSortMode.PRIORITY]：RFC 优先级 → 有效截止 → 创建时间 → ID。
+ * 无截止排最后，RFC 1..9 升序、其余（含 0 / 非法）视为 10；不使用相减避免溢出。
+ */
+fun todoRecordComparator(mode: TodoSortMode): Comparator<TodoRecord> = when (mode) {
+    TodoSortMode.DUE -> TodoRecordComparator
+    TodoSortMode.PRIORITY -> Comparator { a, b ->
+        val priorityCmp = rfcPrioritySortKey(a.priority).compareTo(rfcPrioritySortKey(b.priority))
+        if (priorityCmp != 0) return@Comparator priorityCmp
+        val aDue = a.effectiveDueEpochMs
+        val bDue = b.effectiveDueEpochMs
+        val dueCmp = when {
+            aDue == null && bDue == null -> 0
+            aDue == null -> 1
+            bDue == null -> -1
+            else -> aDue.compareTo(bDue)
+        }
+        if (dueCmp != 0) return@Comparator dueCmp
+        val createdCmp = a.createdAtMs.compareTo(b.createdAtMs)
+        if (createdCmp != 0) return@Comparator createdCmp
+        a.id.compareTo(b.id)
+    }
+}
+
+/**
  * 判定单条待办所属截止分组。
  * - 无有效截止（含仅 `DTSTART` 无 `DUE`/`DURATION`）：[TodoDueGroup.UNDATED]
  * - 全天 `DUE;VALUE=DATE`：当日结束前为 [TodoDueGroup.TODAY]，次日本地午夜转 [TodoDueGroup.OVERDUE]
@@ -145,9 +172,11 @@ fun buildTodoListProjection(
     activeRecurrenceMasterIds: Set<String> = emptySet(),
     nowMs: Long,
     zone: ZoneId = ZoneId.systemDefault(),
+    sort: TodoSortMode = TodoSortMode.DUE,
 ): TodoListProjection {
+    val comparator = todoRecordComparator(sort)
     val visibleCalendars = calendars
-        .filter { it.isVisible && it.todosEnabled }
+        .filter { it.isVisible && it.todosEnabled && !it.remoteMissing }
         .associateBy { it.id }
 
     val visibleTodos = todos.filter { !it.isDeleted && it.calendarId in visibleCalendars }
@@ -232,7 +261,7 @@ fun buildTodoListProjection(
         visited: MutableSet<String>,
     ) {
         if (!visited.add(node.id)) return
-        val children = childrenByParentId[node.id].orEmpty().sortedWith(TodoRecordComparator)
+        val children = childrenByParentId[node.id].orEmpty().sortedWith(comparator)
         val isCollapsed = children.isNotEmpty() && node.id in collapsedIds
         val indentLevel = depth.coerceAtMost(MAX_VISUAL_INDENT_LEVEL)
         val depthBadge = if (depth > MAX_VISUAL_INDENT_LEVEL) "层级 $depth" else null
@@ -270,7 +299,7 @@ fun buildTodoListProjection(
 
     val sections = ArrayList<TodoGroupSection>()
     for (group in TodoDueGroup.entries) {
-        val groupRoots = rootByGroup.getValue(group).sortedWith(TodoRecordComparator)
+        val groupRoots = rootByGroup.getValue(group).sortedWith(comparator)
         if (groupRoots.isEmpty()) continue
         val flattened = ArrayList<TodoTreeItem>()
         for (root in groupRoots) {

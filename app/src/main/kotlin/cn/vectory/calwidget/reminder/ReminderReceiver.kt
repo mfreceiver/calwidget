@@ -247,23 +247,37 @@ internal class AndroidReminderOutput(private val context: Context) : ReminderOut
 
     fun cancelCalendarNotices(calendarId: String) {
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
-        val lookupOwner = AppGraph::noticeOwnerCalendarId
         for (notice in manager.activeNotifications) {
             val tag = notice.tag ?: continue
-            val ownerCalendar = when (val identity = AlarmIdCodec.decodeIdentity(tag)) {
-                is AlarmIdentity.EventAlarm -> identity.alarmId.occurrenceId.seriesKey.calendarId
-                is AlarmIdentity.TodoAlarm -> lookupOwner(null, identity.todoId)
-                null -> {
-                    val legacySeries = tag.takeIf { it.startsWith("legacy-snooze-fire.") }
-                        ?.removePrefix("legacy-snooze-fire.")?.let(DefaultOccurrenceIdCodec::decode)?.seriesKey
-                    legacySeries?.calendarId ?: tag.let {
-                        val split = it.lastIndexOf('|')
-                        if (split < 0 || legacyNotificationId(it) != notice.id) null
-                        else lookupOwner(it.substring(0, split), null)
-                    }
+            if (ownerCalendarOf(tag, notice.id) == calendarId) notifications.cancel(tag, notice.id)
+        }
+    }
+
+    /** 仅撤销该集合的待办提醒通知；日程通知与延后提醒保持不变。 */
+    fun cancelTodoNotices(calendarId: String) {
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        for (notice in manager.activeNotifications) {
+            val tag = notice.tag ?: continue
+            if (AlarmIdCodec.decodeIdentity(tag) !is AlarmIdentity.TodoAlarm) continue
+            if (ownerCalendarOf(tag, notice.id) == calendarId) notifications.cancel(tag, notice.id)
+        }
+    }
+
+    /** 通知 tag 所属集合；AppGraph 的 owner 定位只在这里引用一次。 */
+    private fun ownerCalendarOf(tag: String, noticeId: Int): String? {
+        val lookupOwner = AppGraph::noticeOwnerCalendarId
+        return when (val identity = AlarmIdCodec.decodeIdentity(tag)) {
+            is AlarmIdentity.EventAlarm -> identity.alarmId.occurrenceId.seriesKey.calendarId
+            is AlarmIdentity.TodoAlarm -> lookupOwner(null, identity.todoId)
+            null -> {
+                val legacySeries = tag.takeIf { it.startsWith("legacy-snooze-fire.") }
+                    ?.removePrefix("legacy-snooze-fire.")?.let(DefaultOccurrenceIdCodec::decode)?.seriesKey
+                legacySeries?.calendarId ?: tag.let {
+                    val split = it.lastIndexOf('|')
+                    if (split < 0 || legacyNotificationId(it) != noticeId) null
+                    else lookupOwner(it.substring(0, split), null)
                 }
             }
-            if (ownerCalendar == calendarId) notifications.cancel(tag, notice.id)
         }
     }
 

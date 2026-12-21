@@ -51,7 +51,7 @@ data class TodoRecurrenceOpRecord(
 class TodoRecurrenceOpRepository(
     private val db: SqlDatabase,
     private val clock: () -> Long = System::currentTimeMillis,
-) {
+) : TodoListRecurrences {
 
     /**
      * 创建一条 `PENDING` 状态的两步操作日志（冻结原 `master_generation` / `origin_rrule` / 预期推进值）。
@@ -242,9 +242,48 @@ class TodoRecurrenceOpRepository(
         tx.hasActiveRecurrenceOp(masterTodoId)
     }
 
+    /**
+     * 该清单是否存在重复待办操作日志（docs/DESIGN.md §14.5「依赖」：含主任务、归档与原集合）：
+     * 按原集合（`origin_calendar_id`）、主任务与归档副本的任务归属（`master_todo_id` / `archive_todo_id → todos.calendar_id`）
+     * 以及主任务 / 归档路径落在该集合路径之下（`remote_url` 前缀，含绝对 URL 退化为路径部分）全部引用判断。
+     */
+    /** 同 [hasOperationsForCalendar]，在自开的短事务内执行（供同步引擎的删除屏障在事务外调用）。 */
+    fun hasOperationsForCalendar(calendarId: String): Boolean = db.transaction { tx -> hasOperationsForCalendar(tx, calendarId) }
+
+    override fun hasOperationsForCalendar(tx: SqlTx, calendarId: String): Boolean {
+        val remoteUrl = tx.query("SELECT remote_url FROM calendars WHERE id = ? LIMIT 1", calendarId) {
+            it.stringOrNull(0)
+        }.firstOrNull()
+        val prefixes = remoteUrl?.let { listOfNotNull(it, it.pathOnlyIfAbsolute()) }.orEmpty()
+        val hrefClauses = prefixes.joinToString(" OR ") { "(master_href LIKE ? || '%' OR archive_href LIKE ? || '%')" }
+        val hrefArgs = prefixes.flatMap { listOf(it, it) }.toTypedArray()
+        val rows = tx.query(
+            """SELECT 1 FROM todo_recurrence_ops o
+               WHERE o.origin_calendar_id = ?
+                  OR EXISTS (SELECT 1 FROM todos t WHERE t.id = o.master_todo_id AND t.calendar_id = ?)
+                  OR EXISTS (SELECT 1 FROM todos t WHERE t.id = o.archive_todo_id AND t.calendar_id = ?)
+                  ${if (hrefClauses.isNotEmpty()) "OR $hrefClauses" else ""}
+               LIMIT 1""",
+            calendarId, calendarId, calendarId, *hrefArgs,
+        ) { it.long(0) }
+        return rows.firstOrNull() != null
+    }
+
+    private fun String.pathOnlyIfAbsolute(): String? {
+        val scheme = indexOf("://")
+        if (scheme <= 0) return null
+        val pathStart = indexOf('/', scheme + 3)
+        return if (pathStart >= 0) substring(pathStart) else "/"
+    }
+
     companion object {
         const val DEFAULT_MASTER_DELETED_REASON = "主任务已被删除，请人工核对归档副本"
     }
+}
+
+/** 清单管理（docs/DESIGN.md §14.5「依赖」）对重复待办操作日志的只读窄接口；由 [TodoRecurrenceOpRepository] 实现。 */
+interface TodoListRecurrences {
+    fun hasOperationsForCalendar(tx: SqlTx, calendarId: String): Boolean
 }
 
 private const val RECURRENCE_OP_COLUMNS =

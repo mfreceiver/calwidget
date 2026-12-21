@@ -1,5 +1,7 @@
 package cn.vectory.calwidget.ui.contacts
 
+import cn.vectory.calwidget.core.model.AppSettings
+import cn.vectory.calwidget.core.model.ContactNameOrder
 import cn.vectory.calwidget.core.storage.AddressBookRecord
 import cn.vectory.calwidget.core.storage.ContactRecord
 import cn.vectory.calwidget.core.storage.ResourceSyncStatus
@@ -222,6 +224,61 @@ class ContactsViewModelTest {
         assertEquals(listOf("2"), filterContacts(items, "design").map { it.id })
         assertTrue(filterContacts(items, "不存在").isEmpty())
         assertEquals("隔离", items[1].badgeText)
+    }
+
+    private fun item(id: String, displayName: String, sortKey: String = displayName, rawDisplayName: String? = null) = ContactListItem(
+        id = id,
+        addressbookId = "ab",
+        addressBookName = "默认",
+        displayName = displayName,
+        avatarInitial = displayName.take(1),
+        subtitle = "",
+        primaryPhone = null,
+        primaryEmail = null,
+        org = null,
+        title = null,
+        note = null,
+        isQuarantined = false,
+        quarantineReason = null,
+        isConflict = false,
+        addressBookReadonly = false,
+        sortKey = sortKey,
+        rawDisplayName = rawDisplayName,
+    )
+
+    @Test
+    fun searchMatchesBothRawFnAndReorderedDisplayName() {
+        // 「姓在前」显示：标题按 N 的 family/given 重排为 "Smith John"，原始 FN "John Q. Smith" 仍须可搜
+        val presentation = contactPresentation(
+            settings = AppSettings(contactNameOrder = ContactNameOrder.FAMILY_FIRST),
+            fn = "John Q. Smith",
+            family = "Smith",
+            given = "John",
+            phone = null,
+            email = null,
+        )
+        assertEquals("Smith John", presentation.title)
+        val row = item("1", displayName = presentation.title, sortKey = presentation.sortKey, rawDisplayName = "John Q. Smith")
+        assertEquals(listOf("1"), filterContacts(listOf(row), "Q.").map { it.id })
+        assertEquals(listOf("1"), filterContacts(listOf(row), "john q").map { it.id })
+        assertEquals(listOf("1"), filterContacts(listOf(row), "Smith John").map { it.id })
+        assertEquals(listOf("1"), filterContacts(listOf(row), "smith").map { it.id })
+        assertTrue(filterContacts(listOf(row), "Bob").isEmpty())
+    }
+
+    @Test
+    fun unicodeSortTiesFallBackToIdRegardlessOfInputOrder() {
+        // NFC 与 NFD 的 "é" 在 lowercase 后仍不同；这里用完全相同的键制造并列，顺序只由 ID 决定
+        val a = item("c-2", displayName = "Zoé", sortKey = "zoé")
+        val b = item("c-10", displayName = "Zoe\u0301", sortKey = "zoé")
+        val c = item("c-1", displayName = "Zoé", sortKey = "zoé")
+        val forward = listOf(a, b, c).sortedWith(contactListOrder()).map { it.id }
+        val backward = listOf(c, b, a).sortedWith(contactListOrder()).map { it.id }
+        assertEquals(listOf("c-1", "c-10", "c-2"), forward)
+        assertEquals(forward, backward)
+        // 无姓名者始终垫底
+        val empty = item("c-0", displayName = EMPTY_CONTACT_NAME, sortKey = "")
+        assertEquals(listOf("c-1", "c-10", "c-2", "c-0"), listOf(empty, a, b, c).sortedWith(contactListOrder()).map { it.id })
     }
 
     @Test

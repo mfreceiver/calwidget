@@ -1,9 +1,18 @@
 package cn.vectory.calwidget
 
+import android.content.Context
+import cn.vectory.calwidget.di.CollectionVisibilityEffects
+import dagger.Module
+import dagger.Provides
+import dagger.hilt.InstallIn
+import dagger.hilt.android.qualifiers.ApplicationContext
+import dagger.hilt.components.SingletonComponent
+
 import android.Manifest
 import android.app.Application
 import android.content.pm.PackageManager
 import android.os.SystemClock
+import android.util.Log
 import androidx.core.content.ContextCompat
 import cn.vectory.calwidget.core.caldav.CalDavClient
 import cn.vectory.calwidget.core.caldav.CalDavCredentials
@@ -25,12 +34,15 @@ import cn.vectory.calwidget.core.storage.SystemContactLinkRepository
 import cn.vectory.calwidget.core.storage.TodoRepository
 import cn.vectory.calwidget.core.sync.ContactSyncEngine
 import cn.vectory.calwidget.core.sync.SyncCoordinator
+import cn.vectory.calwidget.core.sync.TodoListEffects
+import cn.vectory.calwidget.core.sync.TodoListManager
 import cn.vectory.calwidget.data.credential.CredentialStore
 import cn.vectory.calwidget.data.settings.SettingsRepository
 import cn.vectory.calwidget.data.settings.applyAppCompatNightModeOnce
 import cn.vectory.calwidget.data.sync.SyncScheduler
 import cn.vectory.calwidget.di.AppGraph
 import cn.vectory.calwidget.di.SuiteMutationDispatcher
+import kotlinx.coroutines.CancellationException
 import cn.vectory.calwidget.reminder.ReminderScheduler
 import cn.vectory.calwidget.syncadapter.AndroidContactsProviderStore
 import cn.vectory.calwidget.R
@@ -68,6 +80,8 @@ class CalWidgetApplication : Application() {
     @Inject lateinit var calDavClient: CalDavClient
     @Inject lateinit var db: SqlDatabase
     @Inject lateinit var mutationDispatcher: SuiteMutationDispatcher
+    @Inject lateinit var todoListManager: TodoListManager
+    @Inject lateinit var todoListEffects: TodoListEffects
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private lateinit var syncToggleCoordinator: SyncToggleCoordinator
@@ -82,8 +96,11 @@ class CalWidgetApplication : Application() {
             this, credentialStore, settingsRepository, syncCoordinator, events, series, snoozes, fired, calendars, outbox, calDavClient,
             todos = TodoRepository(db), todoEditor = VTodoEditor(),
         )
+        // 清单管理在协调器锁内登记的「清单已变化」通知统一在锁外送回套件（刷新挂件 / 提醒链 / 按需首拉）
+        syncCoordinator.listEffects = todoListEffects
         syncToggleCoordinator = SyncToggleCoordinator(this)
         reconcileContactsSystemAccount()
+        recoverPendingTodoListCreate()
         syncStatusObserverHandle = syncToggleCoordinator.registerObserver {
             reconcileContactsSystemAccount()
         }
@@ -99,6 +116,24 @@ class CalWidgetApplication : Application() {
         ContactsSyncAdapterRuntime.syncRequester = ::requestContactsSystemSync
         mutationDispatcher.onMutated = rerender
         ReminderScheduler.rescheduleAll(this)
+    }
+
+    /**
+     * 启动时只读恢复待决的「新建待办清单」意图（docs/DESIGN.md §14.3）：在协调器排他锁内核实服务器状态，
+     * 发现已存在的集合则合并登记并清待决，缺席则留给用户按原路径重试；绝不发 MKCALENDAR / PROPPATCH / DELETE。
+     * 恢复失败不影响启动（下次同步持锁时或用户再次打开清单面板会重试）。
+     */
+    private fun recoverPendingTodoListCreate() {
+        appScope.launch {
+            try {
+                todoListManager.recoverPendingCreate()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // 启动恢复是尽力而为：结果不明时保持待决，由后续同步或用户操作收尾
+                Log.w(TAG, "启动时恢复待决的清单创建失败", e)
+            }
+        }
     }
 
     /** 接管开启时向系统 SyncAdapter 加急请求一次通讯录同步（摄入 + 桥接）；接管关闭时静默忽略。 */
@@ -336,3 +371,17 @@ class CalWidgetApplication : Application() {
 
 /** SyncAdapter 刚结束后，其自身镜像写入触发的「系统通讯录变化」通知不再回环请求同步的静默窗口。 */
 private const val SYNC_SETTLE_WINDOW_MS = 10_000L
+
+private const val TAG = "CalWidgetApplication"
+
+@Module
+@InstallIn(SingletonComponent::class)
+object CollectionVisibilityModule {
+    @Provides
+    fun provideEffects(@ApplicationContext context: Context, snoozes: SnoozeRepository): CollectionVisibilityEffects =
+        object : CollectionVisibilityEffects {
+            override suspend fun hideCalendar(id: String) = ReminderScheduler.hideCalendar(context, id)
+            override suspend fun invalidateCalendar(id: String) = WidgetUpdater.invalidateCalendar(context, id)
+            override suspend fun hideTodos(id: String) = ReminderScheduler.hideTodos(context, id, snoozes)
+        }
+}

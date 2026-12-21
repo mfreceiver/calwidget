@@ -17,7 +17,17 @@ data class DavResponse(
      * 服务器没有承诺落盘；对 PUT / DELETE 而言 202 不能结算为成功（资源可能从未创建），一律保持未决、转重试。
      */
     val isSuccess: Boolean get() = code in 200..299 && code != 202
-    val isRedirect: Boolean get() = code in listOf(301, 302, 303, 307, 308)
+    /**
+     * 允许手动同源跟随的重定向状态：301 / 302 / 303 / 307 / 308（通用客户端、CalDAV / CardDAV 发现链据此跟随到同源地址；
+     * 304 / 305 / 306 等其余 3xx 不是重定向，照常作为 HTTP 状态交给调用方）。集合写请求与集合探测不用它，见 [isAnyRedirect]。
+     */
+    val isRedirect: Boolean get() = code == 301 || code == 302 || code == 303 || code == 307 || code == 308
+
+    /**
+     * 任何 3xx：单发的集合写请求与清单管理的集合读取拒绝全部 3xx——无论服务器给出的是常见的 301/302/307/308 还是 300/304/305/306 等，
+     * 都不得自动改写到其它地址，也不得把别的地址上的结果当作目标的结果。
+     */
+    val isAnyRedirect: Boolean get() = code in 300..399
 
     /**
      * 单成员写请求（PUT / DELETE）被服务器**确定处理**的状态码：200 / 201 / 204。

@@ -4,6 +4,7 @@ import cn.vectory.calwidget.core.caldav.DiscoveredCalendar
 import cn.vectory.calwidget.core.caldav.RemoteCalendarComponents
 import cn.vectory.calwidget.core.model.Account
 import cn.vectory.calwidget.core.model.Calendar
+import cn.vectory.calwidget.core.model.TodoCompat
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
@@ -73,16 +74,23 @@ class CalendarImportTest {
         val now = 1_700_000_000_000L
         fun row(components: RemoteCalendarComponents) =
             CalendarImport.toCalendar(calendar().copy(declaredComponents = components), 0, now)
-        // 独立待办集合只开待办通道；纯日程集合只开日程通道；混合 / 未声明两者都开。
-        val tasks = row(RemoteCalendarComponents.VTODO)
-        assertEquals(Calendar.DeclaredComponents.VTODO, tasks.declaredComponents)
+        // 完整默认矩阵：VEVENT / BOTH / ABSENT 仅开日程；VTODO_ONLY 仅开待办；UNKNOWN / 旧 VTODO / VTODO_MIXED / OTHER 两者都关。
+        val tasks = row(RemoteCalendarComponents.VTODO_ONLY)
+        assertEquals(Calendar.DeclaredComponents.VTODO_ONLY, tasks.declaredComponents)
         assertTrue(!tasks.eventsEnabled && tasks.todosEnabled)
-        val work = row(RemoteCalendarComponents.VEVENT)
-        assertTrue(work.eventsEnabled && !work.todosEnabled)
-        for (components in listOf(RemoteCalendarComponents.BOTH, RemoteCalendarComponents.UNKNOWN)) {
-            val both = row(components)
-            assertEquals(Calendar.DeclaredComponents.fromStorageKey(components.storageKey), both.declaredComponents)
-            assertTrue(both.eventsEnabled && both.todosEnabled)
+        assertEquals(TodoCompat.OFF, tasks.todoCompat)
+        for (components in listOf(RemoteCalendarComponents.VEVENT, RemoteCalendarComponents.BOTH, RemoteCalendarComponents.ABSENT)) {
+            val eventsOnly = row(components)
+            assertEquals(Calendar.DeclaredComponents.fromStorageKey(components.storageKey), eventsOnly.declaredComponents)
+            assertTrue(components.name, eventsOnly.eventsEnabled && !eventsOnly.todosEnabled)
+        }
+        for (components in listOf(RemoteCalendarComponents.UNKNOWN, RemoteCalendarComponents.VTODO, RemoteCalendarComponents.VTODO_MIXED, RemoteCalendarComponents.OTHER)) {
+            val closed = row(components)
+            // storageKey 映射保持原值：旧 VTODO 不自动转换为 VTODO_ONLY。
+            assertEquals(components.storageKey, closed.declaredComponents.storageKey)
+            assertEquals(Calendar.DeclaredComponents.fromStorageKey(components.storageKey), closed.declaredComponents)
+            assertTrue(components.name, !closed.eventsEnabled && !closed.todosEnabled)
+            assertEquals(TodoCompat.OFF, closed.todoCompat)
         }
     }
 

@@ -76,6 +76,45 @@ class ContactStorageTest {
         }
     }
 
+    @Test
+    fun hiddenAddressBookConflictResolutionRetainsWriteProtection() {
+        val h = Harness()
+        val contact = h.insertRawContact("conflict")
+        h.db.transaction {
+            it.exec("UPDATE contacts SET sync_status = 'CONFLICT', conflict_remote_vcard = 'remote', conflict_remote_etag = 'e2' WHERE id = ?", contact.id)
+            it.exec("UPDATE addressbooks SET is_visible = 0 WHERE id = 'ab-1'")
+        }
+        assertThrows(IllegalStateException::class.java) { h.contacts.insertLocal("ab-1", "new", "/new.vcf", "vcard") }
+        assertThrows(IllegalArgumentException::class.java) { h.contacts.insertLocal("ab-1", "new", "/new.vcf", "vcard", source = ContactWriteSource.CONFLICT) }
+        h.db.transaction { it.exec("UPDATE addressbooks SET remote_readonly = 1 WHERE id = 'ab-1'") }
+        assertThrows(IllegalStateException::class.java) { h.contacts.resolveConflictKeepLocal(contact.id) }
+        h.db.transaction { it.exec("UPDATE addressbooks SET remote_readonly = 0 WHERE id = 'ab-1'") }
+        h.contacts.resolveConflictKeepLocal(contact.id)
+        assertNotNull(h.outbox.get(contact.id))
+    }
+
+    @Test
+    fun localWritesRecheckAddressBookPermissions() {
+        for (column in listOf("is_visible", "is_local_readonly", "remote_readonly")) {
+            val h = Harness()
+            val contact = h.insertRawContact("stale")
+            h.db.transaction { it.exec("UPDATE addressbooks SET $column = ? WHERE id = 'ab-1'", if (column == "is_visible") 0 else 1) }
+            assertThrows(IllegalStateException::class.java) { h.contacts.insertLocal("ab-1", "new", "/new.vcf", "vcard") }
+            assertThrows(IllegalStateException::class.java) { h.contacts.updateLocal(contact.id, "edited", ContactFields()) }
+            assertThrows(IllegalStateException::class.java) { h.contacts.markDeletedLocal(contact.id) }
+            assertEquals(contact, h.contacts.get(contact.id))
+            assertNull(h.outbox.get(contact.id))
+        }
+        val h = Harness()
+        val contact = h.insertRawContact("move")
+        h.db.transaction { it.exec("UPDATE addressbooks SET is_visible = 0 WHERE id = 'ab-2'") }
+        assertThrows(IllegalStateException::class.java) {
+            h.contacts.updateLocal(contact.id, "edited", ContactFields(), targetAddressbookId = "ab-2", targetHref = "/ab/2/move.vcf")
+        }
+        assertEquals(contact, h.contacts.get(contact.id))
+        assertNull(h.outbox.get(contact.id))
+    }
+
     // -----------------------------------------------------------------------------------------
     // ResourceSafetyStore（TODO + CONTACT 双表集合）
     // -----------------------------------------------------------------------------------------

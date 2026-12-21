@@ -4,11 +4,13 @@ import java.time.Duration
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 /** 账户凭据别名（定义已下沉至 `core.caldav` 以解除 `core.caldav -> core.sync` 反向依赖环）。 */
 typealias CalDavCredentials = cn.vectory.calwidget.core.caldav.CalDavCredentials
@@ -126,10 +128,99 @@ class SyncCoordinator(
         block()
     }
 
-    /** 在与账户切换及常规同步相同的排他锁内执行跨库任务（供同进程 `ContactsSyncAdapterService` 复用）。 */
-    suspend fun runExclusive(block: suspend () -> Unit) = exclusive.withLock {
-        block()
+    /**
+     * 在与账户切换及常规同步相同的排他锁内执行跨库任务（供同进程 `ContactsSyncAdapterService` 与清单管理复用）。
+     *
+     * 锁内登记的清单变更（如删除冻结后的刷新）在异常 / 取消时也要在锁外送达：本轮在**锁内**摘取自己的通知批次
+     * （只含本调用持锁期间登记的条目，不会排出另一调用刚登记的通知），解锁后无论正常 / 异常 / 取消都派发；
+     * 派发在不可取消上下文中执行，操作的**原异常 / 取消优先向上传播**，回调异常只记诊断、不替换原异常。
+     */
+    suspend fun runExclusive(block: suspend () -> Unit) {
+        val posted = mutableListOf<ListChange>()
+        var primary: Throwable? = null
+        try {
+            exclusive.withLock {
+                try {
+                    block()
+                } finally {
+                    takeListChanges(posted)
+                }
+            }
+        } catch (t: Throwable) {
+            primary = t
+            throw t
+        } finally {
+            dispatchListChanges(posted, primary)
+        }
     }
+
+    // ---- 清单管理的「列表已变化」通知（docs/DESIGN.md §14.4 / §14.5）----
+    // 清单管理在锁内登记，锁释放后（排他任务结束或每个同步轮次结束）在锁外按登记顺序发给 [listEffects]；
+    // 回调里请求的首拉走普通排队，绝不在持锁期间等待同步。
+
+    private val listChanges = ArrayDeque<ListChange>()
+
+    /** 清单管理回调（由 DI 在组合根设置，避免协调器与清单管理器的构造环）；未设置时登记的通知在冲刷时丢弃。 */
+    @Volatile
+    var listEffects: TodoListEffects? = null
+
+    /** 最近一次清单变更通知失败的异常（仅诊断；core 不依赖日志库）。 */
+    @Volatile
+    var lastListChangeError: Exception? = null
+    private set
+
+    /** 在锁内登记一次清单变更；同一清单多次登记合并为「需要首拉」优先。 */
+    fun postListChange(calendarId: String, requestInitialSync: Boolean) {
+        synchronized(guard) {
+            val existing = listChanges.indexOfFirst { it.calendarId == calendarId }
+            if (existing >= 0) {
+                if (requestInitialSync) listChanges[existing] = ListChange(calendarId, true)
+                return
+            }
+            listChanges.addLast(ListChange(calendarId, requestInitialSync))
+        }
+    }
+
+    /** 把队列里现存的全部清单变更取出后在锁外发送给 [listEffects]（供不在排他锁内的调用方收尾）；回调异常只丢弃该条，取消上抛。 */
+    suspend fun flushListChanges() {
+        val posted = mutableListOf<ListChange>()
+        takeListChanges(posted)
+        dispatchListChanges(posted, null)
+    }
+
+    /** 锁内摘取：把队列中已登记的变更移入 [into]（调用方持锁时执行，保证批次只含本轮登记的条目）。 */
+    private fun takeListChanges(into: MutableList<ListChange>) {
+        synchronized(guard) {
+            into += listChanges
+            listChanges.clear()
+        }
+    }
+
+    /**
+     * 锁外派发一批清单变更（不可取消上下文）。回调异常只记诊断并继续下一条；
+     * 回调抛出的 [CancellationException] 在没有操作原异常（[primary]）时向上传播，否则同样只记诊断——
+     * 操作先抛异常 / 取消时，不被回调的异常替换，也不中断剩余通知的排空。
+     */
+    private suspend fun dispatchListChanges(batch: List<ListChange>, primary: Throwable?) {
+        if (batch.isEmpty()) return
+        withContext(NonCancellable) {
+            for (next in batch) {
+                val effects = listEffects ?: return@withContext
+                try {
+                    effects.onListsChanged(next.calendarId, next.requestInitialSync)
+                } catch (e: CancellationException) {
+                    lastListChangeError = e
+                    if (primary == null) throw e
+                    return@withContext
+                } catch (e: Exception) {
+                    // 通知失败不改变已完成的清单操作结果
+                    lastListChangeError = e
+                }
+            }
+        }
+    }
+
+    private data class ListChange(val calendarId: String, val requestInitialSync: Boolean)
 
     suspend fun syncNow(
         credentials: CalDavCredentials,
@@ -195,23 +286,29 @@ class SyncCoordinator(
                     return
                 }
             }
+            // 清单管理在本轮同步内（持锁）登记的变更通知：锁内摘取本轮批次，锁外派发——成功、失败与取消路径都冲刷
+            val posted = mutableListOf<ListChange>()
             try {
                 val result = exclusive.withLock {
-                    // 被跳过的轮次（账户已更换、prepare 返回 null）直接返回空报告，不走 onRunReport / onReport：
-                    // 否则空报告会被记成一次成功，覆盖真实的失败状态。
-                    if (synchronized(guard) { batch.generation != accountGeneration }) return@withLock SyncReport()
-                    var request = batch.request
-                    val report = try {
-                        request = prepare(request) ?: return@withLock SyncReport()
-                        if (request.reset) _state.value = SyncRunState.RESETTING
-                        engine.sync(request.copy(forceFullPull = request.forceFullPull || request.reset))
-                    } catch (e: Exception) {
-                        val issue = syncIssue(SyncPhase.SYNC, e)
-                        SyncReport(errors = listOf(issue.message), issues = listOf(issue))
+                    try {
+                        // 被跳过的轮次（账户已更换、prepare 返回 null）直接返回空报告，不走 onRunReport / onReport：
+                        // 否则空报告会被记成一次成功，覆盖真实的失败状态。
+                        if (synchronized(guard) { batch.generation != accountGeneration }) return@withLock SyncReport()
+                        var request = batch.request
+                        val report = try {
+                            request = prepare(request) ?: return@withLock SyncReport()
+                            if (request.reset) _state.value = SyncRunState.RESETTING
+                            engine.sync(request.copy(forceFullPull = request.forceFullPull || request.reset))
+                        } catch (e: Exception) {
+                            val issue = syncIssue(SyncPhase.SYNC, e)
+                            SyncReport(errors = listOf(issue.message), issues = listOf(issue))
+                        }
+                        onRunReport(request, report)
+                        onReport(report)
+                        report
+                    } finally {
+                        takeListChanges(posted)
                     }
-                    onRunReport(request, report)
-                    onReport(report)
-                    report
                 }
                 batch.result.complete(result)
             } catch (e: CancellationException) {
@@ -220,6 +317,8 @@ class SyncCoordinator(
             } catch (e: Exception) {
                 val issue = syncIssue(SyncPhase.SYNC, e)
                 batch.result.complete(SyncReport(errors = listOf(issue.message), issues = listOf(issue)))
+            } finally {
+                dispatchListChanges(posted, null)
             }
         }
     }

@@ -10,6 +10,7 @@ import cn.vectory.calwidget.core.model.EventDraft
 import cn.vectory.calwidget.core.model.EventTiming
 import cn.vectory.calwidget.core.model.OutboxOpKind
 import cn.vectory.calwidget.core.model.SyncStatus
+import cn.vectory.calwidget.core.model.TodoCompat
 import cn.vectory.calwidget.core.storage.AccountRepository
 import cn.vectory.calwidget.core.storage.CalendarRepository
 import cn.vectory.calwidget.core.storage.DefaultSeriesRepository
@@ -85,7 +86,8 @@ class DefaultSyncEngineTest {
         (target ?: engine(http)).sync(CalDavCredentials(fake.baseUrl, "user", "pass"), forceFullPull)
 
     private fun seedCalendar(id: String, path: String, displayName: String): Calendar {
-        fake.addCalendar(path, displayName)
+        // 普通日程同步夹具：显式宣告 VEVENT（默认夹具省略属性 = UNKNOWN，新行不再默认开启日程通道）。
+        fake.addCalendar(path, displayName, components = listOf("VEVENT"))
         return calendars.upsert(
             Calendar(
                 id = id, accountId = "default", remoteUrl = path, displayName = displayName, remoteColor = null, localColor = null,
@@ -94,6 +96,37 @@ class DefaultSyncEngineTest {
             ),
         )
     }
+
+    /** 升级前入库的既有未分类行（channel_revision = 0）：显式给出通道与兼容位，模拟旧版本写入的历史选择。
+     *  默认不宣告组件（UNKNOWN，即升级前未核实的旧行）；[declared] 非 UNKNOWN 时同步宣告对应组件。 */
+    private fun seedUnclassified(
+        id: String,
+        path: String,
+        displayName: String,
+        eventsEnabled: Boolean,
+        todosEnabled: Boolean,
+        compat: TodoCompat = TodoCompat.OFF,
+        declared: Calendar.DeclaredComponents = Calendar.DeclaredComponents.UNKNOWN,
+    ): Calendar {
+        fake.addCalendar(path, displayName, components = declared.remoteComponents)
+        return calendars.upsert(
+            Calendar(
+                id = id, accountId = "default", remoteUrl = path, displayName = displayName, remoteColor = null, localColor = null,
+                isVisible = true, isLocalReadonly = false, remoteReadonly = false, supportsSyncToken = true, ctag = null,
+                syncToken = null, sortOrder = 0, updatedAtMs = clock.now(),
+                declaredComponents = declared, eventsEnabled = eventsEnabled, todosEnabled = todosEnabled,
+                channelRevision = 0L, todoCompat = compat,
+            ),
+        )
+    }
+
+    private val Calendar.DeclaredComponents.remoteComponents: List<String>
+        get() = when (this) {
+            Calendar.DeclaredComponents.VEVENT -> listOf("VEVENT")
+            Calendar.DeclaredComponents.VTODO_ONLY -> listOf("VTODO")
+            Calendar.DeclaredComponents.BOTH -> listOf("VEVENT", "VTODO")
+            else -> emptyList()
+        }
 
     private fun byUid(calendarId: String, uid: String): Event? = events.listByCalendar(calendarId, includeDeleted = true).firstOrNull { it.uid == uid }
 
@@ -632,10 +665,13 @@ class DefaultSyncEngineTest {
 
     @Test
     fun `无日历且发现耗尽给出明确诊断`() = runBlocking {
+        // 发现「已连接但无清单」不是失败（NOTICE），但诊断仍必须是 NO_CALENDARS 而不是静默成功
         val report = sync()
-        assertTrue(report.hasProblems)
+        assertFalse(report.hasProblems)
         assertFalse(report.hasRetryableFailures)
-        assertEquals(SyncIssueKind.NO_CALENDARS, report.issues.single().kind)
+        val issue = report.issues.single()
+        assertEquals(SyncIssueKind.NO_CALENDARS, issue.kind)
+        assertEquals(SyncSeverity.NOTICE, issue.severity)
     }
 
     /** 没有本地日历且发现失败时，必须如实报告发现失败的真实原因（如登录页），不能误报成「未发现日历」。 */
@@ -707,20 +743,24 @@ class DefaultSyncEngineTest {
         assertFalse(sync(target = suiteEngine()).hasProblems)
 
         val tasks = requireNotNull(calendars.getByRemoteUrl("/user/tasks/"))
-        assertEquals(Calendar.DeclaredComponents.VTODO, tasks.declaredComponents)
+        assertEquals(Calendar.DeclaredComponents.VTODO_ONLY, tasks.declaredComponents)
         assertFalse(tasks.eventsEnabled)
         assertTrue(tasks.todosEnabled)
         assertEquals(0L, tasks.channelRevision)
         val mixed = requireNotNull(calendars.getByRemoteUrl("/user/mixed/"))
         assertEquals(Calendar.DeclaredComponents.BOTH, mixed.declaredComponents)
-        assertTrue(mixed.eventsEnabled && mixed.todosEnabled)
+        assertTrue(mixed.eventsEnabled)
+        assertFalse(mixed.todosEnabled)
+        assertEquals(TodoCompat.OFF, mixed.todoCompat)
         val work = requireNotNull(calendars.getByRemoteUrl("/user/work/"))
+        assertEquals(Calendar.DeclaredComponents.VEVENT, work.declaredComponents)
         assertTrue(work.eventsEnabled)
         assertFalse(work.todosEnabled)
+        // FakeRadicale 对未宣告集合完全省略属性 → UNKNOWN：新行两通道都关（默认公式收紧）。
         val legacy = requireNotNull(calendars.getByRemoteUrl("/user/legacy/"))
         assertEquals(Calendar.DeclaredComponents.UNKNOWN, legacy.declaredComponents)
-        assertTrue(legacy.eventsEnabled && legacy.todosEnabled)
-        // 任务类别已开启且待办通道完整落盘：混合集合的共享游标正常提交。
+        assertFalse(legacy.eventsEnabled || legacy.todosEnabled)
+        // 仅日程通道启用：混合集合的共享游标正常提交。
         assertNotNull(mixed.ctag)
 
         // 用户在「日历管理」里把任务清单改成只开日程：再次发现只刷新远端元数据，不碰用户的分类。
@@ -749,17 +789,21 @@ class DefaultSyncEngineTest {
         assertTrue(mixed.eventsEnabled)
         assertFalse(mixed.todosEnabled)
         assertEquals(0L, mixed.channelRevision)
+        // 省略属性的 legacy 行是 UNKNOWN：新行默认公式两者都关。
         val legacy = requireNotNull(calendars.getByRemoteUrl("/user/legacy/"))
-        assertTrue(legacy.eventsEnabled)
-        assertFalse(legacy.todosEnabled)
+        assertFalse(legacy.eventsEnabled || legacy.todosEnabled)
         // 没有被跳过的已启用通道：混合集合的共享游标正常提交。
         assertNotNull(mixed.ctag)
 
-        // 随后开启任务类别：未分类集合在再次发现时补开待办通道（不递增 revision），已分类集合不动。
+        // 随后开启任务类别：独立待办集合在再次发现时自动补开待办通道（不递增 revision）；
+        // 新发现的混合集合不再默认开启待办通道（需用户显式开启兼容）。
         assertFalse(sync(target = suiteEngine()).hasProblems)
-        assertTrue(calendars.getByRemoteUrl(mixedPath)!!.todosEnabled)
+        assertFalse(calendars.getByRemoteUrl(mixedPath)!!.todosEnabled)
         assertEquals(0L, calendars.getByRemoteUrl(mixedPath)!!.channelRevision)
-        assertTrue(calendars.getByRemoteUrl("/user/tasks/")!!.todosEnabled)
+        val reopened = requireNotNull(calendars.getByRemoteUrl("/user/tasks/"))
+        assertTrue(reopened.todosEnabled)
+        assertFalse(reopened.eventsEnabled)
+        assertEquals(0L, reopened.channelRevision)
     }
 
     @Test
@@ -768,12 +812,15 @@ class DefaultSyncEngineTest {
         // 否则会破坏「双通道集合单类别请求扣住共享游标」的不变量（TodoSyncEngineTest p1_5）。
         val mixedPath = "/user/mixed/"
         fake.addCalendar(mixedPath, "混合", components = listOf("VEVENT", "VTODO")).let { fake.putResource(mixedPath, "meeting.ics", ics("uid-mixed-1", "混合日程")) }
+        // 新发现的混合集合不再默认双开：预置已获兼容授权（LEGACY）且双通道开启的既有未分类行。
+        val seeded = seedUnclassified("mixed", mixedPath, "混合", eventsEnabled = true, todosEnabled = true, compat = TodoCompat.LEGACY, declared = Calendar.DeclaredComponents.BOTH)
         val engine = suiteEngine()
         val credentials = CalDavCredentials(fake.baseUrl, "user", "pass")
 
         assertFalse(engine.sync(SyncRequest(credentials, categories = setOf(SyncCategory.TODOS))).hasProblems)
         val mixed = requireNotNull(calendars.getByRemoteUrl(mixedPath))
         assertTrue(mixed.eventsEnabled && mixed.todosEnabled)
+        assertEquals(TodoCompat.LEGACY, mixed.todoCompat)
         assertEquals(0L, mixed.channelRevision)
 
         assertFalse(engine.sync(SyncRequest(credentials, categories = setOf(SyncCategory.EVENTS), suiteCategories = SyncCategory.ALL)).hasProblems)
@@ -793,7 +840,7 @@ class DefaultSyncEngineTest {
 
         assertFalse(sync(target = suiteEngine()).hasProblems)
         val tasks = requireNotNull(calendars.get(legacyTasks.id))
-        assertEquals(Calendar.DeclaredComponents.VTODO, tasks.declaredComponents)
+        assertEquals(Calendar.DeclaredComponents.VTODO_ONLY, tasks.declaredComponents)
         assertFalse(tasks.eventsEnabled)
         assertTrue(tasks.todosEnabled)
         // 自动修正不递增 revision：仍视为未经用户分类。
@@ -803,6 +850,192 @@ class DefaultSyncEngineTest {
         assertFalse(mixed.eventsEnabled)
         assertTrue(mixed.todosEnabled)
         assertEquals(1L, mixed.channelRevision)
+    }
+
+    @Test
+    fun `既有未核实行再次发现仍为 UNKNOWN 时保留原有日程通道`() = runBlocking {
+        // 升级前入库的未宣告集合：events_enabled=1 / todos_enabled=0 / channel_revision=0。
+        // 默认公式收紧（UNKNOWN 不再默认开日程）不得清零旧日程；再次发现仍为 UNKNOWN 也不是关闭的证据。
+        for (eventsEnabled in listOf(true, false)) {
+            val id = if (eventsEnabled) "unknown-open" else "unknown-closed"
+            val path = "/user/$id/"
+            val seeded = seedUnclassified(id, path, "未宣告", eventsEnabled = eventsEnabled, todosEnabled = false)
+
+            assertFalse(sync(target = suiteEngine()).hasProblems)
+
+            val row = requireNotNull(calendars.get(seeded.id))
+            assertEquals(Calendar.DeclaredComponents.UNKNOWN, row.declaredComponents)
+            assertEquals("升级前开启的日程通道必须保留", eventsEnabled, row.eventsEnabled)
+            assertFalse(row.todosEnabled)
+            assertEquals(TodoCompat.OFF, row.todoCompat)
+            assertEquals(0L, row.channelRevision)
+        }
+    }
+
+    @Test
+    fun `服务器明确以 404 propstat 表示不支持组件集时按 ABSENT 仅开日程`() = runBlocking {
+        fake.addCalendar("/user/absent/", "无组件集", componentSetAbsent = true)
+        assertFalse(sync(target = suiteEngine()).hasProblems)
+        val row = requireNotNull(calendars.getByRemoteUrl("/user/absent/"))
+        assertEquals(Calendar.DeclaredComponents.ABSENT, row.declaredComponents)
+        assertTrue(row.eventsEnabled)
+        assertFalse(row.todosEnabled)
+        assertEquals(TodoCompat.OFF, row.todoCompat)
+        assertEquals(0L, row.channelRevision)
+    }
+
+    @Test
+    fun `全局暂停再开启待办类别不清除兼容授权且旧未核实行日程不丢`() = runBlocking {
+        val seeded = seedUnclassified("unknown", "/user/unknown/", "未宣告", eventsEnabled = true, todosEnabled = false)
+        val mixed = seedUnclassified("mixed", "/user/mixed/", "混合", eventsEnabled = true, todosEnabled = true, compat = TodoCompat.LEGACY)
+        fake.addCalendar("/user/mixed/", "混合", components = listOf("VEVENT", "VTODO"))
+
+        // 仅有日程类别（任务类别暂停）：兼容授权保留，待办通道暂停；旧未核实行日程不丢。
+        assertFalse(sync().hasProblems)
+        assertTrue(calendars.get(seeded.id)!!.eventsEnabled)
+        val paused = requireNotNull(calendars.get(mixed.id))
+        assertEquals(TodoCompat.LEGACY, paused.todoCompat)
+        assertFalse(paused.todosEnabled)
+        assertTrue(paused.eventsEnabled)
+
+        // 任务类别恢复：兼容行待办补开，授权不变；未核实行日程仍开。
+        assertFalse(sync(target = suiteEngine()).hasProblems)
+        val resumed = requireNotNull(calendars.get(mixed.id))
+        assertEquals(TodoCompat.LEGACY, resumed.todoCompat)
+        assertTrue(resumed.todosEnabled)
+        assertTrue(calendars.get(seeded.id)!!.eventsEnabled)
+        assertFalse(calendars.get(seeded.id)!!.todosEnabled)
+    }
+
+    @Test
+    fun `P3 跨入口通道回归：暂停 → 仅待办请求 → UNKNOWN 观察 → 恢复类别 → 重新发现，日程值、兼容授权与分类版本逐步保留`() = runBlocking {
+        // 存量未核实行（历史选择日程开）、混合兼容行（双开 + LEGACY）、已显式分类的行（revision 1，仅待办）
+        val unknown = seedUnclassified("unknown", "/user/unknown/", "未宣告", eventsEnabled = true, todosEnabled = false)
+        val mixed = seedUnclassified(
+            "mixed", "/user/mixed/", "混合", eventsEnabled = true, todosEnabled = true, compat = TodoCompat.LEGACY,
+            declared = Calendar.DeclaredComponents.BOTH,
+        )
+        val explicit = seedUnclassified(
+            "explicit", "/user/explicit/", "已分类", eventsEnabled = true, todosEnabled = false, compat = TodoCompat.ON,
+            declared = Calendar.DeclaredComponents.VEVENT,
+        )
+        // 用户显式改为仅待办：channelRevision 递增到 1，此后任何自动分类都不得触碰
+        requireNotNull(calendars.updateChannelFlags(explicit.id, eventsEnabled = false, todosEnabled = true))
+        assertEquals(1L, requireNotNull(calendars.get(explicit.id)).channelRevision)
+        val credentials = CalDavCredentials(fake.baseUrl, "user", "pass")
+
+        fun snapshot(id: String): String {
+            val row = requireNotNull(calendars.get(id))
+            return "events=${row.eventsEnabled} todos=${row.todosEnabled} rev=${row.channelRevision} compat=${row.todoCompat} declared=${row.declaredComponents}"
+        }
+        val unknownExpect = "events=true todos=false rev=0 compat=OFF declared=UNKNOWN"
+        val explicitExpect = "events=false todos=true rev=1 compat=ON declared=VEVENT"
+
+        // 1) 全局暂停待办类别（套件类别仅日程；请求仍为全类别）：未核实行日程不丢；兼容行待办暂停但授权保留；已分类行完全不动
+        assertFalse(suiteEngine().sync(SyncRequest(credentials, suiteCategories = setOf(SyncCategory.EVENTS))).hasProblems)
+        assertEquals(unknownExpect, snapshot(unknown.id))
+        assertEquals("events=true todos=false rev=0 compat=LEGACY declared=BOTH", snapshot(mixed.id))
+        assertEquals(explicitExpect, snapshot(explicit.id))
+
+        // 2) 仅待办请求：未核实行无授权不补开；兼容行待办补开、授权不变
+        assertFalse(suiteEngine().sync(SyncRequest(credentials, categories = setOf(SyncCategory.TODOS))).hasProblems)
+        assertEquals(unknownExpect, snapshot(unknown.id))
+        assertEquals("events=true todos=true rev=0 compat=LEGACY declared=BOTH", snapshot(mixed.id))
+        assertEquals(explicitExpect, snapshot(explicit.id))
+
+        // 3) UNKNOWN 观察（全类别同步再次发现，服务器仍省略属性）：未核实行日程仍开
+        assertFalse(sync(target = suiteEngine()).hasProblems)
+        assertEquals(unknownExpect, snapshot(unknown.id))
+        assertEquals("events=true todos=true rev=0 compat=LEGACY declared=BOTH", snapshot(mixed.id))
+        assertEquals(explicitExpect, snapshot(explicit.id))
+
+        // 4) 恢复类别（类别钩子入口对未分类行重算默认通道）
+        assertEquals(0, calendars.applyDeclaredChannelDefaultsToUnclassified(eventsEnabled = true, todosEnabled = true))
+        assertEquals(unknownExpect, snapshot(unknown.id))
+        assertEquals(explicitExpect, snapshot(explicit.id))
+
+        // 5) 手动重新发现（新集合按新默认矩阵：VEVENT → 仅日程；旧行不受影响）
+        fake.addCalendar("/user/new/", "新集合", components = listOf("VEVENT"))
+        assertFalse(sync(target = suiteEngine()).hasProblems)
+        assertEquals("events=true todos=false rev=0 compat=OFF declared=VEVENT", snapshot(requireNotNull(calendars.getByRemoteUrl("/user/new/")).id))
+        assertEquals(unknownExpect, snapshot(unknown.id))
+        assertEquals("events=true todos=true rev=0 compat=LEGACY declared=BOTH", snapshot(mixed.id))
+        assertEquals(explicitExpect, snapshot(explicit.id))
+    }
+
+    @Test
+    fun `删除结果不明的冻结清单在普通同步中不拉取不推送不重发 DELETE`() = runBlocking {
+        val work = seedCalendar("work", "/user/work/", "工作")
+        val remote = fake.putResource("/user/work/", "a.ics", ics("frozen-1@calwidget", "已同步"))
+        val inserted = events.upsertFromRemote(work.id, "frozen-1@calwidget", "/user/work/a.ics", remote.etag, remote.ics)
+        assertTrue(inserted is RemoteUpsertResult.Inserted)
+        assertFalse(sync().hasProblems)
+        // DELETE 已发出但结果不明：清单行冻结（remote_missing = 1），服务器侧实际已删除（家目录列表不再出现）。
+        assertTrue(requireNotNull(calendars.markRemoteMissing(work.id, true)).remoteMissing)
+        fake.calendars.remove("/user/work/")
+        events.update((inserted as RemoteUpsertResult.Inserted).event.id, draft("冻结期间的本地编辑"))
+        fake.clearLog()
+
+        val report = sync()
+
+        assertFalse(report.hasProblems)
+        assertEquals(0, report.pushed)
+        assertTrue(fake.requests("PUT").isEmpty())
+        assertTrue(fake.requests("DELETE").isEmpty())
+        assertTrue(fake.requests("PROPFIND").none { it.path!!.startsWith("/user/work") })
+        assertEquals(1, outbox.listAll().size)
+        assertTrue(requireNotNull(calendars.get(work.id)).remoteMissing)
+
+        // 重新发现到同一 remote_url（如服务器侧恢复）：普通发现不得解冻（冻结位只能经只读核实入口清除），本地值保留，仍不推送。
+        fake.addCalendar("/user/work/", "工作").resources["/user/work/a.ics"] = remote
+        fake.clearLog()
+        assertFalse(sync().hasProblems)
+        val stillFrozen = requireNotNull(calendars.get(work.id))
+        assertTrue(stillFrozen.remoteMissing)
+        assertEquals(work.id, stillFrozen.id)
+        assertEquals("工作", stillFrozen.displayName)
+        assertTrue(fake.requests("PUT").isEmpty())
+        assertTrue(fake.requests("DELETE").isEmpty())
+        assertEquals(1, outbox.listAll().size)
+    }
+
+    @Test
+    fun `普通发现的重新发现只刷新远端元数据：冻结位保持为 1`() = runBlocking {
+        val work = seedCalendar("work", "/user/work/", "工作")
+        assertTrue(requireNotNull(calendars.markRemoteMissing(work.id, true)).remoteMissing)
+        val rediscovered = requireNotNull(
+            calendars.updateDiscoveredMeta(work.id, "新名字", "#112233", true, Calendar.DeclaredComponents.VEVENT, TodoCompat.OFF),
+        )
+        assertTrue(rediscovered.remoteMissing)
+        // 冻结行只刷新远端颜色，名称 / 只读 / 声明与通道保持冻结前状态
+        assertEquals("工作", rediscovered.displayName)
+        assertEquals("#112233", rediscovered.remoteColor)
+        assertTrue(requireNotNull(calendars.get(work.id)).remoteMissing)
+    }
+
+    @Test
+    fun `同步起步：待决创建的只读恢复先于普通发现，未决 href 的集合不被普通发现登记`() = runBlocking {
+        val pending = "/user/pending-todo/"
+        fake.addCalendar(pending, "待决清单", components = listOf("VTODO"))
+        fake.addCalendar("/user/work/", "工作", components = listOf("VEVENT"))
+        fake.clearLog()
+        val order = mutableListOf<String>()
+        val target = DefaultSyncEngine(
+            client, calendars, events, outbox, DefaultIcsEditor(), clock::now,
+            todoSync = TodoSyncEngine(client, db),
+            pendingCreateRecovery = {
+                order += "recovery@propfind=${fake.requests("PROPFIND").size}"
+                null
+            },
+            pendingCreateHref = { pending },
+        )
+
+        assertFalse(sync(target = target).hasProblems)
+
+        // 恢复在普通发现之前执行（当时尚未发出任何 PROPFIND）；待决 href 的集合未被登记，其余集合正常导入
+        assertEquals(listOf("recovery@propfind=0"), order)
+        assertNull(calendars.list().firstOrNull { it.remoteUrl == pending })
+        assertNotNull(calendars.list().firstOrNull { it.remoteUrl == "/user/work/" })
     }
 
     @Test

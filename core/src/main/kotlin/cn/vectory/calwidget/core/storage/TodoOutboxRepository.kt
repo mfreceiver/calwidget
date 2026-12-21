@@ -45,7 +45,7 @@ internal sealed interface NewTodoOp {
 class TodoOutboxRepository(
     private val db: SqlDatabase,
     private val clock: () -> Long = System::currentTimeMillis,
-) {
+) : TodoListOutbox {
 
     fun get(todoId: String): TodoOutboxRecord? = db.transaction { tx -> tx.selectTodoOutbox(todoId) }
 
@@ -53,10 +53,36 @@ class TodoOutboxRepository(
         tx.query("$SELECT_TODO_OUTBOX ORDER BY created_at_ms, id") { it.toTodoOutboxRecord() }
     }
 
-    /** 到期待推送条目：写入优先，同级按入队时间与自增 ID 排序。 */
+    /**
+     * 该清单是否仍有待决待办操作（docs/DESIGN.md §14.5「依赖」）：按任务归属（`todo_id → todos.calendar_id`）、
+     * 移入 / 移出目标（`target_calendar_id`、`old_calendar_id`）与已落盘的 PUT 尝试记录（`todo_put_attempts.calendar_id`）
+     * 全部引用判断，任一命中即为有待决。
+     */
+    override fun hasPendingForCalendar(tx: SqlTx, calendarId: String): Boolean =
+        tx.query(
+            """SELECT 1 FROM todo_outbox o
+               WHERE EXISTS (SELECT 1 FROM todos t WHERE t.id = o.todo_id AND t.calendar_id = ?)
+                  OR o.target_calendar_id = ?
+                  OR o.old_calendar_id = ?
+                  OR EXISTS (SELECT 1 FROM todo_put_attempts a WHERE a.todo_id = o.todo_id AND a.calendar_id = ?)
+               LIMIT 1""",
+            calendarId, calendarId, calendarId, calendarId,
+        ) { it.long(0) }.firstOrNull() != null
+
+    /**
+     * 到期待推送条目：写入优先，同级按入队时间与自增 ID 排序。
+     *
+     * 删除屏障（docs/DESIGN.md §14.5）：任一引用（待办所属、源 / 目标清单、已尝试路径）指向 `remote_missing = 1`
+     * 冻结清单的条目不出现在待推送列表里——冻结期间不发任何写请求，条目原样保留到解冻或清理之后。
+     * 与 [hasPendingForCalendar] 的引用判断保持一致。
+     */
     fun listDue(nowMs: Long): List<TodoOutboxRecord> = db.transaction { tx ->
         tx.query(
-            "$SELECT_TODO_OUTBOX WHERE next_attempt_at_ms IS NULL OR next_attempt_at_ms <= ? " +
+            "$SELECT_TODO_OUTBOX WHERE (next_attempt_at_ms IS NULL OR next_attempt_at_ms <= ?) AND NOT EXISTS (" +
+                "SELECT 1 FROM calendars c WHERE c.remote_missing = 1 AND (" +
+                "c.id = todo_outbox.target_calendar_id OR c.id = todo_outbox.old_calendar_id" +
+                " OR EXISTS (SELECT 1 FROM todos t WHERE t.id = todo_outbox.todo_id AND t.calendar_id = c.id)" +
+                " OR EXISTS (SELECT 1 FROM todo_put_attempts a WHERE a.todo_id = todo_outbox.todo_id AND a.calendar_id = c.id))) " +
                 "ORDER BY op_kind = 'DELETE', created_at_ms, id",
             nowMs,
         ) { it.toTodoOutboxRecord() }
@@ -571,3 +597,8 @@ private fun SqlRow.toTodoOutboxRecord(): TodoOutboxRecord = TodoOutboxRecord(
     nextAttemptAtMs = longOrNull(16),
     createdAtMs = long(17),
 )
+
+/** 清单管理（docs/DESIGN.md §14.5「依赖」）对待办 outbox 的只读窄接口；由 [TodoOutboxRepository] 实现。 */
+interface TodoListOutbox {
+    fun hasPendingForCalendar(tx: SqlTx, calendarId: String): Boolean
+}

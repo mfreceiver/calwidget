@@ -2,12 +2,28 @@ package cn.vectory.calwidget.core.caldav
 
 enum class RemoteCalendarPermission { WRITABLE, READ_ONLY, UNKNOWN }
 
-/** 远端 `supported-calendar-component-set` 声明的组件能力（缺失或未含 VEVENT/VTODO 时为 [UNKNOWN]）。 */
+/**
+ * 远端 `supported-calendar-component-set`（RFC 4791 §5.2.3）声明的组件证据，
+ * 与 `Calendar.DeclaredComponents` 共用同一 [storageKey]（docs/DESIGN.md §14.3 映射表）。
+ * 旧四值（[UNKNOWN] / [VEVENT] / [VTODO] / [BOTH]）保持原键；新增四值区分
+ * 「恰为 VTODO」「VTODO 与其他组件混存」「属性明确缺失」「有声明但不含 VTODO」。
+ */
 enum class RemoteCalendarComponents(val storageKey: String) {
     UNKNOWN("UNKNOWN"),
     VEVENT("VEVENT"),
     VTODO("VTODO"),
     BOTH("VEVENT,VTODO"),
+    VTODO_ONLY("VTODO_ONLY"),
+    VTODO_MIXED("VTODO_MIXED"),
+    ABSENT("ABSENT"),
+    OTHER("OTHER"),
+    ;
+
+    companion object {
+        /** 按 [storageKey] 反查（与 `Calendar.DeclaredComponents.fromStorageKey` 同规则），未知键回退 [UNKNOWN]。 */
+        fun fromStorageKey(key: String?): RemoteCalendarComponents =
+            entries.firstOrNull { it.storageKey == key } ?: UNKNOWN
+    }
 }
 
 /** 日历发现结果中的一个远端日历集合。 */
@@ -49,6 +65,13 @@ enum class DiscoveryFailure {
 
 sealed interface DiscoveryOutcome {
     data class Success(val result: DiscoveryResult) : DiscoveryOutcome
+
+    /**
+     * 已连接并通过验证（principal → calendar-home-set 链路走通，家目录的 Depth 1 列表完整有效），但服务器上还没有任何日历 / 清单：
+     * 账户可以保存，清单可随后在家目录下创建。不是失败——调用方不得把它显示成错误。
+     */
+    data class Connected(val result: DiscoveryResult) : DiscoveryOutcome
+
     data class Failure(
         val failure: DiscoveryFailure,
         val detail: String,

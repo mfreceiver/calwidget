@@ -73,6 +73,8 @@ data class ContactCopyResult(
  * - 异常资源（无 UID、vCard 4.0、解析失败）通过 [quarantineFromRemote] 只读隔离，绝不覆盖；
  * - 系统端三方分叉快照 `system_conflict_snapshot_json` 与远端冲突快照 `conflict_remote_vcard` 严格独立。
  */
+enum class ContactWriteSource { APP, SYSTEM, CONFLICT }
+
 class ContactRepository(
     private val db: SqlDatabase,
     private val clock: () -> Long = System::currentTimeMillis,
@@ -150,11 +152,14 @@ class ContactRepository(
         fields: ContactFields = ContactFields(),
         vcardVersion: String = "3.0",
         id: String = ids(),
+        source: ContactWriteSource = ContactWriteSource.APP,
     ): ContactRecord {
+        require(source != ContactWriteSource.CONFLICT) { "冲突来源不能新建联系人" }
         require(uid.isNotBlank()) { "本地新建联系人 UID 不能为空" }
         require(targetHref.isNotBlank()) { "本地新建联系人 targetHref 不能为空" }
         val now = clock()
         return db.transaction { tx ->
+            tx.requireUserAddressBookWritable(addressbookId, source)
             val record = ContactRecord(
                 id = id,
                 addressbookId = addressbookId,
@@ -207,6 +212,7 @@ class ContactRepository(
         targetHref: String? = null,
         vcardVersion: String = "3.0",
         expectedVersion: Int? = null,
+        source: ContactWriteSource = ContactWriteSource.APP,
     ): ContactRecord {
         val now = clock()
         return db.transaction { tx ->
@@ -217,6 +223,8 @@ class ContactRepository(
             check(!existing.isQuarantined) { "隔离联系人只读，禁止修改：${existing.quarantineReason}" }
             check(!existing.isDeleted) { "已删除联系人禁止修改：$id" }
             val nextAddressbookId = targetAddressbookId ?: existing.addressbookId
+            tx.requireUserAddressBookWritable(existing.addressbookId, source)
+            if (nextAddressbookId != existing.addressbookId) tx.requireUserAddressBookWritable(nextAddressbookId, source)
             if (existing.syncStatus == ResourceSyncStatus.CLEAN && !existing.remoteHref.isNullOrBlank()) {
                 safety.recordRecreateBaselineInTx(
                     tx = tx,
@@ -279,10 +287,11 @@ class ContactRepository(
      * 本地标记删除（递增 `version`）。
      * 若与尚未上云的 `CREATE` 抵消且无未拒 PUT 尝试，则物理删除 outbox 与联系人行并返回 `null`。
      */
-    fun markDeletedLocal(id: String): ContactRecord? {
+    fun markDeletedLocal(id: String, source: ContactWriteSource = ContactWriteSource.APP): ContactRecord? {
         val now = clock()
         return db.transaction { tx ->
             val existing = tx.selectContactById(id) ?: return@transaction null
+            tx.requireUserAddressBookWritable(existing.addressbookId, source)
             val merged = outbox.enqueueInTx(
                 tx = tx,
                 contactId = existing.id,
@@ -566,6 +575,7 @@ class ContactRepository(
         id: String,
         newTargetHrefForRecreate: String? = null,
         approvedRemoteContentFp: String? = null,
+        source: ContactWriteSource = ContactWriteSource.CONFLICT,
     ): ContactRecord {
         val now = clock()
         return db.transaction { tx ->
@@ -573,6 +583,7 @@ class ContactRepository(
             check(existing.syncStatus == ResourceSyncStatus.CONFLICT || existing.syncStatus == ResourceSyncStatus.ERROR) {
                 "联系人当前不是冲突/错误状态：${existing.syncStatus}"
             }
+            tx.requireUserAddressBookWritable(existing.addressbookId, source)
             if (existing.conflictRemoteDeleted) {
                 val recreateHref = newTargetHrefForRecreate ?: existing.remoteHref
                     ?: throw IllegalStateException("远端已删重建时必须提供目标 href")
@@ -647,9 +658,12 @@ class ContactRepository(
         id: String,
         fields: ContactFields = ContactFields(),
         contentFp: String? = null,
+        source: ContactWriteSource = ContactWriteSource.CONFLICT,
     ): ContactRecord? {
         val now = clock()
         return db.transaction { tx ->
+            val existing = tx.selectContactById(id) ?: throw NoSuchElementException("联系人不存在：$id")
+            tx.requireUserAddressBookWritable(existing.addressbookId, source)
             tx.applyKeepRemote(id, fields, contentFp, now)
         }
     }
@@ -664,12 +678,14 @@ class ContactRepository(
         remoteFields: ContactFields = ContactFields(),
         remoteContentFp: String? = null,
         copyId: String = ids(),
+        source: ContactWriteSource = ContactWriteSource.CONFLICT,
     ): ContactCopyResult {
         require(newUid.isNotBlank()) { "副本 UID 不能为空" }
         require(newTargetHref.isNotBlank()) { "副本 targetHref 不能为空" }
         val now = clock()
         return db.transaction { tx ->
             val existing = tx.selectContactById(id) ?: throw NoSuchElementException("联系人不存在：$id")
+            tx.requireUserAddressBookWritable(existing.addressbookId, source)
             val resolved = tx.applyKeepRemote(id, remoteFields, remoteContentFp, now)
                 ?: throw IllegalStateException("远端已删除，无法在恢复原行的同时另存副本：$id")
             val copy = ContactRecord(
@@ -1170,3 +1186,10 @@ private fun SqlRow.toContactRecord(): ContactRecord = ContactRecord(
     createdAtMs = long(26),
     updatedAtMs = long(27),
 )
+
+private fun SqlTx.requireUserAddressBookWritable(id: String, source: ContactWriteSource = ContactWriteSource.APP) {
+    val allowed = query(
+        "SELECT 1 FROM addressbooks b JOIN accounts a ON a.id = b.account_id WHERE b.id = ? AND (b.is_visible = 1 OR ? = 1) AND b.is_local_readonly = 0 AND b.remote_readonly = 0 LIMIT 1", id, if (source != ContactWriteSource.APP) 1 else 0,
+    ) { it.long(0) }.firstOrNull() != null
+    check(allowed) { "通讯录当前不可写：$id" }
+}

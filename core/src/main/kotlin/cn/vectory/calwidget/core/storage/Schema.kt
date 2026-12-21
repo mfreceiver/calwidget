@@ -16,7 +16,7 @@ class Migration(val from: Int, val to: Int, val apply: (SqlTx) -> Unit)
  * 生产端 `AndroidSqlDatabase` 与测试端 `JdbcSqlDatabase` 共用同一份 DDL 与迁移链，禁止在 app 模块另写 SQL 建表。
  */
 object Schema {
-    const val VERSION = 7
+    const val VERSION = 8
 
     /** v1 全部 DDL（docs/DESIGN.md §4.1 逐字拷贝；执行时按 `;` 拆成单条语句，因为 SQLite 的 exec 一次只跑一条）。 */
     val V1_DDL: String = """
@@ -229,6 +229,17 @@ object Schema {
             ensureV7Structure(tx)
             backfillV6ToV7(tx)
         },
+        Migration(7, 8) { tx ->
+            // docs/DESIGN.md §14.3：只加 4 列（地址簿显隐 / 本地颜色、日历待办兼容位 / 远端缺席冻结位），
+            // 再对「旧未核实（UNKNOWN）或旧混合（BOTH）且已启用待办或已有任务」的行回填 LEGACY。
+            // 这一步只在迁移链里执行一次：之后重复打开库只会走 [ensureStructure]（幂等补列），不再重跑 UPDATE。
+            ensureStructure(tx)
+            tx.exec(
+                """UPDATE calendars SET todo_compat = 'LEGACY'
+                   WHERE declared_components IN ('UNKNOWN', 'VEVENT,VTODO')
+                     AND (todos_enabled = 1 OR EXISTS (SELECT 1 FROM todos t WHERE t.calendar_id = calendars.id))""",
+            )
+        },
     )
 
     /**
@@ -250,10 +261,19 @@ object Schema {
      *   已先完成自己清理（源已删、outbox 已清）的成员仍留在其余成员的复核集合里。不设指向 `events` 的外键——
      *   成员行被拉取对账删掉时记录必须保留，才能对其余成员触发整组冻结。
      */
-    /** 幂等补齐当前版本（v6 兜底 + v7 全量）追加的表、列与索引。 */
+    /** 幂等补齐当前版本（v6 兜底 + v7 全量 + v8 加列）追加的表、列与索引。 */
     internal fun ensureStructure(tx: SqlTx) {
         ensureV6Structure(tx)
         ensureV7Structure(tx)
+        // v8（docs/DESIGN.md §14.3）：地址簿显隐与本地颜色；日历待办兼容位与远端缺席冻结位。
+        tx.addColumnIfMissing("addressbooks", "is_visible", "is_visible INTEGER NOT NULL DEFAULT 1")
+        tx.addColumnIfMissing("addressbooks", "local_color", "local_color TEXT")
+        tx.addColumnIfMissing(
+            "calendars",
+            "todo_compat",
+            "todo_compat TEXT NOT NULL DEFAULT 'OFF' CHECK(todo_compat IN ('OFF', 'LEGACY', 'ON'))",
+        )
+        tx.addColumnIfMissing("calendars", "remote_missing", "remote_missing INTEGER NOT NULL DEFAULT 0")
     }
 
     private fun ensureV6Structure(tx: SqlTx) {

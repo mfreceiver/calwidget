@@ -130,7 +130,9 @@ class ContactEditorViewModel @Inject constructor(
         loadedKey = key
         viewModelScope.launch {
             val loaded = withContext(Dispatchers.IO) {
-                val books = addressBookRepo.list()
+                val allBooks = addressBookRepo.list()
+                // 新建排除隐藏的通讯录（显隐只影响应用展示）；编辑已有联系人时保留其所在簿，即使该簿已被隐藏
+                val books = if (normalizedId == null) allBooks.filter { it.isVisible } else allBooks
                 if (normalizedId == null) {
                     val defaultAb = books.firstOrNull { it.isEditable }?.id ?: ""
                     Triple(books, null, ContactEditorDraft(isNew = true, addressbookId = defaultAb))

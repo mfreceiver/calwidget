@@ -1,6 +1,7 @@
 package cn.vectory.calwidget.ui.todos
 
 import cn.vectory.calwidget.core.model.Calendar
+import cn.vectory.calwidget.core.model.TodoSortMode
 import cn.vectory.calwidget.core.storage.ResourceSyncStatus
 import cn.vectory.calwidget.core.storage.TodoRecord
 import org.junit.Assert.assertEquals
@@ -29,6 +30,8 @@ class TodoUiModelsTest {
         isVisible: Boolean = true,
         todosEnabled: Boolean = true,
         isLocalReadonly: Boolean = false,
+        remoteReadonly: Boolean = false,
+        remoteMissing: Boolean = false,
     ): Calendar = Calendar(
         id = id,
         accountId = "acc-1",
@@ -38,7 +41,7 @@ class TodoUiModelsTest {
         localColor = null,
         isVisible = isVisible,
         isLocalReadonly = isLocalReadonly,
-        remoteReadonly = false,
+        remoteReadonly = remoteReadonly,
         supportsSyncToken = true,
         ctag = null,
         syncToken = null,
@@ -49,6 +52,7 @@ class TodoUiModelsTest {
         todosEnabled = todosEnabled,
         eventsInitialized = false,
         todosInitialized = true,
+        remoteMissing = remoteMissing,
     )
 
     private fun todo(
@@ -287,6 +291,232 @@ class TodoUiModelsTest {
 
         assertEquals(2, flat.size)
         assertTrue(flat.all { it.depth == 0 })
+    }
+
+    @Test
+    fun comparatorDueMode_ordersByDuePriorityCreatedAndIdWithoutSubtraction() {
+        val due = ms(today, 10)
+        val later = ms(today, 12)
+        val extremeEarly = Long.MIN_VALUE
+        val extremeLate = Long.MAX_VALUE
+        val items = listOf(
+            todo("undated-high", priority = 1, effectiveDueEpochMs = null, createdAtMs = 1L),
+            todo("due-created-late", priority = 1, effectiveDueEpochMs = due, createdAtMs = 20L),
+            todo("due-created-early-id-b", priority = 1, effectiveDueEpochMs = due, createdAtMs = 10L),
+            todo("due-created-early-id-a", priority = 1, effectiveDueEpochMs = due, createdAtMs = 10L),
+            todo("due-low", priority = 9, effectiveDueEpochMs = due, createdAtMs = 1L),
+            todo("due-later-high", priority = 1, effectiveDueEpochMs = later, createdAtMs = 1L),
+            todo("due-invalid-high", priority = 99, effectiveDueEpochMs = due, createdAtMs = 1L),
+            todo("due-zero-high", priority = 0, effectiveDueEpochMs = due, createdAtMs = 2L),
+            todo("extreme-early", priority = 0, effectiveDueEpochMs = extremeEarly, createdAtMs = 99L),
+            todo("extreme-late", priority = 0, effectiveDueEpochMs = extremeLate, createdAtMs = 1L),
+        )
+        val ordered = items.sortedWith(todoRecordComparator(TodoSortMode.DUE)).map { it.id }
+        assertEquals(
+            listOf(
+                "extreme-early",
+                "due-created-early-id-a",
+                "due-created-early-id-b",
+                "due-created-late",
+                "due-low",
+                "due-invalid-high",
+                "due-zero-high",
+                "due-later-high",
+                "extreme-late",
+                "undated-high",
+            ),
+            ordered,
+        )
+
+        // 排序键语义：1..9 升序，0 与非法值都映射 10
+        assertEquals(1, rfcPrioritySortKey(1))
+        assertEquals(9, rfcPrioritySortKey(9))
+        assertEquals(10, rfcPrioritySortKey(0))
+        assertEquals(10, rfcPrioritySortKey(-7))
+        assertEquals(10, rfcPrioritySortKey(10))
+        assertEquals(10, rfcPrioritySortKey(Int.MAX_VALUE))
+        assertEquals(10, rfcPrioritySortKey(Int.MIN_VALUE))
+    }
+
+    @Test
+    fun comparatorPriorityMode_ordersByRfcPriorityThenDueThenCreatedThenId() {
+        val early = ms(today, 8)
+        val later = ms(today, 12)
+        val items = listOf(
+            todo("p9-early", priority = 9, effectiveDueEpochMs = early, createdAtMs = 1L),
+            todo("p1-undated", priority = 1, effectiveDueEpochMs = null, createdAtMs = 1L),
+            todo("p1-created-late", priority = 2, effectiveDueEpochMs = early, createdAtMs = 30L),
+            todo("p1-later", priority = 1, effectiveDueEpochMs = later, createdAtMs = 1L),
+            todo("p1-early-id-z", priority = 4, effectiveDueEpochMs = early, createdAtMs = 10L),
+            todo("p1-early-id-a", priority = 3, effectiveDueEpochMs = early, createdAtMs = 10L),
+            todo("p5-later", priority = 5, effectiveDueEpochMs = later, createdAtMs = 1L),
+            todo("p0-early", priority = 0, effectiveDueEpochMs = early, createdAtMs = 1L),
+            todo("p6-early", priority = 6, effectiveDueEpochMs = early, createdAtMs = 1L),
+            todo("p-invalid-early", priority = 11, effectiveDueEpochMs = early, createdAtMs = 0L),
+            todo("p5-early", priority = 5, effectiveDueEpochMs = early, createdAtMs = 2L),
+        )
+        val ordered = items.sortedWith(todoRecordComparator(TodoSortMode.PRIORITY)).map { it.id }
+        // RFC 优先级先于截止：1/2/3/4 高，5 中，6..9 低，0 与非法值 10 最后；同级内无截止最后
+        assertEquals(
+            listOf(
+                "p1-later",
+                "p1-undated",
+                "p1-created-late", // priority=2
+                "p1-early-id-a", // priority=3, 同截止同创建按 ID
+                "p1-early-id-z", // priority=4
+                "p5-early",
+                "p5-later",
+                "p6-early",
+                "p9-early",
+                "p-invalid-early", // priority=11 -> 10, created=0
+                "p0-early", // priority=0 -> 10, created=1
+            ),
+            ordered,
+        )
+    }
+
+    @Test
+    fun comparatorPriorityMode_usesRfcValueWithinLabelsAndTiesByDue() {
+        val early = ms(today, 8)
+        val later = ms(today, 12)
+        // RFC 2 与 1 同属「高」UI 档但排序按原始 RFC 数值；RFC 6 与 9 同属「低」同理
+        val items = listOf(
+            todo("rfc4-early", priority = 4, effectiveDueEpochMs = early, createdAtMs = 1L),
+            todo("rfc1-undated", priority = 1, effectiveDueEpochMs = null, createdAtMs = 1L),
+            todo("rfc1-later", priority = 1, effectiveDueEpochMs = later, createdAtMs = 1L),
+            todo("rfc1-early", priority = 1, effectiveDueEpochMs = early, createdAtMs = 50L),
+            todo("rfc2-early", priority = 2, effectiveDueEpochMs = early, createdAtMs = 1L),
+            todo("rfc5-early", priority = 5, effectiveDueEpochMs = early, createdAtMs = 1L),
+            todo("rfc6-early", priority = 6, effectiveDueEpochMs = early, createdAtMs = 1L),
+            todo("rfc9-early", priority = 9, effectiveDueEpochMs = early, createdAtMs = 1L),
+            todo("rfc0-early", priority = 0, effectiveDueEpochMs = early, createdAtMs = 1L),
+            todo("rfc10-early", priority = 10, effectiveDueEpochMs = early, createdAtMs = 1L),
+            todo("rfc-neg-early", priority = -1, effectiveDueEpochMs = early, createdAtMs = 1L),
+        )
+        assertEquals(
+            listOf(
+                "rfc1-early", "rfc1-later", "rfc1-undated", "rfc2-early", "rfc4-early",
+                "rfc5-early", "rfc6-early", "rfc9-early",
+                "rfc-neg-early", "rfc0-early", "rfc10-early",
+            ),
+            items.sortedWith(todoRecordComparator(TodoSortMode.PRIORITY)).map { it.id },
+        )
+    }
+
+    @Test
+    fun projectionHonorsSortModeForRootsAndSiblings() {
+        val cal = calendar()
+        val dueEarly = ms(today, 9)
+        val dueLater = ms(today, 11)
+        val items = listOf(
+            todo("root-low-early", uid = "u1", priority = 9, effectiveDueEpochMs = dueEarly, createdAtMs = 1L),
+            todo("root-high-later", uid = "u2", priority = 1, effectiveDueEpochMs = dueLater, createdAtMs = 9L),
+            todo("child-low-early", uid = "u3", parentUid = "u2", priority = 9, effectiveDueEpochMs = dueEarly, createdAtMs = 2L),
+            todo("child-high-later", uid = "u4", parentUid = "u2", priority = 2, effectiveDueEpochMs = dueLater, createdAtMs = 1L),
+        )
+        assertEquals(
+            listOf("root-high-later", "child-high-later", "child-low-early", "root-low-early"),
+            buildTodoListProjection(items, listOf(cal), nowMs = nowMs, zone = zone, sort = TodoSortMode.PRIORITY)
+                .sections.flatMap { it.items }.map { it.todo.id },
+        )
+        assertEquals(
+            listOf("root-low-early", "root-high-later", "child-low-early", "child-high-later"),
+            buildTodoListProjection(items, listOf(cal), nowMs = nowMs, zone = zone, sort = TodoSortMode.DUE)
+                .sections.flatMap { it.items }.map { it.todo.id },
+        )
+    }
+
+    @Test
+    fun dueGroupBoundaries_exactDueNowIsOverdue_andAllDayUsesLocalMidnight() {
+        // 精确截止正好等于 now 即逾期
+        assertEquals(TodoDueGroup.OVERDUE, classifyTodoDueGroup(todo("eq", effectiveDueEpochMs = nowMs), nowMs, zone))
+        assertEquals(TodoDueGroup.TODAY, classifyTodoDueGroup(todo("plus1ms", effectiveDueEpochMs = nowMs + 1), nowMs, zone))
+        assertEquals(
+            TodoDueGroup.TODAY,
+            classifyTodoDueGroup(todo("later-today", effectiveDueEpochMs = ms(today, 23, 59)), nowMs, zone),
+        )
+        assertEquals(
+            TodoDueGroup.UPCOMING,
+            classifyTodoDueGroup(todo("tomorrow", effectiveDueEpochMs = ms(today.plusDays(1), 0)), nowMs, zone),
+        )
+        // 全天按本地日期（与 effectiveDueEpochMs 的 UTC 偏移无关）
+        assertEquals(
+            TodoDueGroup.OVERDUE,
+            classifyTodoDueGroup(
+                todo("all-day-yesterday", dueIsAllDay = true, dueDate = today.minusDays(1).toString(), effectiveDueEpochMs = nowMs + 86_400_000),
+                nowMs, zone,
+            ),
+        )
+        assertEquals(
+            TodoDueGroup.TODAY,
+            classifyTodoDueGroup(
+                todo("all-day-today", dueIsAllDay = true, dueDate = today.toString(), effectiveDueEpochMs = 0L),
+                nowMs, zone,
+            ),
+        )
+        assertEquals(
+            TodoDueGroup.UPCOMING,
+            classifyTodoDueGroup(
+                todo("all-day-tomorrow", dueIsAllDay = true, dueDate = today.plusDays(1).toString(), effectiveDueEpochMs = 0L),
+                nowMs, zone,
+            ),
+        )
+        // 无截止/仅 DTSTART/全天损坏日期且无 epoch → 无截止
+        assertEquals(TodoDueGroup.UNDATED, classifyTodoDueGroup(todo("none"), nowMs, zone))
+        assertEquals(
+            TodoDueGroup.UNDATED,
+            classifyTodoDueGroup(todo("bad-allday", dueIsAllDay = true, dueDate = "bad"), nowMs, zone),
+        )
+        // 全天日期损坏但有 effectiveDueEpochMs 时用 epoch 本地日期回退
+        assertEquals(
+            TodoDueGroup.TODAY,
+            classifyTodoDueGroup(
+                todo("bad-allday-fallback", dueIsAllDay = true, dueDate = "bad", effectiveDueEpochMs = ms(today, 6)),
+                nowMs, zone,
+            ),
+        )
+    }
+
+    @Test
+    fun filtersRemoteMissing_butKeepsReadonlyAndLegacyCollections() {
+        val normal = calendar(id = "normal", isVisible = true, todosEnabled = true)
+        val missing = calendar(id = "missing", isVisible = true, todosEnabled = true, remoteMissing = true)
+        val readonly = calendar(id = "readonly", isVisible = true, todosEnabled = true, isLocalReadonly = true)
+        val remoteReadonly = calendar(id = "remote-ro", isVisible = true, todosEnabled = true, remoteReadonly = true)
+        val legacy = Calendar(
+            id = "legacy", accountId = "acc-1", remoteUrl = "https://example.com/legacy/", displayName = "旧清单",
+            remoteColor = null, localColor = null, isVisible = true, isLocalReadonly = false, remoteReadonly = false,
+            supportsSyncToken = false, ctag = null, syncToken = null, sortOrder = 0, updatedAtMs = nowMs,
+            declaredComponents = Calendar.DeclaredComponents.UNKNOWN, eventsEnabled = false, todosEnabled = true,
+            todoCompat = cn.vectory.calwidget.core.model.TodoCompat.LEGACY, remoteMissing = false,
+        )
+        val items = listOf(
+            todo("ok", calendarId = "normal"),
+            todo("missing-todo", calendarId = "missing"),
+            todo("readonly-todo", calendarId = "readonly"),
+            todo("remote-ro-todo", calendarId = "remote-ro"),
+            todo("legacy-todo", calendarId = "legacy"),
+        )
+        val all = buildTodoListProjection(
+            items, listOf(normal, missing, readonly, remoteReadonly, legacy), nowMs = nowMs, zone = zone,
+        )
+        assertEquals(
+            setOf("ok", "readonly-todo", "remote-ro-todo", "legacy-todo"),
+            all.sections.flatMap { it.items }.map { it.todo.id }.toSet(),
+        )
+        val missingOnly = buildTodoListProjection(items, listOf(missing), nowMs = nowMs, zone = zone)
+        assertTrue(missingOnly.sections.isEmpty())
+        assertEquals(0, missingOnly.totalActiveCount)
+    }
+
+    @Test
+    fun sortComparator_doesNotUseSubtractionOverflow() {
+        val early = todo("a", effectiveDueEpochMs = Long.MIN_VALUE, createdAtMs = Long.MIN_VALUE)
+        val late = todo("b", effectiveDueEpochMs = Long.MAX_VALUE, createdAtMs = Long.MAX_VALUE)
+        assertTrue(todoRecordComparator(TodoSortMode.DUE).compare(early, late) < 0)
+        assertTrue(todoRecordComparator(TodoSortMode.DUE).compare(late, early) > 0)
+        assertTrue(todoRecordComparator(TodoSortMode.PRIORITY).compare(early, late) < 0)
+        assertTrue(todoRecordComparator(TodoSortMode.PRIORITY).compare(late, early) > 0)
     }
 
     @Test

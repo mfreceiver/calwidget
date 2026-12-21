@@ -965,3 +965,160 @@ CREATE TABLE contact_pending_system_ops (
 | **S4：引导、设置、待办 UI、按需通讯录 UI 与提醒投递** | Onboarding 矩阵、设置页接管与冲突入口、待办视图（缩进/折叠/已完成/移动限制）、按需基础通讯录 UI、`ReminderDelivery`/`ReminderReceiver`/`ReminderScheduler` 全链投递改造并开放待办 snooze | 全量门禁 + 混合 snooze 跨重启、完成后旧通知失效、重复推进旧槽位失效、旧版本升级兼容、`emulator-5554` 冒烟 |
 | **S5：待办 2×2/4×2 与融合 4×2 挂件** | `WidgetTodoProjector`、`WidgetFusionProjector`、**3 个新 Receiver + 2 个新 ListService**（精确 `getViewTypeCount()`）、稳定 ID 复用、独立 `PendingIntent`、类型化路由、`WidgetTodoDetailActivity`、`SWITCHABLE` 双草稿、`WidgetRerenderScheduler` 5 挂件扩展 | 全量门禁 + `emulator-5554` 实测五挂件并存、仅待办挂件重绘、混排/逾期置顶/无日期置底、模式切换不串草稿 |
 | **S6：综合回归与文档收口** | 端到端回归、升级恢复测试、性能/体积检查、更新 `CHANGELOG.md` 与 `AGENTS.md` 现行说明（真机 HyperOS 通讯录专项清单单独列出） | 全量门禁 + `verify_arch_guard.py` 全绿 + 模拟器回归报告 |
+
+## 14. 分类设置与独立待办清单（1.1.0，第一期）
+
+### 14.1 总体架构与数据流
+
+沿用 §13 单账户、SQLite、DataStore、同进程同步和原生挂件。以下规则取代 §13.5、§13.8 中有关默认分类、设置布局的旧规则，其余不变。
+
+1. 设置与引导读取同一份偏好。引导沿用现有同步矩阵，结束后「同步与冲突」独占开关与权限申请。分类页使用只读摘要及定位链接，避免接管时重复请求权限。底栏继续由 SuiteNavigationPolicy 决定，类别关闭或被接管时退出失效顶层路由，设置页不消失。
+2. 设置页提交明确的集合操作 → 应用层获取账户快照 → SyncCoordinator.runExclusive → 复核身份、权限、同步类别和目标 → 创建时登记 DataStore 意图或删除时冻结 → DAV → 只读核验 → SQLite 短事务结算 → 解锁后通知界面、提醒和挂件，必要时请求首轮同步。网络等待不占数据库事务，锁内不等待 syncNow，避免重入死锁。
+3. 账户保存、手动重新发现、常规发现与操作恢复共用按规范 href 合并的逻辑。普通同步先处理待决创建的只读核验，再发现和推拉。目标未决时跳过该集合的导入与推拉，其他集合照常同步，避免误用同名新资源。
+4. 现有分类开关钩子、账户切换和管理写入统一通过同一排他通道，已持锁者调用内部方法。阻塞的集合操作显示「正在核对清单」，重复点击禁用。网络超时沿用现有客户端，批量核验分批、有界，取消协程保留意图并向上传播取消。
+
+### 14.2 模块与职责
+
+| 层 | 职责 | 设计理由 |
+|---|---|---|
+| core.model | TodoListPolicy、TodoCreationDefaults 与偏好枚举，输入为纯值 | 编辑器和两类挂件复用，不依赖 Android |
+| core.caldav | 家目录探测、完整组件证据、集合请求、响应解析与 href 校验 | 原始 XML 和协议错误不进入界面 |
+| core.storage | v8 迁移、冻结、事务保护、集合对账与清理 | 进程中断后仍可识别目标，避免只靠内存互斥 |
+| core.sync | TodoListManager 编排与恢复，DefaultSyncEngine 调用持锁恢复方法 | 复用同步与账户切换串行化，集合操作不伪装为单任务待上传 |
+| app.di、app.data.settings | 注入现有单例协调器、凭据和偏好，负责跨存储收尾 | 不另建账户、锁或凭据副本 |
+| app.ui.settings、app.ui.contacts、app.ui.todos、app.widget | 分类偏好、确认、投影、预填与刷新 | 只传清单标识和中文结果，避免传递原始响应 |
+
+### 14.3 SQLite Schema 演进与偏好（v7 → v8）
+
+现有表无法表达地址簿显示覆盖、混合写入授权及响应丢失后的目标。仅增加下列四列。沿用 Schema.MIGRATIONS 与 ensureStructure，新增列用 addColumnIfMissing。旧数据回填仅在迁移事务执行一次，新装空库不回填。
+
+```sql
+ALTER TABLE addressbooks ADD COLUMN is_visible INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE addressbooks ADD COLUMN local_color TEXT;
+ALTER TABLE calendars ADD COLUMN todo_compat TEXT NOT NULL DEFAULT 'OFF'
+  CHECK(todo_compat IN ('OFF','LEGACY','ON'));
+ALTER TABLE calendars ADD COLUMN remote_missing INTEGER NOT NULL DEFAULT 0;
+UPDATE calendars SET todo_compat='LEGACY'
+ WHERE declared_components IN ('UNKNOWN','VEVENT,VTODO')
+   AND (todos_enabled=1 OR EXISTS
+       (SELECT 1 FROM todos t WHERE t.calendar_id=calendars.id));
+```
+
+**组件证据映射**：发现层只解析目标成功属性的直接组件子项，去重后按下表同步扩展 RemoteCalendarComponents 与 Calendar.DeclaredComponents，使用同一 storageKey。现有 declared_components 为 TEXT，足以保存全部证据，不新增 todo_scope。除 BOTH 使用原键 VEVENT,VTODO 外，键与枚举名一致。
+
+| scope | 条件 | 枚举 |
+|---|---|---|
+| ONLY | 恰为 VTODO | VTODO_ONLY |
+| MIXED | VTODO 与 VEVENT 同在，可含其他组件 / VTODO 与其他组件同在但无 VEVENT | BOTH / VTODO_MIXED |
+| ABSENT | 属性明确缺失，协议允许全部 | ABSENT |
+| OTHER | 无 VTODO，有 VEVENT / 两者皆无但有其他组件 | VEVENT / OTHER |
+| UNCHECKED | 未核实、权限错误、空或损坏声明 / 旧版仅识别出 VTODO | UNKNOWN / VTODO |
+
+旧 VTODO 可能夹带其他组件，仅保留原任务同步、查看与离线编辑，待复核后再开放新建和管理。旧 UNKNOWN、BOTH 已启用或有数据时回填 LEGACY，复核为 MIXED/ABSENT 后沿用，旧 VTODO 复核为混合且原已启用亦转 LEGACY。未知证据不授予新权限，失败不覆盖可靠声明，管理写入必须现场复核。日程自动启用仅限 VEVENT、BOTH、ABSENT，旧未核实行保留既有日程通道。
+
+- **待决创建**：DataStore 原子登记 → 创建 → 回读确认 → 注册落库 → 比对原意图后清空。启动与下一次同步仅只读核验，未决时禁止另起路径。同一账户、家目录、原路径确认不存在后仅用户可主动重试，复用原 href。切换身份前必须解决或明确清除旧意图，先清再换，禁止跨账户重放。不得记录凭据、原始响应或完整请求。
+- 地址簿重新发现只更新远端属性，保留覆盖色和显隐。清单继续使用 calendars.is_visible、is_local_readonly、local_color、remote_readonly、sort_order，颜色恢复写 NULL，避免跨客户端改色。
+- DataStore 继续使用 SettingsRepository.update 原子变换，未知枚举回落默认。字段按下表新增，存储键采用对应蛇形小写。默认 ID 仅针对当前账户，清除或更换身份清空，刷新同一账户保留。
+
+| AppSettings 字段 | 默认值及选项 | 作用范围与理由 |
+|---|---|---|
+| defaultTodoCalendarId | null 自动，或清单本地 ID | 与 defaultCalendarId 隔离，重命名不改变 ID |
+| todoDefaultDue | NONE、TODAY、TOMORROW，默认 NONE | 复用快捷创建日期，按设备时区草稿创建日计算 |
+| todoDefaultReminder | NONE、AT_DUE，默认 NONE | 复用准时提醒，全天映射 AllDayAt(0,09:00)，精确截止 BeforeDue(0)，不改变既有提醒 |
+| todoDefaultPriority | NONE、HIGH、MEDIUM、LOW，默认 NONE | 映射现有 0、1、5、9，旧任务保留原始优先级 |
+| todoCompletedExpanded | false | 仅设置页面首次展开态，用户临时折叠不回写 |
+| todoSort | DUE、PRIORITY，默认 DUE | 仅应用内同组同级排序，优先级模式按有效优先级、截止、创建序、ID 排列 |
+| contactNameOrder | FN、FAMILY_FIRST、GIVEN_FIRST，默认 FN | 联系人列表与查看卡标题，保留原始 FN/N |
+| contactSort | DISPLAY、FAMILY、GIVEN，默认 DISPLAY | 保持原有显示名排序，指定字段缺失回落显示名，最后按 ID 稳定排序 |
+| pendingTodoListCreate | null 或 href、name、createdAtMs | 单账户最多一个，规范同源相对路径、规范名称与登记时间（毫秒） |
+
+### 14.4 CalDAV 协议与错误处理
+
+**协议依据**：[RFC 4791 §5.2.3](https://datatracker.ietf.org/doc/html/rfc4791#section-5.2.3) 规定组件集合是受保护属性，创建时初始化，不能事后用 PROPPATCH 修改。[RFC 4791 §5.3.1](https://datatracker.ietf.org/doc/html/rfc4791#section-5.3.1) 定义 MKCALENDAR，[RFC 5689 §3](https://datatracker.ietf.org/doc/html/rfc5689#section-3) 定义扩展 MKCOL。[RFC 4918 §9.2](https://datatracker.ietf.org/doc/html/rfc4918#section-9.2) 和 [§9.6.1](https://datatracker.ietf.org/doc/html/rfc4918#section-9.6.1) 分别约束属性更新、集合递归删除。普通 MKCOL 再补属性可能留下普通目录，故不采用。
+
+**客户端**：新增窄接口，由 OkHttpCalDavClient 同时实现，保留现有 CalDavClient 与测试替身。集合写专用请求禁用重定向及透明重试，保持既有认证、TLS、代理与 XML 安全策略。集合删除单列方法以免放宽单资源 DELETE 的规则。
+
+```kotlin
+interface CalendarCollectionClient : CalDavClient {
+    suspend fun mkcalendar(url: String, body: String): DavResponse
+    suspend fun mkcol(url: String, body: String): DavResponse
+    suspend fun proppatch(url: String, body: String, ifMatchEtag: String? = null): DavResponse
+    suspend fun deleteCollection(url: String, ifMatchEtag: String? = null): DavResponse
+}
+```
+
+1. **定位**。沿用同源 principal → calendar-home-set，重新验证账户对应的家目录。有效家目录 Depth 1 完整返回且无日历时允许保存账户，显示「已连接，尚无清单」。无有效家目录、仅单集合回退、跨源、权限错误或不完整响应不能推断可创建位置。多个目录无法确定时停用创建并提示。OPTIONS 家目录读取 DAV 的 calendar-access、extended-mkcol 及 Allow，权限若明确禁止 bind 则阻止创建。能力头缺失可尝试标准方法，principal 只用于定位。
+2. **目标**。名称去首尾空白，1–64 个 Unicode 码点，拒绝控制符与非法 XML 字符，转义 XML 文本。重名提示，不按名称去重。新段固定为 todo- 加随机 UUID 小写无连字符（37 个 ASCII 字符），末尾斜杠。用 HttpUrl 追加单段，拒绝用户信息、查询、片段、点段、编码分隔符、跨源及非家目录直接子项。已有目标沿用原规范 href，不从显示名拼路径。写前持久化待决创建意图，创建带 If-None-Match: *。
+3. **创建**。优先 MKCALENDAR。仅在明确不支持（405、501 或明确方法能力限制）、核实该 href 尚不存在且宣告 extended-mkcol 时改用带 XML 的 MKCOL，同一 href 一次。405 可能表示已存在，先查再决定。若明确只支持扩展方法可直接使用。两种请求使用 application/xml 与 UTF-8，示例如下。
+
+```xml
+<c:mkcalendar xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:d="DAV:">
+  <d:set><d:prop><d:displayname>待办</d:displayname>
+    <c:supported-calendar-component-set><c:comp name="VTODO"/></c:supported-calendar-component-set>
+  </d:prop></d:set>
+</c:mkcalendar>
+<d:mkcol xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+  <d:set><d:prop><d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
+    <d:displayname>待办</d:displayname>
+    <c:supported-calendar-component-set><c:comp name="VTODO"/></c:supported-calendar-component-set>
+  </d:prop></d:set>
+</d:mkcol>
+```
+
+两段分别发送。201 后仍做 Depth 0 PROPFIND，显式请求 resourcetype、displayname、组件、权限、getetag、同步能力，按命名空间与成功 propstat 解析。确认同一 href、日历类型和 ONLY 才注册。服务器忽略限制时提示「服务器未确认这是独立待办清单，请重新发现」，不自动删集合或降级使用混合。名称不一致显示服务器实际名称并提示核对。响应丢失、202、412、5xx 先核实同一路径和父目录，仅同名、可写的独立待办清单可自动登记。名称缺失或证据不全时保持待决。确认目标为异名可写独立清单、其他已知类型的日历或普通 DAV 集合时提示位置被占用。用户确认「放弃此次创建」后，重新只读核验账户、路径和占用状态，匹配时仅清除本地意图，保留服务器集合。确认无目标后由用户选择「重试创建」复用原路径，绝不自动生成第二个路径。
+4. **注册**。按 remote_url 唯一键查询后更新或插入，不用 REPLACE。新行 declaredComponents=VTODO_ONLY，todosEnabled=true，eventsEnabled=false，两 initialized=false，ctag、syncToken 均空，能力与权限按回读，显隐开、本地只读关，未知权限按不可写。已存在行保留 ID、本地覆盖和有效游标。事务结算后请求待办首拉，界面只确认「清单已创建」，首拉失败由同步诊断展示，不重复创建。
+5. **改名**。仅独立、可写且已确认的目标。先读远端，原名变化时提示「名称已在其他设备更改，请确认后重试」。有强集合 ETag 时带 If-Match。PROPPATCH 仅提交 DAV:propertyupdate/set/prop/displayname，207 须目标 href 的 displayname 状态成功且无失败依赖，再回读确认，不能只看 HTTP 成功。无强 ETag 时存在并发覆盖窗口，读后不符提示冲突。只更新 displayName，保留 href、ID、默认和本地色，不写 calendar-color。正常重新发现回写外部改名。
+
+| 情况 | 中文提示与动作 |
+|---|---|
+| 发送前离线 | 「网络未连接，请联网后重试」，不排队执行破坏操作 |
+| 超时、响应丢失、202、结果不明 | 「操作结果尚未确认，请核对清单」，只读核验，保留创建意图或删除冻结，改名重新回读 |
+| 401、403、507 | 「账户验证失败，请检查账户」「没有管理此清单的权限」「服务器空间不足」，不换方法强试 |
+| 405 或 501 且无安全回退 | 「服务器不支持新建独立待办清单，请在服务器创建后重新发现」 |
+| 409、412、423 | 「清单位置已变化，请重新发现」「清单已更改，请核对后重试」「清单正被占用，请稍后重试」 |
+| 异源、证书错误、异常 XML | 「无法安全验证服务器，请检查账户」，不透传响应、凭据或地址 |
+
+### 14.5 空清单删除与结果不明冻结
+
+| 阶段 | 规则 |
+|---|---|
+| 资格 | 只允许已初始化、可见可写、明确 ONLY 的独立清单，待办服务器同步已开。禁止删除指定默认、自动选择当前生效的默认、最后一个独立清单或删除后无可见可写独立清单的目标。提示「请先新建其他清单并设为默认」。混合、未知、缺失、只读、异常、未决状态全部阻止，防止递归删除其他类型。 |
+| 判空 | 同步后完整读取 Depth 1，唯一自身响应须再次确认路径、名称、可写权限和仅 VTODO 的日历类型，其余任何成员均阻止删除，部分响应、异常类型或计数不明也阻止。统计本地全部 todos（含已完成、取消、归档），非空提示「清单内仍有 N 项任务，清空后才能删除」。本地有任务用本地总数，否则用已确认远端任务数，未知成员提示先同步核对。 |
+| 依赖 | 同一事务检查冲突、待上传（含移入移出和尝试记录）、重复操作（含主任务、归档与原集合）、事件及异常索引，任一存在即阻止。 |
+| 确认 | 删除入口后再弹窗「永久删除空清单『购物』？服务器和其他设备上的清单也会删除，无法撤销。」默认取消。确认绑定账户世代、ID、路径、名称与权限，变化失效。不持锁等待用户。 |
+| 发送 | 确认后重新取锁，重查资格、默认、依赖与远端空状态。发包前短事务复检并置 remote_missing=1 作写屏障。DELETE 仅发一次，省略 Depth，强 ETag 可用时带 If-Match。告知用户避免同时在其他设备添加任务，集合 ETag 无法保证最后判空至删除之间成员不变。 |
+| 判定 | 仅 204/200 后目标 Depth 0 PROPFIND 404 且同账户家目录完整列表缺席才允许清理。明确拒绝且确认未执行可撤销本次屏障。超时、断线、202、5xx、207、核验不全或取消时只读核验，保留 remote_missing=1 和本地数据，提示「请核对清单」。绝不自动重发 DELETE，普通发现和后续同步均不得解冻或按缺席删库。异步删除仍可能在服务器执行，同名同路径重新出现不足以证明删除已取消。 |
+| 清理 | 短事务复核身份、冻结位、空状态及依赖，清理仅归属该集合的资源索引、无引用路径记录和 calendars 行（含游标），禁止级联丢任务。失败回滚并保持冻结。解锁后刷新列表、提醒与五个挂件。 |
+
+**写保护**：冻结行退出候选、提醒、挂件及同步推拉。所有本地写在事务内检查源与目标的账户、用途、显隐、只读与冻结，涵盖编辑器、快捷创建、完成、删除、移动、子任务、冲突处理与重复推进。同步发送及恢复也复查冻结、通道与远端权限；隐藏不停止正常同步。禁止旧快照覆盖保护位。
+
+### 14.6 设置、候选与挂件
+
+| 入口 | 页面内容与行为 |
+|---|---|
+| 账户与同步 → 账户 / 同步与冲突 | 原账户与重置流程。同步页保留日历、通讯录、待办服务器同步及「同步到系统通讯录」，任务系统同步置灰附说明。保留七项诊断、系统跳转、各类冲突与解决弹层。增加可选定位参数「待办同步」「通讯录同步」「通讯录诊断」「通讯录冲突」。 |
+| 分类设置 → 日历管理 | 保留原路由，显示日程集合、混合与未声明集合，隐藏纯待办与地址簿。混合只在这里改颜色、显隐和只读，待办侧跳转到对应行，注明影响日程。 |
+| 分类设置 → 待办 | 新路由 settings/todos，下钻 settings/todos/lists。状态摘要与「前往同步设置」，「清单管理」「默认清单」「默认截止日期」「默认提醒」「默认优先级」「已完成默认展开」「排序方式」。只读说明「完成重复待办会归档本次并推进到下一期，到达末次后结束」「通知可延后十分钟」「完成父任务不会完成子任务，应用最多缩进三级，挂件最多两级」。这些是既有跨端约定，故不加开关。 |
+| 清单管理 | 顶栏「新建清单」「重新发现」。独立行显示颜色、名称、默认标记、显隐、只读，更多菜单含重命名、设为默认、仅删除空清单。新建对话框预填「待办」，允许修改，标注「将在服务器创建独立清单」。首个可用清单自动成为有效目标，保留自动选择。兼容区显示逐项「用于待办」，只修改待办用途。 |
+| 待办页空状态 | 不自动创建，仅提供「前往清单管理」「前往同步设置」。 |
+| 分类设置 → 通讯录 | 新路由 settings/contacts。状态摘要与「前往同步设置」，地址簿列表含色点、显示、只读和「重新发现地址簿」（调用 CardDAV），姓名、排序、打开系统联系人、系统账户设置、同步诊断、冲突中心。不新增远端地址簿写入。系统接管时保留只读保护和诊断，应用显示选项置灰并解释，系统入口不可用时给出提示。 |
+| 体验与偏好 | 「日程新建默认值」「视图与外观」「提醒与延迟优化」保持现有行为，改名消除默认值适用范围歧义。 |
+
+- **兼容开关**：新账号 ONLY 跟随全局待办类别，MIXED 与 ABSENT 初始 OFF，OTHER 禁止。ON 才允许新建，LEGACY 允许原任务继续同步、编辑但不接收新任务。关闭前阻止未决修改，提示隐藏任务并取消提醒，保留本地数据与日程通道。开启时复用 updateChannelFlags 的修订号和初始化语义，清单兼容授权单独持久化。全局关闭只暂停，重新开启恢复授权。自动分类、同步发现、引导及设置钩子使用同一策略，单次同步请求范围不可改变持久授权。保留 revision>0 的显式分类，兼容授权只控制待办，不能把事件自动分类永久锁死。旧集合声明变化重新判定权限，不能把已有日程或混合数据直接升级成可删独立清单。
+- **选择顺序**：待办同步已开，过滤当前账户、可见、非本地及远端只读、待办通道启用、未冻结、用途允许的行。指定有效默认 → 独立按 sortOrder、ID → 显式 ON 的兼容集合按同序。兼容默认须主动选择。失效提示「原默认清单不可用，已改用『工作』」，隐藏或暂时只读保留指定值，确认永久删除才清空。无候选禁用保存并给出「前往清单管理」或「前往同步设置」。子任务固定父清单，保存时重查，用户已选目标失效要求重选，不静默换清单。
+- **草稿**：全屏、待办挂件和融合挂件使用同一份预填。首次进入待办模式只初始化一次，跨午夜保留已显示日期，切换模式、重组、恢复草稿不重置。提醒无截止时不生效，有截止时按预设或用户覆盖生成，快捷浮窗显示可取消的提醒摘要。原有无损编辑与重复规则不变。WidgetTodoProjector、WidgetFusionProjector 保持固定顺序，隐藏和缺失在加载层过滤，桌面仍汇总全部可见清单。
+- **联系人**：从已解析 vCard N 取姓和名，缺项回退 FN、现有电话/邮箱、无名占位。列表和查看卡共用，搜索兼顾原文与显示值。隐藏地址簿排除应用内列表、搜索与新建候选，仍显示在管理和冲突中心。配色仅用于地址簿标识。不得用显示过滤结果驱动 CardDAV 或系统镜像，避免误删。同步未开时只允许编辑偏好与缓存展示属性，无需请求联系人权限。
+
+### 14.7 第一期里程碑与验收映射
+
+| 阶段 | 交付 | 验收 |
+|---|---|---|
+| T0 | 模型、协议、v8 | 迁移无损，纯待办证据与能力探测可测试 |
+| T1 | 共享发现、管理与恢复 | 响应丢失无重复，混合集合不误写，非空禁删、双核验与不明冻结 |
+| T2 | 分类设置、联系人、编辑器、挂件 | 两入口常驻、同一默认值、接管与显隐不影响远端 |
+| T3 | 文档、架构与集成回归 | 完整门禁及模拟器专项通过，真机另依项目授权 |
+
+### 14.8 后续演进（第二期）
+
+- 引入 `todo_list_ops`，以 VERIFY / CLEANUP 两阶段持久化集合操作，崩溃后只读核验、幂等收尾。
+- 补齐远端移除后的重新核对、确认移除本地副本、重新出现全量核对后解冻，以及成员盘点比对，见 [TODO.md](TODO.md)。

@@ -142,6 +142,63 @@ class DefaultCalendarDiscoveryTest {
     }
 
     @Test
+    fun `家目录列表逐日历输出 docs DESIGN 14-3 的组件证据枚举`() = runBlocking {
+        router.on("PROPFIND", "/.well-known/caldav", depth = 0) {
+            mockXml(body = davMultistatus(davResponse("/.well-known/caldav/", "<d:current-user-principal><d:href>/user/</d:href></d:current-user-principal>")))
+        }
+        router.on("PROPFIND", "/user/", depth = 0, bodyContains = "calendar-home-set") {
+            // 发现链保持既有形态：多个家目录时取第一个（唯一性校验是清单管理的职责）
+            mockXml(
+                body = davMultistatus(
+                    davResponse("/user/", "<c:calendar-home-set><d:href>/user/calendars/</d:href><d:href>/user/other/</d:href></c:calendar-home-set>"),
+                ),
+            )
+        }
+        val calendarType = "<d:resourcetype><d:collection/><c:calendar/></d:resourcetype>"
+        fun set(vararg comps: String) = "<c:supported-calendar-component-set>${comps.joinToString("") { "<c:comp name=\"$it\"/>" }}</c:supported-calendar-component-set>"
+        router.on("PROPFIND", "/user/calendars/", depth = 1) {
+            mockXml(
+                body = davMultistatus(
+                    davCollection("/user/calendars/", "user"),
+                    davResponse("/user/calendars/tasks/", calendarType, "<d:displayname>待办</d:displayname>", set("VTODO")),
+                    davResponse("/user/calendars/mixed/", calendarType, set("VEVENT", "VTODO")),
+                    davResponse("/user/calendars/notes/", calendarType, set("VTODO", "VJOURNAL")),
+                    davResponse("/user/calendars/journal/", calendarType, set("VJOURNAL")),
+                    davResponse("/user/calendars/events/", calendarType, set("VEVENT")),
+                    davResponse("/user/calendars/legacy/", calendarType),
+                    """<d:response><d:href>/user/calendars/absent/</d:href>
+  <d:propstat><d:prop>$calendarType</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>
+  <d:propstat><d:prop><c:supported-calendar-component-set/></d:prop><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat>
+</d:response>""",
+                    """<d:response><d:href>/user/calendars/hidden/</d:href>
+  <d:propstat><d:prop><c:supported-calendar-component-set>${set("VTODO").substringAfter('>').substringBeforeLast("</c:supported")}</c:supported-calendar-component-set></d:prop><d:status>HTTP/1.1 403 Forbidden</d:status></d:propstat>
+</d:response>""",
+                ),
+            )
+        }
+
+        val result = successOf(discovery.discover(base, username, password))
+
+        assertEquals(DiscoveryResult.Route.WELL_KNOWN_CHAIN, result.route)
+        assertEquals("/user/calendars/", result.homeSetUrl)
+        assertEquals(
+            listOf("tasks", "mixed", "notes", "journal", "events", "legacy", "absent"),
+            result.calendars.map { it.href.trimEnd('/').substringAfterLast('/') },
+        )
+        // hidden 的全部属性都失败（仅 403 propstat）：发现链沿用既有规则丢弃该条目，不猜测
+        assertFalse(result.calendars.any { it.href.startsWith("/user/calendars/hidden") })
+        assertEquals(
+            listOf(
+                RemoteCalendarComponents.VTODO_ONLY, RemoteCalendarComponents.BOTH, RemoteCalendarComponents.VTODO_MIXED,
+                RemoteCalendarComponents.OTHER, RemoteCalendarComponents.VEVENT, RemoteCalendarComponents.UNKNOWN,
+                RemoteCalendarComponents.ABSENT,
+            ),
+            result.calendars.map { it.declaredComponents },
+        )
+        assertTrue(recordedRequests()[2].body.readUtf8().contains("<c:supported-calendar-component-set/>"))
+    }
+
+    @Test
     fun `服务器地址带路径时先试路径下的 well-known，再试站点根`() = runBlocking {
         val base = server.url("/dav/").toString()
         router.on("PROPFIND", "/.well-known/caldav", depth = 0) {
@@ -351,7 +408,7 @@ class DefaultCalendarDiscoveryTest {
     }
 
     @Test
-    fun `链路走通但没有日历返回 NO_CALENDARS`() = runBlocking {
+    fun `已验证的家目录没有任何日历时返回 Connected：已连接、尚无清单，并继续尝试用户地址回退`() = runBlocking {
         router.on("PROPFIND", "/.well-known/caldav", depth = 0) {
             mockXml(body = davMultistatus(davResponse("/user/", "<d:current-user-principal><d:href>/user/</d:href></d:current-user-principal>")))
         }
@@ -361,11 +418,133 @@ class DefaultCalendarDiscoveryTest {
         router.on("PROPFIND", "/user/calendars/", depth = 1) { mockXml(body = davMultistatus(davCollection("/user/calendars/", "user"))) }
         router.on("PROPFIND", "/", depth = 1) { mockXml(body = davMultistatus(davCollection("/", "mar"))) }
 
+        val outcome = discovery.discover(base, username, password)
+
+        val connected = outcome as? DiscoveryOutcome.Connected ?: throw AssertionError("预期 Connected，实际为 $outcome")
+        assertEquals("/user/calendars/", connected.result.homeSetUrl)
+        assertEquals("/user/", connected.result.principalUrl)
+        assertTrue(connected.result.calendars.isEmpty())
+        assertEquals(listOf("/.well-known/caldav", "/user/", "/user/calendars/", "/", "/"), recordedRequests().map { it.path })
+    }
+
+    @Test
+    fun `家目录 Depth 1 列表不完整时不得报告 Connected，仍按忽略失败条目的既有行为返回 NO_CALENDARS`() = runBlocking {
+        router.on("PROPFIND", "/.well-known/caldav", depth = 0) {
+            mockXml(body = davMultistatus(davResponse("/user/", "<d:current-user-principal><d:href>/user/</d:href></d:current-user-principal>")))
+        }
+        router.on("PROPFIND", "/user/", depth = 0, bodyContains = "calendar-home-set") {
+            mockXml(body = davMultistatus(davResponse("/user/", "<c:calendar-home-set><d:href>/user/calendars/</d:href></c:calendar-home-set>")))
+        }
+        // 列表只有自身 href、没有任何 propstat：无法证明目录为空，也不是「已连接尚无清单」
+        router.on("PROPFIND", "/user/calendars/", depth = 1) { mockXml(body = davMultistatus("<d:response><d:href>/user/calendars/</d:href></d:response>")) }
+
         val failure = failureOf(discovery.discover(base, username, password))
 
         assertEquals(DiscoveryFailure.NO_CALENDARS, failure.failure)
-        assertTrue(failure.detail, failure.detail.contains("未发现可同步日历"))
-        assertEquals(listOf("/.well-known/caldav", "/user/", "/user/calendars/", "/", "/"), recordedRequests().map { it.path })
+    }
+
+    @Test
+    fun `空 multistatus 没有自身条目：不得报告 Connected，返回 NO_CALENDARS`() = runBlocking {
+        router.on("PROPFIND", "/.well-known/caldav", depth = 0) {
+            mockXml(body = davMultistatus(davResponse("/user/", "<d:current-user-principal><d:href>/user/</d:href></d:current-user-principal>")))
+        }
+        router.on("PROPFIND", "/user/", depth = 0, bodyContains = "calendar-home-set") {
+            mockXml(body = davMultistatus(davResponse("/user/", "<c:calendar-home-set><d:href>/user/calendars/</d:href></c:calendar-home-set>")))
+        }
+        // 空列表（没有任何 response）：不能证明这是完整家目录
+        router.on("PROPFIND", "/user/calendars/", depth = 1) { mockXml(body = davMultistatus()) }
+
+        val failure = failureOf(discovery.discover(base, username, password))
+
+        assertEquals(DiscoveryFailure.NO_CALENDARS, failure.failure)
+    }
+
+    @Test
+    fun `家目录列表缺少自身条目时不得报告 Connected`() = runBlocking {
+        router.on("PROPFIND", "/.well-known/caldav", depth = 0) {
+            mockXml(body = davMultistatus(davResponse("/user/", "<d:current-user-principal><d:href>/user/</d:href></d:current-user-principal>")))
+        }
+        router.on("PROPFIND", "/user/", depth = 0, bodyContains = "calendar-home-set") {
+            mockXml(body = davMultistatus(davResponse("/user/", "<c:calendar-home-set><d:href>/user/calendars/</d:href></c:calendar-home-set>")))
+        }
+        // 只列出一个子集合、没有 /user/calendars/ 自身：无法证明家目录里只有这些
+        router.on("PROPFIND", "/user/calendars/", depth = 1) { mockXml(body = davMultistatus(davCollection("/user/calendars/other/", "other"))) }
+
+        val failure = failureOf(discovery.discover(base, username, password))
+
+        assertEquals(DiscoveryFailure.NO_CALENDARS, failure.failure)
+    }
+
+    @Test
+    fun `服务器声明多个 home-set 时不得报告 Connected：仍按既有行为继续`() = runBlocking {
+        router.on("PROPFIND", "/.well-known/caldav", depth = 0) {
+            mockXml(body = davMultistatus(davResponse("/user/", "<d:current-user-principal><d:href>/user/</d:href></d:current-user-principal>")))
+        }
+        router.on("PROPFIND", "/user/", depth = 0, bodyContains = "calendar-home-set") {
+            mockXml(
+                body = davMultistatus(
+                    davResponse("/user/", "<c:calendar-home-set><d:href>/user/calendars/</d:href><d:href>/user/tasks/</d:href></c:calendar-home-set>"),
+                ),
+            )
+        }
+        router.on("PROPFIND", "/user/calendars/", depth = 1) { mockXml(body = davMultistatus(davCollection("/user/calendars/", "user"))) }
+
+        val failure = failureOf(discovery.discover(base, username, password))
+
+        assertEquals(DiscoveryFailure.NO_CALENDARS, failure.failure)
+    }
+
+    @Test
+    fun `唯一家目录 403 不得被用户地址回退的空列表覆盖：返回带 HTTP 403 的 PATH`() = runBlocking {
+        router.on("PROPFIND", "/.well-known/caldav", depth = 0) {
+            mockXml(body = davMultistatus(davResponse("/user/", "<d:current-user-principal><d:href>/user/</d:href></d:current-user-principal>")))
+        }
+        router.on("PROPFIND", "/user/", depth = 0, bodyContains = "calendar-home-set") {
+            mockXml(body = davMultistatus(davResponse("/user/", "<c:calendar-home-set><d:href>/user/calendars/</d:href></c:calendar-home-set>")))
+        }
+        router.on("PROPFIND", "/user/calendars/", depth = 1) { MockResponse().setResponseCode(403) }
+        router.on("PROPFIND", "/", depth = 1) { mockXml(body = davMultistatus(davCollection("/", "mar"))) }
+
+        val failure = failureOf(discovery.discover(base, username, password))
+
+        assertEquals(DiscoveryFailure.PATH, failure.failure)
+        assertEquals(403, failure.httpStatus)
+        assertTrue(failure.detail, failure.detail.contains("HTTP 403"))
+    }
+
+    @Test
+    fun `家目录声明含异源地址时无法全部验证：返回 PATH 且不请求家目录列表、不向异源发请求`() = runBlocking {
+        router.on("PROPFIND", "/.well-known/caldav", depth = 0) {
+            mockXml(body = davMultistatus(davResponse("/user/", "<d:current-user-principal><d:href>/user/</d:href></d:current-user-principal>")))
+        }
+        router.on("PROPFIND", "/user/", depth = 0, bodyContains = "calendar-home-set") {
+            mockXml(
+                body = davMultistatus(
+                    davResponse("/user/", "<c:calendar-home-set><d:href>/user/calendars/</d:href><d:href>https://evil.example/calendars/</d:href></c:calendar-home-set>"),
+                ),
+            )
+        }
+
+        val failure = failureOf(discovery.discover(base, username, password))
+
+        assertEquals(DiscoveryFailure.PATH, failure.failure)
+        assertTrue(failure.detail, failure.detail.contains("无法在当前服务器下验证"))
+        val paths = recordedRequests().map { it.path ?: "" }
+        assertTrue("不得请求家目录列表：$paths", paths.none { it.startsWith("/user/calendars") })
+        assertTrue("不得向异源发送请求：$paths", paths.none { it.contains("evil.example") })
+    }
+
+    @Test
+    fun `well-known 返回 304 305 306 带 Location 时不跟随：按既有失败继续回退到用户地址，不向 Location 发请求`() = runBlocking<Unit> {
+        for (code in listOf(304, 305, 306)) {
+            router.on("PROPFIND", "/.well-known/caldav", depth = 0) { MockResponse().setResponseCode(code).setHeader("Location", "https://evil.example/dav/") }
+            router.on("PROPFIND", "/", depth = 1) { mockXml(body = davMultistatus(davCollection("/", "mar"), davCalendar("/work/", displayName = "工作"))) }
+            val result = successOf(discovery.discover(base, username, password))
+
+            assertEquals("HTTP $code", listOf("/.well-known/caldav", "/"), recordedRequests().map { it.path })
+            assertEquals(DiscoveryResult.Route.USER_URL_DEPTH1, result.route)
+            assertEquals(listOf("/work/"), result.calendars.map { it.href })
+        }
     }
 
     @Test
