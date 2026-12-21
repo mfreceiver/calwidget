@@ -26,7 +26,7 @@ class SchemaMigrationTest {
         "collection_resource_index",
         "todos", "uniq_todos_cal_href", "idx_todos_cal_status_due", "idx_todos_parent_uid",
         "todo_outbox", "todo_put_attempts", "idx_todo_put_attempts",
-        "todo_tag_pairs", "todo_recreate_baselines", "todo_shared_paths", "todo_recurrence_ops",
+        "todo_tag_pairs", "todo_recreate_baselines", "todo_shared_paths", "todo_recurrence_ops", "todo_list_ops",
         "addressbooks",
         "contacts", "uniq_contacts_ab_href", "idx_contacts_ab_name",
         "contact_outbox", "contact_put_attempts", "idx_contact_put_attempts",

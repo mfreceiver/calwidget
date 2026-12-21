@@ -2942,8 +2942,7 @@ class DefaultSyncEngine(
         }
         for (cal in list) {
             // 删除屏障（docs/DESIGN.md §14.5）：远端删除结果不明的清单保持 remote_missing 冻结，普通同步不得对它拉取、
-            // 不得自动解冻；解冻只能由只读核实（TodoListManager.recoverPendingCreateLocked：重新读到 200 + ONLY + 可写 + 身份一致，
-            // 经 CalendarRepository.clearRemoteMissingVerified）或用户核验完成。普通发现不会解冻。
+            // 普通发现和拉取不得解冻。已记录删除成功的清单由清单管理器另行双核验并清理。
             // 路径仍有未决创建意图的清单（已登记行同样）本轮也不拉取、不导入。
             if (cal.remoteMissing || cal.id in excludedCalendarIds) continue
             p.pulls += try {

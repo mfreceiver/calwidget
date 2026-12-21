@@ -217,6 +217,7 @@ object AppGraph {
     }
 
     suspend fun onSyncReport(request: SyncRequest, report: SyncReport) {
+        OperationTrace.sync(request.source, request.categories, report)
         val atMs = report.startedAtMs.takeIf { it > 0 } ?: System.currentTimeMillis()
         settingsRepository.recordSyncResult(atMs, request.source, report, request.reset)
         try {

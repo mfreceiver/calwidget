@@ -12,7 +12,6 @@ import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -41,7 +40,6 @@ fun SettingsHomeScreen(
     viewModel: SettingsHomeViewModel = hiltViewModel(),
 ) {
     val state by viewModel.ui.collectAsStateWithLifecycle()
-    LaunchedEffect(Unit) { viewModel.refresh() }
 
     SettingsScaffold(title = "设置", onBack = onBack, modifier = modifier) {
         SettingsCardGroup {
@@ -73,14 +71,15 @@ fun SettingsHomeScreen(
             SettingsNavRow(
                 icon = Icons.Filled.CheckBox,
                 title = "待办",
-                supporting = "待办清单、默认值与提醒",
+                supporting = state.todoSummary,
+                supportingColor = if (state.needsReview) MaterialTheme.colorScheme.error else Color.Unspecified,
                 onClick = onOpenTodos,
             )
             SettingsDivider(Modifier.padding(start = 52.dp))
             SettingsNavRow(
                 icon = Icons.Filled.Contacts,
                 title = "通讯录",
-                supporting = "姓名显示、排序方式与地址簿显隐",
+                supporting = state.contactSummary,
                 onClick = onOpenContacts,
             )
         }

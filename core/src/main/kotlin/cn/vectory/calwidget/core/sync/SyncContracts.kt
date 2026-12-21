@@ -7,6 +7,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -159,6 +160,9 @@ class SyncCoordinator(
     // 回调里请求的首拉走普通排队，绝不在持锁期间等待同步。
 
     private val listChanges = ArrayDeque<ListChange>()
+    // 独立的启动恢复和手动核对不改变同步状态。每批提交仅触发一次列表重读，不对外暴露清单标识。
+    private val _listRevision = MutableStateFlow(0L)
+    val listRevision = _listRevision.asStateFlow()
 
     /** 清单管理回调（由 DI 在组合根设置，避免协调器与清单管理器的构造环）；未设置时登记的通知在冲刷时丢弃。 */
     @Volatile
@@ -203,6 +207,7 @@ class SyncCoordinator(
      */
     private suspend fun dispatchListChanges(batch: List<ListChange>, primary: Throwable?) {
         if (batch.isEmpty()) return
+        _listRevision.update { it + 1 }
         withContext(NonCancellable) {
             for (next in batch) {
                 val effects = listEffects ?: return@withContext

@@ -21,7 +21,7 @@ class SchemaV7MigrationTest {
         // v7
         "collection_resource_index",
         "todos", "todo_outbox", "todo_put_attempts", "todo_tag_pairs",
-        "todo_recreate_baselines", "todo_shared_paths", "todo_recurrence_ops",
+        "todo_recreate_baselines", "todo_shared_paths", "todo_recurrence_ops", "todo_list_ops",
         "addressbooks", "contacts", "contact_outbox", "contact_put_attempts",
         "contact_tag_pairs", "contact_recreate_baselines", "contact_shared_paths",
         "system_contact_links", "contact_pending_system_ops",
@@ -84,12 +84,12 @@ class SchemaV7MigrationTest {
     }
 
     @Test
-    fun freshInstallMigratesFrom0To8WithIntegrityAndConstraints() {
+    fun freshInstallMigratesToCurrentVersionWithIntegrityAndConstraints() {
         JdbcSqlDatabase(":memory:").use { db ->
             assertEquals(0, db.userVersion())
             SchemaMigrator.migrate(db)
-            assertEquals(8, Schema.VERSION)
-            assertEquals(8, db.userVersion())
+            assertEquals(9, Schema.VERSION)
+            assertEquals(9, db.userVersion())
             assertEquals(expectedV7Tables, tables(db))
             assertEquals(expectedV7Indexes, indexes(db))
             assertEquals(listOf("ok"), db.query("PRAGMA integrity_check") { it.string(0) })
@@ -112,7 +112,7 @@ class SchemaV7MigrationTest {
 
             // 重复运行 migrate 幂等
             SchemaMigrator.migrate(db)
-            assertEquals(8, db.userVersion())
+            assertEquals(9, db.userVersion())
             assertEquals(expectedV7Tables, tables(db))
         }
     }
@@ -134,7 +134,7 @@ class SchemaV7MigrationTest {
             }
 
             SchemaMigrator.migrate(db)
-            assertEquals(8, db.userVersion())
+            assertEquals(9, db.userVersion())
             assertEquals(1, AccountRepository(db).get()!!.accountGeneration)
 
             val calA = CalendarRepository(db).get(CAL_A)!!
@@ -237,7 +237,7 @@ class SchemaV7MigrationTest {
             assertFalse("source_deleted" in columns(db, "sync_outbox"))
 
             SchemaMigrator.migrate(db)
-            assertEquals(8, db.userVersion())
+            assertEquals(9, db.userVersion())
             assertEquals(expectedV7Tables, tables(db))
             assertTrue("source_deleted" in columns(db, "sync_outbox"))
             assertTrue("source_delete_etag" in columns(db, "sync_outbox"))
@@ -253,7 +253,7 @@ class SchemaV7MigrationTest {
 
             // 再次 ensureCurrentOnOpen / migrate 保持幂等
             SchemaMigrator.ensureCurrentOnOpen(db)
-            assertEquals(8, db.userVersion())
+            assertEquals(9, db.userVersion())
             assertEquals(expectedV7Tables, tables(db))
         }
     }

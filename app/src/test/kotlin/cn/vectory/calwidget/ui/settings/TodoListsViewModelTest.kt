@@ -18,6 +18,7 @@ import cn.vectory.calwidget.core.storage.TodoRecurrenceOpRepository
 import cn.vectory.calwidget.core.storage.TodoRepository
 import cn.vectory.calwidget.core.sync.ListFailure
 import cn.vectory.calwidget.core.sync.ListResult
+import cn.vectory.calwidget.core.sync.FrozenReview
 import cn.vectory.calwidget.core.sync.ListTarget
 import cn.vectory.calwidget.core.sync.SyncCoordinator
 import cn.vectory.calwidget.core.sync.SyncEngine
@@ -36,6 +37,8 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
@@ -84,6 +87,12 @@ class TodoListsViewModelTest {
         val recovers = mutableListOf<Unit>()
         val abandons = mutableListOf<Pair<String, PendingTodoListCreate>>()
         var abandonGate: CompletableDeferred<Unit>? = null
+        var review: suspend (ListTarget) -> FrozenReview = { FrozenReview.UNAVAILABLE }
+        val reviews = mutableListOf<ListTarget>()
+        override suspend fun reviewFrozen(target: ListTarget): FrozenReview {
+            reviews += target
+            return review(target)
+        }
 
         override suspend fun createList(name: String, retry: Boolean): ListResult {
             creates += name to retry
@@ -182,6 +191,51 @@ class TodoListsViewModelTest {
         )
         vm.status.first { !it.loading }
         return vm
+    }
+
+    @Test fun `设置首页保持打开时同步结束和更改偏好刷新分类摘要`() = runTest(dispatcher.scheduler) {
+        accounts.upsert(account())
+        calendars.upsert(calendar("a"))
+        settings.update { it.copy(todosServerSyncEnabled = true) }
+        val engine = object : SyncEngine {
+            override suspend fun sync(credentials: CalDavCredentials, forceFullPull: Boolean): SyncReport {
+                calendars.markRemoteMissing("a", true)
+                return SyncReport()
+            }
+        }
+        val sync = SyncCoordinator(engine, scope)
+        val home = SettingsHomeViewModel(credentials, settings, sync, dispatcher, db, calendars)
+        val observer = backgroundScope.launch(dispatcher) { home.ui.collect() }
+        home.ui.first { it.availableLists == 1 }
+        sync.syncNow(credentials.get()!!.toCalDav())
+        assertTrue(home.ui.first { it.frozenLists == 1 }.needsReview)
+        sync.runExclusive {
+            calendars.upsert(calendar("b"))
+            sync.postListChange("b", false)
+        }
+        home.ui.first { it.availableLists == 1 && it.frozenLists == 1 }
+        settings.update { it.copy(contactsServerSyncEnabled = true, contactsSystemSyncEnabled = true) }
+        assertTrue(home.ui.first { it.systemContacts }.contactSummary.startsWith("已开启同步到系统通讯录"))
+        observer.cancel()
+    }
+
+    @Test fun `冻结清单核对禁止重复并保留失败状态`() = runTest(dispatcher.scheduler) {
+        accounts.upsert(account())
+        calendars.upsert(calendar("a"))
+        calendars.markRemoteMissing("a", true)
+        settings.update { it.copy(todosServerSyncEnabled = true) }
+        val gate = CompletableDeferred<Unit>()
+        manager.review = { gate.await(); FrozenReview.UNAVAILABLE }
+        createVm()
+        val target = vm.state.value.rows.single().target
+        vm.reviewFrozen(target)
+        vm.reviewFrozen(target)
+        assertEquals(1, manager.reviews.size)
+        assertTrue(vm.state.value.busy)
+        gate.complete(Unit)
+        vm.status.first { !it.writing }
+        assertTrue(vm.state.value.rows.single().calendar.remoteMissing)
+        assertEquals("暂时无法核对，清单仍暂停写入", vm.state.value.message)
     }
 
     @Test fun `挂起中双击只创建一次且完成后恢复 busy`() = runTest(dispatcher.scheduler) {

@@ -582,6 +582,91 @@ class TodoListManagerTest {
         assertTrue(writes(recordedRequests()).isEmpty())
     }
 
+    @Test
+    fun `恢复 CLEANUP 双证缺席才清理且不重发 DELETE`() = runTest {
+        val row = h.calendars.get("L1")!!
+        assertTrue(h.db.transaction { h.calendars.beginDeleteVerification(it, row, 1) })
+        val op = h.calendars.pendingDeletes(SINGLE_ACCOUNT_ID, 1).single()
+        assertTrue(h.calendars.recordDeleteSuccess(op))
+        router.on("PROPFIND", "/calendars/todo-a/", depth = 0) { MockResponse().setResponseCode(404) }
+        // 同路径重新出现在家目录时，不能清理。
+        assertNull(manager.recoverPendingCreate())
+        assertNotNull(h.calendars.get("L1"))
+        assertEquals("CLEANUP", h.calendars.pendingDeletes(SINGLE_ACCOUNT_ID, 1).single().phase)
+        homeChildren = { davCollection("/calendars/todo-b/", "生活") }
+        assertNull(manager.recoverPendingCreate())
+        assertNull(h.calendars.get("L1"))
+        assertTrue(h.calendars.pendingDeletes(SINGLE_ACCOUNT_ID, 1).isEmpty())
+        assertTrue(writes(recordedRequests()).isEmpty())
+    }
+
+    @Test
+    fun `恢复 VERIFY 不联网不清理且继续待决创建`() = runTest {
+        val row = h.calendars.get("L1")!!
+        assertTrue(h.db.transaction { h.calendars.beginDeleteVerification(it, row, 1) })
+        assertNull(manager.recoverPendingCreate())
+        assertTrue(recordedRequests().isEmpty())
+        assertTrue(h.calendars.get("L1")!!.remoteMissing)
+        settings.value = settings.value.copy(pendingTodoListCreate = intent("/calendars/todo-c/", "新清单"))
+        router.on("PROPFIND", "/calendars/todo-c/", depth = 0) { mockXml(body = davMultistatus(evidence("/calendars/todo-c/", "新清单"))) }
+        assertTrue(manager.recoverPendingCreate() is ListResult.Success)
+        assertTrue(h.calendars.get("L1")!!.remoteMissing)
+        assertTrue(writes(recordedRequests()).isEmpty())
+    }
+
+    @Test
+    fun `关闭同步时 CLEANUP 不联网，网络错误不阻碍创建恢复`() = runTest {
+        val row = h.calendars.get("L1")!!
+        assertTrue(h.db.transaction { h.calendars.beginDeleteVerification(it, row, 1) })
+        val op = h.calendars.pendingDeletes(SINGLE_ACCOUNT_ID, 1).single()
+        assertTrue(h.calendars.recordDeleteSuccess(op))
+        settings.value = settings.value.copy(todosServerSyncEnabled = false)
+        assertNull(manager.recoverPendingCreate())
+        assertTrue(recordedRequests().isEmpty())
+        settings.value = settings.value.copy(todosServerSyncEnabled = true, pendingTodoListCreate = intent("/calendars/todo-c/", "新清单"))
+        router.on("PROPFIND", "/calendars/todo-a/", depth = 0) { MockResponse().setResponseCode(500) }
+        router.on("PROPFIND", "/calendars/todo-c/", depth = 0) { mockXml(body = davMultistatus(evidence("/calendars/todo-c/", "新清单"))) }
+        assertTrue(manager.recoverPendingCreate() is ListResult.Success)
+        assertEquals("CLEANUP", h.calendars.pendingDeletes(SINGLE_ACCOUNT_ID, 1).single().phase)
+        assertTrue(writes(recordedRequests()).isEmpty())
+    }
+
+    @Test
+    fun `手动核验旧冻结存在缺席矛盾及本地状态`() = runTest {
+        val snapshot = target()
+        h.calendars.markRemoteMissing("L1", true)
+        assertEquals(FrozenReview.PRESENT, manager.reviewFrozen(snapshot))
+        router.on("PROPFIND", "/calendars/todo-a/", depth = 0) { MockResponse().setResponseCode(404) }
+        assertEquals(FrozenReview.UNAVAILABLE, manager.reviewFrozen(snapshot))
+        homeChildren = { davCollection("/calendars/todo-b/", "生活") }
+        assertEquals(FrozenReview.ABSENT_UNCONFIRMED, manager.reviewFrozen(snapshot))
+        settings.value = settings.value.copy(todosServerSyncEnabled = false)
+        assertEquals(FrozenReview.DISABLED, manager.reviewFrozen(snapshot))
+        settings.value = settings.value.copy(todosServerSyncEnabled = true)
+        online = false
+        assertEquals(FrozenReview.OFFLINE, manager.reviewFrozen(snapshot))
+        assertEquals(FrozenReview.CHANGED, manager.reviewFrozen(snapshot.copy(displayName = "旧名称")))
+        assertTrue(h.calendars.get("L1")!!.remoteMissing)
+        assertTrue(writes(recordedRequests()).isEmpty())
+    }
+
+    @Test
+    fun `手动核验 VERIFY 不清理，CLEANUP 双证缺席后清理`() = runTest {
+        val snapshot = target()
+        val row = h.calendars.get("L1")!!
+        assertTrue(h.db.transaction { h.calendars.beginDeleteVerification(it, row, 1) })
+        val op = h.calendars.pendingDeletes(SINGLE_ACCOUNT_ID, 1).single()
+        homeChildren = { davCollection("/calendars/todo-b/", "生活") }
+        router.on("PROPFIND", "/calendars/todo-a/", depth = 0) { MockResponse().setResponseCode(404) }
+        assertEquals(FrozenReview.ABSENT_UNCONFIRMED, manager.reviewFrozen(snapshot))
+        assertTrue(h.calendars.recordDeleteSuccess(op))
+        assertEquals(FrozenReview.CLEANED, manager.reviewFrozen(snapshot))
+        assertNull(h.calendars.get("L1"))
+        assertTrue(h.calendars.pendingDeletes(SINGLE_ACCOUNT_ID, 1).isEmpty())
+        assertTrue(effects.contains("L1" to false))
+        assertTrue(writes(recordedRequests()).isEmpty())
+    }
+
     // ---- 只读恢复 ----
 
     @Test

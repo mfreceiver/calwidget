@@ -25,6 +25,7 @@ import cn.vectory.calwidget.core.model.TodoCompat
 import cn.vectory.calwidget.core.model.TodoListPolicy
 import cn.vectory.calwidget.core.storage.AccountRepository
 import cn.vectory.calwidget.core.storage.CalendarRepository
+import cn.vectory.calwidget.core.storage.PendingListDelete
 import cn.vectory.calwidget.core.storage.SqlDatabase
 import cn.vectory.calwidget.core.storage.TodoListContents
 import cn.vectory.calwidget.core.storage.TodoListOutbox
@@ -41,6 +42,8 @@ data class ListTarget(
     val displayName: String,
     val readonly: Boolean,
 )
+
+enum class FrozenReview { CLEANED, PRESENT, ABSENT_UNCONFIRMED, UNAVAILABLE, DISABLED, OFFLINE, CHANGED }
 
 enum class ListFailure(val message: String) {
     INVALID_NAME("请输入 1 至 64 个有效字符"),
@@ -84,6 +87,8 @@ interface TodoListManager {
     suspend fun renameList(target: ListTarget, newName: String): ListResult
 
     suspend fun deleteList(confirmed: ListTarget): ListResult
+
+    suspend fun reviewFrozen(target: ListTarget): FrozenReview = FrozenReview.UNAVAILABLE
 
     suspend fun recoverPendingCreate(): ListResult?
 
@@ -661,6 +666,43 @@ class DefaultTodoListManager(
     // 删除
     // ---------------------------------------------------------------------------------------------
 
+    override suspend fun reviewFrozen(target: ListTarget): FrozenReview {
+        var result = FrozenReview.UNAVAILABLE
+        coordinator.runExclusive { result = reviewFrozenLocked(target) }
+        return result
+    }
+
+    private suspend fun reviewFrozenLocked(target: ListTarget): FrozenReview {
+        val session = session() ?: return FrozenReview.CHANGED
+        if (session.account.id != target.accountId || session.generation != target.accountGeneration) return FrozenReview.CHANGED
+        val row = calendars.get(target.calendarId) ?: return FrozenReview.CHANGED
+        if (row.accountId != target.accountId || row.remoteUrl != target.href || row.displayName != target.displayName ||
+            row.isReadonly != target.readonly || !row.remoteMissing) return FrozenReview.CHANGED
+        if (!settings.current().todosServerSyncEnabled) return FrozenReview.DISABLED
+        if (!isOnline()) return FrozenReview.OFFLINE
+        val home = (verifyHome(session) as? HomeResult.Found)?.home ?: return FrozenReview.UNAVAILABLE
+        val href = hrefOf(session, row.remoteUrl) ?: return FrozenReview.CHANGED
+        if (!isDirectChild(session, home, href)) return FrozenReview.UNAVAILABLE
+        val url = collectionUrl(home, href) ?: return FrozenReview.UNAVAILABLE
+        val listed = home.childHrefs.any { sameCollection(it, href) }
+        return when (val targetRead = read(url)) {
+            is ReadResult.Found -> {
+                val evidence = targetRead.evidence
+                if (listed && evidence.isCalendar && evidence.matchesTarget(session, href)) FrozenReview.PRESENT
+                else FrozenReview.UNAVAILABLE
+            }
+            is ReadResult.Http -> {
+                if (targetRead.code != 404 || listed) return FrozenReview.UNAVAILABLE
+                val op = calendars.pendingDeletes(session.account.id, session.generation).singleOrNull {
+                    it.calendarId == row.id && it.remoteUrl == row.remoteUrl &&
+                        it.displayName == row.displayName && it.phase == "CLEANUP"
+                } ?: return FrozenReview.ABSENT_UNCONFIRMED
+                if (finishVerifiedDelete(op) is ListResult.Success) FrozenReview.CLEANED else FrozenReview.UNAVAILABLE
+            }
+            ReadResult.Unknown -> FrozenReview.UNAVAILABLE
+        }
+    }
+
     override suspend fun deleteList(confirmed: ListTarget): ListResult {
         var result: ListResult = ListResult.Failure(ListFailure.LOCAL)
         coordinator.runExclusive { result = deleteLocked(confirmed) }
@@ -753,7 +795,7 @@ class DefaultTodoListManager(
             ) {
                 false
             } else {
-                calendars.markRemoteMissing(tx, row.id, true)
+                calendars.beginDeleteVerification(tx, live, session.generation)
             }
         }
         if (!frozen) return ListResult.Failure(ListFailure.CHANGED)
@@ -764,12 +806,16 @@ class DefaultTodoListManager(
             // 响应丢失 / 取消：保留冻结与本地数据，结果不明
             is SendResult.Lost -> return ListResult.NeedsReview(calendarId = row.id)
         }
-        if (response.code == 200 || response.code == 204) return verifyDeletion(session, row, url, href, confirmed.displayName)
+        val op = PendingListDelete(session.account.id, session.generation, row.id, row.remoteUrl, confirmed.displayName)
+        if (response.code == 200 || response.code == 204) {
+            if (!calendars.recordDeleteSuccess(op)) return ListResult.NeedsReview(calendarId = row.id)
+            return verifyDeletion(session, op.copy(phase = "CLEANUP"), url, href)
+        }
         val reason = failureFor(response.code)
         if (reason != null && response.code in 400..499) {
             // 明确拒绝：只有重新读到目标仍是可写独立清单且身份一致（账户 / 路径 / 确认名称 / 冻结位）才经唯一解冻入口撤销本次屏障；
             // 目标已不在、已成混合 / 只读或结果不明则保留冻结
-            val still = unfreezeIfVerified(session, row, url, href, confirmed.displayName)
+            val still = unfreezeIfVerified(session, row, url, href, confirmed.displayName, op)
             return if (still) ListResult.Failure(reason) else ListResult.NeedsReview(calendarId = row.id)
         }
         // 202 / 5xx / 207 / 其他：结果不明，保持冻结（下次同步只读核验），不自动重发
@@ -777,20 +823,26 @@ class DefaultTodoListManager(
     }
 
     /** 双核验：目标 Depth 0 PROPFIND 404 且同账户完整家目录（重新读取）缺席才允许清理；任一不明即保留冻结。 */
-    private suspend fun verifyDeletion(session: Session, row: Calendar, url: String, href: String, confirmedName: String): ListResult {
+    private suspend fun verifyDeletion(session: Session, op: PendingListDelete, url: String, href: String): ListResult {
         val targetGone = (read(url) as? ReadResult.Http)?.code == 404
         val absent = absentFromHome(session, href) == true
-        if (!targetGone || !absent) return ListResult.NeedsReview(calendarId = row.id)
+        if (!targetGone || !absent) return ListResult.NeedsReview(calendarId = op.calendarId)
+        return finishVerifiedDelete(op)
+    }
+
+    /** 调用前必须已确认同一目标返回 404，且完整家目录列表缺席。 */
+    private fun finishVerifiedDelete(op: PendingListDelete): ListResult {
         val cleaned = try {
-            db.transaction { tx -> calendars.deleteEmptyFrozen(tx, row.id, row.remoteUrl) }
-        } catch (e: IllegalStateException) {
-            // 写入阶段守卫失效 / 最终删除未命中：事务已回滚，保持冻结
+            calendars.finishDelete(op)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: IllegalStateException) {
             false
-        } catch (e: java.sql.SQLException) {
-            // 存储层拒绝（Android 与 JVM 的 SQL 异常共同基类）：事务已回滚，保持冻结
+        } catch (_: java.sql.SQLException) {
             false
         }
-        return if (cleaned) ListResult.Success(row.id) else ListResult.NeedsReview(calendarId = row.id)
+        if (cleaned) coordinator.postListChange(op.calendarId, false)
+        return if (cleaned) ListResult.Success(op.calendarId) else ListResult.NeedsReview(calendarId = op.calendarId)
     }
 
     private data class LocalState(
@@ -820,8 +872,10 @@ class DefaultTodoListManager(
      */
     override suspend fun recoverPendingCreateLocked(): ListResult? {
         val current = settings.current()
-        val pending = current.pendingTodoListCreate ?: return null
-        val session = session() ?: return ListResult.Failure(ListFailure.ACCOUNT)
+        val session = session() ?: return if (current.pendingTodoListCreate == null) null else ListResult.Failure(ListFailure.ACCOUNT)
+        // 删除恢复不覆盖待决创建的结果。没有创建意图时，可向调用方报告本地存储故障。
+        val cleanupFailure = if (current.todosServerSyncEnabled) recoverDeletes(session) else null
+        val pending = current.pendingTodoListCreate ?: return cleanupFailure
         if (!pending.intact(session.serverUrl)) return voidDamaged(pending)
         if (pending.accountGeneration != session.generation) {
             settings.compareAndSetPending(pending, null)
@@ -853,14 +907,38 @@ class DefaultTodoListManager(
         return ListResult.NeedsReview(message = "待决的创建记录已损坏，已作废，请重新创建")
     }
 
+    private suspend fun recoverDeletes(session: Session): ListResult? {
+        val ops = try {
+            calendars.pendingDeletes(session.account.id, session.generation).filter { it.phase == "CLEANUP" }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return ListResult.Failure(ListFailure.LOCAL)
+        }
+        if (ops.isEmpty() || !isOnline()) return null
+        val home = (verifyHome(session) as? HomeResult.Found)?.home ?: return null
+        var failure: ListResult? = null
+        for (op in ops) {
+            val href = hrefOf(session, op.remoteUrl) ?: continue
+            val url = collectionUrl(home, href) ?: continue
+            try {
+                verifyDeletion(session, op, url, href)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // 保留该清单的冻结和操作记录，继续下一条。
+                failure = ListResult.NeedsReview(calendarId = op.calendarId)
+            }
+        }
+        return failure
+    }
+
     /** 重新读取 [url]：仍是可写独立日历且账户 / 路径 / 确认名称 / 冻结位同事务一致才清除冻结位，返回是否清除。 */
-    private suspend fun unfreezeIfVerified(session: Session, row: Calendar, url: String, href: String, confirmedName: String): Boolean {
+    private suspend fun unfreezeIfVerified(session: Session, row: Calendar, url: String, href: String, confirmedName: String, op: PendingListDelete): Boolean {
         val evidence = (read(url) as? ReadResult.Found)?.evidence ?: return false
         if (!evidence.matchesTarget(session, href) || !evidence.isCalendar || evidence.scope != CollectionScope.ONLY || evidence.readonly) return false
         if (evidence.displayname == null || evidence.displayname != confirmedName) return false
-        val cleared = db.transaction { tx ->
-            calendars.clearRemoteMissingVerified(tx, row.id, session.account.id, row.remoteUrl, confirmedName)
-        }
+        val cleared = calendars.cancelRejectedDelete(op)
         if (cleared) coordinator.postListChange(row.id, false)
         return cleared
     }

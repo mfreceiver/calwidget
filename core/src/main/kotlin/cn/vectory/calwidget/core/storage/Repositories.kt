@@ -45,7 +45,7 @@ class AccountRepository(
     }
 
     /** 原子递增单账户代次（重建/重绑账户时调用，防旧系统映射串绑），返回递增后的代次。 */
-    fun incrementAccountGeneration(): Int {
+    fun incrementAccountGeneration(contactsMirrorOnly: Boolean = false): Int {
         val now = clock()
         return db.transaction { tx ->
             tx.exec(
@@ -53,9 +53,13 @@ class AccountRepository(
                 now, Account.SINGLE_ACCOUNT_ID,
             )
             check(tx.changes() == 1L) { "单账户记录不存在，无法递增 account_generation" }
-            tx.query("SELECT account_generation FROM accounts WHERE id = ? LIMIT 1", Account.SINGLE_ACCOUNT_ID) {
+            val generation = tx.query("SELECT account_generation FROM accounts WHERE id = ? LIMIT 1", Account.SINGLE_ACCOUNT_ID) {
                 it.long(0).toInt()
             }.first()
+            if (contactsMirrorOnly) {
+                tx.exec("UPDATE todo_list_ops SET generation = ? WHERE account_id = ? AND generation = ? AND phase = 'CLEANUP'", generation, Account.SINGLE_ACCOUNT_ID, generation - 1)
+            }
+            generation
         }
     }
 
@@ -63,6 +67,11 @@ class AccountRepository(
         db.transaction { tx -> tx.exec("DELETE FROM accounts WHERE id = ?", Account.SINGLE_ACCOUNT_ID) }
     }
 }
+
+data class PendingListDelete(
+    val accountId: String, val generation: Int, val calendarId: String,
+    val remoteUrl: String, val displayName: String, val phase: String = "VERIFY",
+)
 
 /** `calendars` 表仓储。 */
 class CalendarRepository(
@@ -288,6 +297,60 @@ class CalendarRepository(
         }
     }
 
+    fun beginDeleteVerification(tx: SqlTx, row: Calendar, generation: Int): Boolean {
+        val current = tx.selectCalendarById(row.id) ?: return false
+        if (current != row || current.remoteMissing || !current.isVisible || current.isReadonly ||
+            !current.todosEnabled || !current.todosInitialized ||
+            current.declaredComponents != Calendar.DeclaredComponents.VTODO_ONLY ||
+            hasDeleteDependencies(tx, row.id) || hasIndexRowsOutsideCollection(tx, row.id, row.remoteUrl) ||
+            !accountGenerationMatches(tx, row.accountId, generation)) return false
+        if (tx.query("SELECT 1 FROM todo_list_ops WHERE calendar_id = ?", row.id) { it.long(0) }.isNotEmpty()) return false
+        tx.exec("INSERT INTO todo_list_ops(calendar_id, account_id, generation, remote_url, display_name, phase) VALUES (?, ?, ?, ?, ?, 'VERIFY')", row.id, row.accountId, generation, row.remoteUrl, row.displayName)
+        check(markRemoteMissing(tx, row.id, true))
+        return true
+    }
+
+    fun pendingDeletes(accountId: String, generation: Int): List<PendingListDelete> = db.transaction { tx ->
+        if (!accountGenerationMatches(tx, accountId, generation)) emptyList() else
+            tx.query("SELECT account_id, generation, calendar_id, remote_url, display_name, phase FROM todo_list_ops WHERE account_id = ? AND generation = ? ORDER BY calendar_id", accountId, generation) {
+                PendingListDelete(it.string(0), it.long(1).toInt(), it.string(2), it.string(3), it.string(4), it.string(5))
+            }
+    }
+
+    private fun accountGenerationMatches(tx: SqlTx, id: String, generation: Int): Boolean =
+        tx.query("SELECT 1 FROM accounts WHERE id = ? AND account_generation = ?", id, generation) { it.long(0) }.isNotEmpty()
+
+    private fun deleteOpMatches(tx: SqlTx, op: PendingListDelete, phase: String): Boolean {
+        if (op.phase != phase || !accountGenerationMatches(tx, op.accountId, op.generation)) return false
+        val row = tx.selectCalendarById(op.calendarId) ?: return false
+        if (row.accountId != op.accountId || row.remoteUrl != op.remoteUrl || row.displayName != op.displayName ||
+            !row.remoteMissing || row.isReadonly || !row.isVisible || !row.todosEnabled ||
+            row.declaredComponents != Calendar.DeclaredComponents.VTODO_ONLY) return false
+        return tx.query("SELECT 1 FROM todo_list_ops WHERE calendar_id = ? AND account_id = ? AND generation = ? AND remote_url = ? AND display_name = ? AND phase = ?", op.calendarId, op.accountId, op.generation, op.remoteUrl, op.displayName, phase) { it.long(0) }.isNotEmpty()
+    }
+
+    fun recordDeleteSuccess(op: PendingListDelete): Boolean = db.transaction { tx ->
+        if (!deleteOpMatches(tx, op, "VERIFY")) return@transaction false
+        tx.exec("UPDATE todo_list_ops SET phase = 'CLEANUP' WHERE calendar_id = ? AND phase = 'VERIFY'", op.calendarId)
+        tx.changes() == 1L
+    }
+
+    fun finishDelete(op: PendingListDelete): Boolean = db.transaction { tx ->
+        if (!deleteOpMatches(tx, op, "CLEANUP")) return@transaction false
+        if (!deleteEmptyFrozenInternal(tx, op.calendarId, op.remoteUrl)) return@transaction false
+        tx.exec("DELETE FROM todo_list_ops WHERE calendar_id = ? AND phase = 'CLEANUP'", op.calendarId)
+        check(tx.changes() == 1L)
+        true
+    }
+
+    fun cancelRejectedDelete(op: PendingListDelete): Boolean = db.transaction { tx ->
+        if (!deleteOpMatches(tx, op, "VERIFY")) return@transaction false
+        tx.exec("DELETE FROM todo_list_ops WHERE calendar_id = ? AND phase = 'VERIFY'", op.calendarId)
+        check(tx.changes() == 1L)
+        check(clearRemoteMissingVerified(tx, op.calendarId, op.accountId, op.remoteUrl, op.displayName))
+        true
+    }
+
     /**
      * 置位远端缺失冻结位（docs/DESIGN.md §14.5）：删除发包前置位，使普通发现、同步、挂件、提醒都把该清单视作
      * 「待核对」。**只置位**：`missing = false` 一律拒绝（零写入），清除只经两条**有明确结论的专用入口**——
@@ -318,6 +381,7 @@ class CalendarRepository(
      * 不可改写，即行上现值）与冻结位——**同事务原子核对**，任一不符即不命中（返回 `false`，零写入）。普通发现不得调用。
      */
     fun clearRemoteMissingVerified(tx: SqlTx, id: String, expectedAccountId: String, expectedUrl: String, expectedDisplayName: String): Boolean {
+        if (tx.query("SELECT 1 FROM todo_list_ops WHERE calendar_id = ?", id) { it.long(0) }.isNotEmpty()) return false
         tx.exec(
             "UPDATE calendars SET remote_missing = 0, updated_at_ms = ? " +
                 "WHERE id = ? AND account_id = ? AND remote_url = ? AND display_name = ? AND remote_missing = 1",
@@ -353,6 +417,11 @@ class CalendarRepository(
      * 使整笔事务回滚，由调用方映射为 NeedsReview。
      */
     override fun deleteEmptyFrozen(tx: SqlTx, id: String, expectedUrl: String): Boolean {
+        if (tx.query("SELECT 1 FROM todo_list_ops WHERE calendar_id = ?", id) { it.long(0) }.isNotEmpty()) return false
+        return deleteEmptyFrozenInternal(tx, id, expectedUrl)
+    }
+
+    private fun deleteEmptyFrozenInternal(tx: SqlTx, id: String, expectedUrl: String): Boolean {
         val frozen = tx.query(
             "SELECT 1 FROM calendars WHERE id = ? AND remote_url = ? AND remote_missing = 1 LIMIT 1", id, expectedUrl,
         ) { it.long(0) }.firstOrNull() != null

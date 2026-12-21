@@ -143,7 +143,7 @@ object AppModule {
         client: CalendarCollectionClient,
         credentialStore: CredentialStore,
         @ApplicationContext context: Context,
-    ): TodoListManager = DefaultTodoListManager(
+    ): TodoListManager = OperationTrace.lists(DefaultTodoListManager(
         coordinator = coordinator.get(),
         settings = settings,
         accounts = accounts,
@@ -155,7 +155,7 @@ object AppModule {
         client = client,
         credentials = { credentialStore.get()?.toCalDav() },
         isOnline = { hasInternet(context) },
-    )
+    ))
 
     /** 当前是否具备网络能力（取不到连接服务时视为有网络：由管理器自身的网络结果兜底）。 */
     private fun hasInternet(context: Context): Boolean {

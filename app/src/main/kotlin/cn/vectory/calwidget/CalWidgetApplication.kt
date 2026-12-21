@@ -100,7 +100,7 @@ class CalWidgetApplication : Application() {
         syncCoordinator.listEffects = todoListEffects
         syncToggleCoordinator = SyncToggleCoordinator(this)
         reconcileContactsSystemAccount()
-        recoverPendingTodoListCreate()
+        recoverPendingTodoListOperations()
         syncStatusObserverHandle = syncToggleCoordinator.registerObserver {
             reconcileContactsSystemAccount()
         }
@@ -119,11 +119,11 @@ class CalWidgetApplication : Application() {
     }
 
     /**
-     * 启动时只读恢复待决的「新建待办清单」意图（docs/DESIGN.md §14.3）：在协调器排他锁内核实服务器状态，
+     * 启动时只读恢复清单创建和已确认删除的本地清理（docs/DESIGN.md §14.3、§14.8）：在协调器排他锁内核实服务器状态，
      * 发现已存在的集合则合并登记并清待决，缺席则留给用户按原路径重试；绝不发 MKCALENDAR / PROPPATCH / DELETE。
      * 恢复失败不影响启动（下次同步持锁时或用户再次打开清单面板会重试）。
      */
-    private fun recoverPendingTodoListCreate() {
+    private fun recoverPendingTodoListOperations() {
         appScope.launch {
             try {
                 todoListManager.recoverPendingCreate()
@@ -131,7 +131,7 @@ class CalWidgetApplication : Application() {
                 throw e
             } catch (e: Exception) {
                 // 启动恢复是尽力而为：结果不明时保持待决，由后续同步或用户操作收尾
-                Log.w(TAG, "启动时恢复待决的清单创建失败", e)
+                Log.w(TAG, "启动时恢复清单操作失败：${e.javaClass.simpleName}")
             }
         }
     }
@@ -267,7 +267,7 @@ class CalWidgetApplication : Application() {
             hasExistingMappings = hasExistingMappings,
         )
         val effectiveGen = if (needsBump) {
-            val newGen = accounts.incrementAccountGeneration()
+            val newGen = accounts.incrementAccountGeneration(contactsMirrorOnly = true)
             pendingOps.deleteStaleGenerations(newGen)
             links.deleteStaleGenerations(newGen)
             newGen

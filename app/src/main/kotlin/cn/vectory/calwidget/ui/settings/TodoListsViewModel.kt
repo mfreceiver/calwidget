@@ -20,6 +20,7 @@ import cn.vectory.calwidget.core.storage.TodoRecurrenceOpRepository
 import cn.vectory.calwidget.core.storage.TodoRepository
 import cn.vectory.calwidget.core.sync.ListFailure
 import cn.vectory.calwidget.core.sync.ListResult
+import cn.vectory.calwidget.core.sync.FrozenReview
 import cn.vectory.calwidget.core.sync.ListTarget
 import cn.vectory.calwidget.core.sync.SyncCoordinator
 import cn.vectory.calwidget.core.sync.SyncCategory
@@ -63,6 +64,7 @@ interface TodoListsActions {
     fun retryPendingCreate()
     fun recoverPendingCreate()
     fun renameList(target: ListTarget, newName: String)
+    fun reviewFrozen(target: ListTarget)
     fun requestDelete(target: ListTarget)
     fun cancelDelete()
     fun confirmDelete()
@@ -550,6 +552,25 @@ class TodoListsViewModel @Inject constructor(
             }
             val result = todoListManager.renameList(target, newName.trim())
             handleListResult(result, successMessage = "已重命名清单")
+        }
+    }
+
+    override fun reviewFrozen(target: ListTarget) {
+        if (_state.value.busy || _status.value.writing) return
+        val row = _state.value.rows.firstOrNull { it.target == target && it.calendar.remoteMissing }
+        if (row == null) { setMessage("清单已变化，请刷新后重试"); return }
+        startBusy {
+            val result = todoListManager.reviewFrozen(target)
+            refreshNow()
+            setMessage(when (result) {
+                FrozenReview.CLEANED -> "清单已确认删除"
+                FrozenReview.PRESENT -> "服务器仍有此清单，已保留并暂停写入"
+                FrozenReview.ABSENT_UNCONFIRMED -> "尚不能确认删除结果，清单仍暂停写入"
+                FrozenReview.UNAVAILABLE -> "暂时无法核对，清单仍暂停写入"
+                FrozenReview.DISABLED -> "待办同步已关闭，无法核对"
+                FrozenReview.OFFLINE -> "网络不可用，无法核对"
+                FrozenReview.CHANGED -> "清单已变化，请刷新后重试"
+            })
         }
     }
 

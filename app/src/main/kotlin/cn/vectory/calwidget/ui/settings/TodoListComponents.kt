@@ -238,6 +238,7 @@ internal fun TodoListsContent(
             val frozen = calendar.remoteMissing
             val rowEnabled = interactionEnabled && !frozen
             var menuOpen by remember(calendar.id, row.target?.accountGeneration) { mutableStateOf(false) }
+            var expanded by remember(calendar.id, row.target?.accountGeneration) { mutableStateOf(false) }
             Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).testTag("todo-list-row-${calendar.id}")) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     ColorDot(calendarColor(calendar.effectiveColor))
@@ -249,6 +250,7 @@ internal fun TodoListsContent(
                                 state.settings.defaultTodoCalendarId == calendar.id -> add("默认")
                                 state.resolution.calendarId == calendar.id -> add("自动选择")
                             }
+                            if (!calendar.isVisible) add("已隐藏")
                             if (frozen) add("待核对")
                             if (pending != null && calendar.remoteUrl == pending.href) add("未决创建")
                             if (calendar.isReadonly) add("只读")
@@ -283,35 +285,51 @@ internal fun TodoListsContent(
                         )
                     }
                 }
-                SwitchRow(
-                    title = "显示",
-                    checked = calendar.isVisible,
-                    onCheckedChange = { actions.setVisible(calendar.id, it) },
-                    enabled = rowEnabled,
-                    modifier = Modifier
-                        .testTag("todo-list-visible-${calendar.id}")
-                        .semantics { contentDescription = "显示 ${calendar.displayName}" },
-                )
-                SwitchRow(
-                    title = "本地只读",
-                    checked = calendar.isLocalReadonly,
-                    onCheckedChange = { actions.setReadonly(calendar.id, it) },
-                    enabled = rowEnabled && !calendar.remoteReadonly,
-                    modifier = Modifier
-                        .testTag("todo-list-readonly-${calendar.id}")
-                        .semantics { contentDescription = "本地只读 ${calendar.displayName}" },
-                )
-                SettingsButtonRow {
+                if (frozen) {
+                    Text("已暂停写入。核对时只读取服务器状态，不会再次删除。", style = MaterialTheme.typography.bodySmall)
                     OutlinedButton(
-                        onClick = { onPickColor(calendar.id) },
+                        onClick = { actions.reviewFrozen(row.target) },
+                        enabled = interactionEnabled && syncOn,
+                        modifier = Modifier.testTag("todo-list-review-${calendar.id}")
+                            .semantics { contentDescription = "核对状态 ${calendar.displayName}" },
+                    ) { Text("核对状态") }
+                } else {
+                    TextButton(onClick = { expanded = !expanded }, enabled = interactionEnabled,
+                        modifier = Modifier.semantics { contentDescription = "${if (expanded) "收起" else "展开"}设置 ${calendar.displayName}" }) {
+                        Text(if (expanded) "收起设置" else "显示、只读与颜色")
+                    }
+                }
+                if (expanded && !frozen) {
+                    SwitchRow(
+                        title = "显示",
+                        checked = calendar.isVisible,
+                        onCheckedChange = { actions.setVisible(calendar.id, it) },
                         enabled = rowEnabled,
                         modifier = Modifier
-                            .testTag("todo-list-color-${calendar.id}")
-                            .semantics {
-                                contentDescription = "选择颜色 ${calendar.displayName}"
-                                selected = calendar.localColor != null
-                            },
-                    ) { Text("颜色") }
+                            .testTag("todo-list-visible-${calendar.id}")
+                            .semantics { contentDescription = "显示 ${calendar.displayName}" },
+                    )
+                    SwitchRow(
+                        title = "本地只读",
+                        checked = calendar.isLocalReadonly,
+                        onCheckedChange = { actions.setReadonly(calendar.id, it) },
+                        enabled = rowEnabled && !calendar.remoteReadonly,
+                        modifier = Modifier
+                            .testTag("todo-list-readonly-${calendar.id}")
+                            .semantics { contentDescription = "本地只读 ${calendar.displayName}" },
+                    )
+                    SettingsButtonRow {
+                        OutlinedButton(
+                            onClick = { onPickColor(calendar.id) },
+                            enabled = rowEnabled,
+                            modifier = Modifier
+                                .testTag("todo-list-color-${calendar.id}")
+                                .semantics {
+                                    contentDescription = "选择颜色 ${calendar.displayName}"
+                                    selected = calendar.localColor != null
+                                },
+                        ) { Text("颜色") }
+                    }
                 }
             }
             SettingsDivider()
