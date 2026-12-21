@@ -56,6 +56,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -179,7 +180,7 @@ class WidgetQuickCreateActivity : AppCompatActivity() {
             val sessionId = request?.sessionId
             val draft = switchableDraft
             val scope = rememberCoroutineScope()
-            var resumeTick by remember { mutableStateOf(0) }
+            var resumeTick by remember { mutableIntStateOf(0) }
             val lifecycleOwner = LocalLifecycleOwner.current
             DisposableEffect(lifecycleOwner, sessionId) {
                 val observer = LifecycleEventObserver { _, event ->
