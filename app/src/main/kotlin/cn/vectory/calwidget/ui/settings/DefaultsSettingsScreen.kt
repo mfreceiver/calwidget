@@ -1,6 +1,7 @@
 package cn.vectory.calwidget.ui.settings
 
-import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
@@ -8,8 +9,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import cn.vectory.calwidget.core.domain.AllDayDurationOption
@@ -23,6 +24,8 @@ import cn.vectory.calwidget.core.model.ReminderSpec
 @Composable
 fun DefaultsSettingsScreen(
     onBack: () -> Unit,
+    onOpenCalendars: () -> Unit,
+    onOpenSync: () -> Unit,
     modifier: Modifier = Modifier,
     viewModel: DefaultsSettingsViewModel = hiltViewModel(),
 ) {
@@ -35,7 +38,10 @@ fun DefaultsSettingsScreen(
         viewModel.messageShown()
     }
 
-    val calendarChoices = remember(state.calendars) { state.calendars.map { Choice(it.id, it.displayName) } }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { viewModel.refreshCalendars() }
+    val calendarChoices = remember(state.calendars) {
+        listOf(Choice<String?>(null, "自动选择")) + state.calendars.map { Choice<String?>(it.id, it.displayName) }
+    }
     val durationChoices = remember { QuickDurationOption.entries.map { Choice(it, it.label) } }
     val allDayDurationChoices = remember { AllDayDurationOption.entries.map { Choice(it, it.label) } }
     // 当前值不在预设档位（历史/其它端写入）时补一个选项，避免下拉框显示「未设置」。
@@ -50,33 +56,34 @@ fun DefaultsSettingsScreen(
         if (current != null && base.none { it.value == current }) base + Choice<ReminderSpec?>(current, ReminderChoices.allDayLabel(current)) else base
     }
 
-    SettingsScaffold(title = "日程新建默认值", onBack = onBack, modifier = modifier, snackbarHostState = snackbarHostState) {
+    SettingsScaffold(title = "日程", onBack = onBack, modifier = modifier, snackbarHostState = snackbarHostState) {
         if (!state.loaded) {
             SettingsProgress(visible = true)
             return@SettingsScaffold
         }
         val unavailableDefault = state.settings.defaultCalendarId != null && state.defaultCalendar == null
-        val calendarHint = when {
-            state.calendars.isEmpty() -> null
-            state.settings.defaultCalendarId == null -> "尚未选择默认日历，新建事件时将使用第一个可编辑日历。"
-            unavailableDefault -> "默认日历已不可编辑（被隐藏或设为只读），请重新选择。"
-            else -> null
-        }
-        ChoiceField(
-            label = "默认日历",
-            choices = calendarChoices,
-            selected = state.settings.defaultCalendarId,
-            onSelect = viewModel::setDefaultCalendar,
-            emptyText = "当前没有可编辑的日历",
-            supportingText = calendarHint,
-            supportingColor = if (unavailableDefault) MaterialTheme.colorScheme.error else Color.Unspecified,
+        CategoryManagement(
+            Icons.Filled.CalendarMonth, "日历管理",
+            if (state.calendars.isEmpty()) "暂无可编辑的日历" else "${state.calendars.size} 个可编辑日历",
+            state.settings.calendarServerSyncEnabled, onOpenCalendars, onOpenSync,
         )
-        ChoiceField("默认持续时长", durationChoices, state.settings.defaultDuration, viewModel::setDefaultDuration)
-        ChoiceField("全天事件默认持续", allDayDurationChoices, state.settings.defaultAllDayDuration, viewModel::setDefaultAllDayDuration)
-        ChoiceField("定时事件默认提醒", timedChoices, state.settings.timedReminderMinutes, viewModel::setTimedReminder)
-        ChoiceField("全天事件默认提醒", allDayChoices, state.settings.allDayReminder, viewModel::setAllDayReminder)
-        SettingsCardGroup(contentPadding = PaddingValues(vertical = 8.dp)) {
-            SettingsHint("这些设置会预填到下次新建的日程中。")
+        SettingsCardGroup {
+            SettingsSectionHeader("新建默认值")
+            PreferenceChoice("默认日历", calendarChoices, state.settings.defaultCalendarId, viewModel::setDefaultCalendar,
+                enabled = state.calendars.isNotEmpty() || unavailableDefault)
+            if (unavailableDefault) {
+                SettingsHint("原默认日历不可用，请重新选择。", color = MaterialTheme.colorScheme.error)
+            }
+            SettingsDivider()
+            PreferenceChoice("日程时长", durationChoices, state.settings.defaultDuration, viewModel::setDefaultDuration)
+            SettingsDivider()
+            PreferenceChoice("全天日程天数", allDayDurationChoices, state.settings.defaultAllDayDuration, viewModel::setDefaultAllDayDuration)
+        }
+        SettingsCardGroup {
+            SettingsSectionHeader("默认提醒")
+            PreferenceChoice("定时日程", timedChoices, state.settings.timedReminderMinutes, viewModel::setTimedReminder)
+            SettingsDivider()
+            PreferenceChoice("全天日程", allDayChoices, state.settings.allDayReminder, viewModel::setAllDayReminder)
         }
     }
 }

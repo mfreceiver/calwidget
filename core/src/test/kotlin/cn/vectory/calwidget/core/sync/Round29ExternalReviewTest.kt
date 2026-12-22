@@ -742,6 +742,7 @@ class Round29ExternalReviewTest {
         // A v4 row had this same path/body/version after a 412 and failed GET, but there was no outcome column.
         db.transaction {
             it.exec("ALTER TABLE sync_put_submissions DROP COLUMN rejected")
+            it.exec("ALTER TABLE calendars DROP COLUMN external_missing")
             it.exec("DROP TABLE todo_list_ops") // v4 尚无清单删除恢复表。
             it.exec("PRAGMA user_version = 4")
         }

@@ -43,6 +43,35 @@ class OkHttpCalDavClientTest {
     private fun url(path: String) = server.url(path).toString()
 
     @Test
+    fun `资源 PUT 和 DELETE 不隐式重试 503 与 408`() {
+        for (method in listOf("PUT", "DELETE")) {
+            for (code in listOf(408, 503)) {
+                server.enqueue(MockResponse().setResponseCode(code).setHeader("Retry-After", "0").setBody("first"))
+                val response = runBlocking {
+                    if (method == "PUT") client.put(url("/cal/guard.ics"), "body")
+                    else client.delete(url("/cal/guard.ics"))
+                }
+                assertEquals(code, response.code)
+                assertEquals("first", response.body)
+                assertEquals(method, server.takeRequest(5, TimeUnit.SECONDS)!!.method)
+                assertNull(server.takeRequest(200, TimeUnit.MILLISECONDS))
+            }
+        }
+    }
+
+    @Test
+    fun `宽松客户端的资源写仍不隐式重试`() {
+        val permissive = OkHttpClient.Builder().retryOnConnectionFailure(true).followRedirects(true).build()
+        val guarded = OkHttpCalDavClient(url("/"), username, password, permissive)
+        server.enqueue(MockResponse().setResponseCode(503).setHeader("Retry-After", "0"))
+        val result = runBlocking { guarded.put(url("/cal/guard.ics"), "body", ifNoneMatchAny = true) }
+        assertEquals(503, result.code)
+        val request = server.takeRequest(5, TimeUnit.SECONDS)!!
+        assertEquals("*", request.getHeader("If-None-Match"))
+        assertNull(server.takeRequest(200, TimeUnit.MILLISECONDS))
+    }
+
+    @Test
     fun `同源 PROPFIND 预先附带 Basic Authorization 与 Depth 头`() {
         server.enqueue(MockResponse().setResponseCode(207).setBody("<d:multistatus/>"))
 

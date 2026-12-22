@@ -20,6 +20,8 @@ import cn.vectory.calwidget.core.storage.TodoRecurrenceOpRepository
 import cn.vectory.calwidget.core.storage.TodoRepository
 import cn.vectory.calwidget.core.sync.ListFailure
 import cn.vectory.calwidget.core.sync.ListResult
+import cn.vectory.calwidget.core.storage.TodoListOperation
+import cn.vectory.calwidget.core.storage.TodoListOperationStore
 import cn.vectory.calwidget.core.sync.FrozenReview
 import cn.vectory.calwidget.core.sync.ListTarget
 import cn.vectory.calwidget.core.sync.SyncCoordinator
@@ -39,22 +41,43 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-data class TodoListRow(val calendar: Calendar, val target: ListTarget, val taskCount: Long)
+data class TodoListRow(val calendar: Calendar, val target: ListTarget, val taskCount: Long, val pendingRename: TodoListOperation? = null)
 
 data class TodoListsState(
     val settings: AppSettings = AppSettings.DEFAULT,
     val rows: List<TodoListRow> = emptyList(),
     val resolution: TodoListResolution = TodoListResolution.None,
     val confirmingDelete: ListTarget? = null,
+    val confirmingRemoval: TodoListRow? = null,
     val busy: Boolean = false,
     val message: String? = null,
 )
+
+/** 仅用于本地预检。服务器判空、同步后复查和最终事务守卫仍独立执行。 */
+internal fun TodoListsState.deleteRestriction(row: TodoListRow, candidates: List<Calendar>): String? {
+    val calendar = row.calendar
+    return when {
+        !settings.todosServerSyncEnabled -> "请先开启待办同步"
+        settings.pendingTodoListCreate != null -> "请先核对新建结果"
+        !TodoListPolicy.isIndependent(calendar.declaredComponents) -> "仅支持独立清单"
+        row.pendingRename != null || calendar.remoteMissing -> "请先核对清单"
+        calendar.remoteReadonly -> "服务器只读"
+        calendar.isLocalReadonly -> "请先关闭本地只读"
+        !calendar.isVisible -> "请先显示此清单"
+        !calendar.todosInitialized -> "请等待首次同步完成"
+        calendar.id == settings.defaultTodoCalendarId || calendar.id == resolution.calendarId -> "请先更换默认清单"
+        candidates.none { it.id != calendar.id && it.accountId == calendar.accountId &&
+            TodoListPolicy.isIndependent(it.declaredComponents) } -> "需保留一个可用的独立清单"
+        else -> null
+    }
+}
 
 interface TodoListsActions {
     val state: StateFlow<TodoListsState>
@@ -178,6 +201,9 @@ class TodoListsViewModel @Inject constructor(
             }
         }
         viewModelScope.launch {
+            syncCoordinator.listRevision.drop(1).collect { refresh() }
+        }
+        viewModelScope.launch {
             var previous = syncCoordinator.state.value
             syncCoordinator.state.collect { current ->
                 if (previous != SyncRunState.IDLE && current == SyncRunState.IDLE) refresh()
@@ -196,6 +222,10 @@ class TodoListsViewModel @Inject constructor(
                 val rows = if (account == null) emptyList() else calendarRepository.list()
                     .filter { it.accountId == account.id }
                     .sortedWith(compareBy<Calendar> { it.sortOrder }.thenBy { it.id })
+                val renames = account?.let {
+                    TodoListOperationStore(db).pending(it.id, it.accountGeneration.toLong())
+                        .filter { op -> op.kind == "RENAME" }.associateBy { op -> op.calendarId }
+                }.orEmpty()
                 val mapped = if (account == null) emptyList() else rows.map { row ->
                     val count = try {
                         todoRepository.countByCalendar(row.id)
@@ -205,7 +235,7 @@ class TodoListsViewModel @Inject constructor(
                     TodoListRow(
                         row,
                         ListTarget(account.id, account.accountGeneration, row.id, row.remoteUrl, row.displayName, row.isReadonly),
-                        count,
+                        count, renames[row.id]?.takeIf { it.remoteUrl == row.remoteUrl && !row.remoteMissing },
                     )
                 }
                 val candidates = if (account == null) emptyList() else TodoListPolicy.candidates(settings, account.id, rows)
@@ -226,6 +256,11 @@ class TodoListsViewModel @Inject constructor(
                         settings = settings,
                         rows = mapped,
                         resolution = resolution,
+                        confirmingRemoval = it.confirmingRemoval?.takeIf { row ->
+                            !revokeAuthorization && mapped.any { fresh ->
+                                fresh.target == row.target && fresh.calendar.remoteMissing && fresh.taskCount == row.taskCount
+                            }
+                        },
                         confirmingDelete = if (revokeAuthorization) null else it.confirmingDelete,
                     )
                 }
@@ -555,6 +590,14 @@ class TodoListsViewModel @Inject constructor(
         }
     }
 
+    fun dismissRename(row: TodoListRow) {
+        val op = row.pendingRename ?: return
+        if (_state.value.rows.none { it.target == row.target && it.pendingRename == op }) return
+        startBusy {
+            handleListResult(todoListManager.dismissRename(row.target, op), "已结束本次改名核对")
+        }
+    }
+
     override fun reviewFrozen(target: ListTarget) {
         if (_state.value.busy || _status.value.writing) return
         val row = _state.value.rows.firstOrNull { it.target == target && it.calendar.remoteMissing }
@@ -562,16 +605,56 @@ class TodoListsViewModel @Inject constructor(
         startBusy {
             val result = todoListManager.reviewFrozen(target)
             refreshNow()
-            setMessage(when (result) {
-                FrozenReview.CLEANED -> "清单已确认删除"
-                FrozenReview.PRESENT -> "服务器仍有此清单，已保留并暂停写入"
-                FrozenReview.ABSENT_UNCONFIRMED -> "尚不能确认删除结果，清单仍暂停写入"
-                FrozenReview.UNAVAILABLE -> "暂时无法核对，清单仍暂停写入"
-                FrozenReview.DISABLED -> "待办同步已关闭，无法核对"
-                FrozenReview.OFFLINE -> "网络不可用，无法核对"
-                FrozenReview.CHANGED -> "清单已变化，请刷新后重试"
-            })
+            if (result == FrozenReview.EXTERNAL_ABSENT) {
+                _state.update { state ->
+                    val snapshot = state.rows.singleOrNull {
+                        it.target == target && it.calendar.remoteMissing && it.taskCount >= 0
+                    }
+                    if (snapshot == null || !state.settings.todosServerSyncEnabled) {
+                        state.copy(message = "无法确认本地任务数量，已保留副本")
+                    } else state.copy(confirmingRemoval = snapshot)
+                }
+            } else showReviewResult(result)
         }
+    }
+
+    fun cancelRemoval() {
+        _state.update { it.copy(confirmingRemoval = null) }
+    }
+
+    fun confirmRemoval() {
+        val state = _state.value
+        val snapshot = state.confirmingRemoval ?: return
+        if (state.busy || _status.value.writing || _status.value.loading) return
+        cancelRemoval()
+        if (!state.settings.todosServerSyncEnabled || state.rows.none {
+                it.target == snapshot.target && it.calendar.remoteMissing && it.taskCount == snapshot.taskCount
+            }) {
+            setMessage("清单已变化，请重新核对")
+            return
+        }
+        startBusy {
+            val result = todoListManager.removeExternalCopy(snapshot.target, snapshot.taskCount)
+            refreshNow()
+            showReviewResult(result)
+        }
+    }
+
+    private fun showReviewResult(result: FrozenReview) {
+        setMessage(when (result) {
+            FrozenReview.RESTORED -> "任务已核对一致，清单已恢复同步"
+            FrozenReview.DIFFERENT -> "服务器清单或任务已变化，已保留本地副本并暂停写入"
+            FrozenReview.BLOCKED -> "本地仍有未同步的更改或关联数据，已保留副本"
+            FrozenReview.REMOVED -> "已从本机移除清单副本"
+            FrozenReview.EXTERNAL_ABSENT -> "服务器上已找不到此清单"
+            FrozenReview.CLEANED -> "清单已确认删除"
+            FrozenReview.PRESENT -> "服务器仍有此清单，已保留并暂停写入"
+            FrozenReview.ABSENT_UNCONFIRMED -> "尚不能确认删除结果，清单仍暂停写入"
+            FrozenReview.UNAVAILABLE -> "暂时无法核对，清单仍暂停写入"
+            FrozenReview.DISABLED -> "待办同步已关闭，无法核对"
+            FrozenReview.OFFLINE -> "网络不可用，无法核对"
+            FrozenReview.CHANGED -> "清单已变化，请刷新后重试"
+        })
     }
 
     override fun requestDelete(target: ListTarget) {
@@ -582,29 +665,10 @@ class TodoListsViewModel @Inject constructor(
             setMessage(ListFailure.CHANGED.message)
             return
         }
-        if (!state.settings.todosServerSyncEnabled) {
-            setMessage(ListFailure.DISABLED.message)
-            return
-        }
-        if (state.settings.pendingTodoListCreate != null) {
-            setMessage(ListFailure.PROTECTED.message)
-            return
-        }
         val calendar = row.calendar
-        val protectedReason = when {
-            calendar.declaredComponents != Calendar.DeclaredComponents.VTODO_ONLY -> ListFailure.PROTECTED
-            calendar.remoteMissing || !calendar.todosInitialized || !calendar.isVisible || calendar.isReadonly -> ListFailure.PROTECTED
-            state.settings.defaultTodoCalendarId == calendar.id || state.resolution.calendarId == calendar.id -> ListFailure.PROTECTED
-            state.rows.none {
-                it.calendar.id != calendar.id && it.calendar.accountId == calendar.accountId &&
-                    it.calendar.declaredComponents == Calendar.DeclaredComponents.VTODO_ONLY &&
-                    !it.calendar.remoteMissing && it.calendar.isVisible && !it.calendar.isReadonly &&
-                    it.calendar.todosEnabled && TodoListPolicy.allowsUse(it.calendar, true)
-            } -> ListFailure.PROTECTED
-            else -> null
-        }
-        if (protectedReason != null) {
-            setMessage(protectedReason.message)
+        val available = TodoListPolicy.candidates(state.settings, target.accountId, state.rows.map { it.calendar })
+        state.deleteRestriction(row, available)?.let { reason ->
+            setMessage(reason)
             return
         }
         startBusy {
@@ -650,34 +714,21 @@ class TodoListsViewModel @Inject constructor(
                 setMessage(ListFailure.DISABLED.message)
                 return@startBusy
             }
-            if (currentSettings.pendingTodoListCreate != null) {
-                setMessage(ListFailure.PROTECTED.message)
-                return@startBusy
-            }
             val fresh = calendarRepository.get(calendar.id)
-            if (fresh == null || fresh.remoteMissing || !fresh.todosInitialized || fresh.isReadonly || !fresh.isVisible ||
-                fresh.accountId != target.accountId || fresh.remoteUrl != target.href ||
+            if (fresh == null || fresh.accountId != target.accountId || fresh.remoteUrl != target.href ||
                 fresh.displayName != target.displayName || fresh.isReadonly != target.readonly ||
                 fresh.declaredComponents != Calendar.DeclaredComponents.VTODO_ONLY
             ) {
                 setMessage(ListFailure.CHANGED.message)
                 return@startBusy
             }
-            val allRows = calendarRepository.list()
-            val candidates = TodoListPolicy.candidates(currentSettings, target.accountId, allRows)
+            val candidates = TodoListPolicy.candidates(currentSettings, target.accountId, calendarRepository.list())
             val resolution = TodoListPolicy.resolve(currentSettings, candidates)
-            if (currentSettings.defaultTodoCalendarId == fresh.id || resolution.calendarId == fresh.id) {
-                setMessage(ListFailure.PROTECTED.message)
-                return@startBusy
-            }
-            val anotherUsable = allRows.any {
-                it.id != fresh.id && it.accountId == target.accountId &&
-                    it.declaredComponents == Calendar.DeclaredComponents.VTODO_ONLY &&
-                    !it.remoteMissing && it.isVisible && !it.isReadonly && TodoListPolicy.allowsUse(it, true) &&
-                    currentSettings.todosServerSyncEnabled && it.todosEnabled
-            }
-            if (!anotherUsable) {
-                setMessage(ListFailure.PROTECTED.message)
+            val checked = state.copy(settings = currentSettings, resolution = resolution)
+            val currentRename = TodoListOperationStore(db).pending(target.accountId, target.accountGeneration.toLong())
+                .firstOrNull { it.kind == "RENAME" && it.calendarId == calendar.id }
+            checked.deleteRestriction(row.copy(calendar = fresh, pendingRename = currentRename), candidates)?.let {
+                setMessage(it)
                 return@startBusy
             }
             _state.update { it.copy(confirmingDelete = target) }

@@ -57,7 +57,7 @@ class AccountRepository(
                 it.long(0).toInt()
             }.first()
             if (contactsMirrorOnly) {
-                tx.exec("UPDATE todo_list_ops SET generation = ? WHERE account_id = ? AND generation = ? AND phase = 'CLEANUP'", generation, Account.SINGLE_ACCOUNT_ID, generation - 1)
+                tx.exec("UPDATE todo_list_ops SET generation = ? WHERE account_id = ? AND generation = ? AND ((phase = 'CLEANUP' AND kind = 'DELETE') OR kind IN ('CREATE','RENAME'))", generation, Account.SINGLE_ACCOUNT_ID, generation - 1)
             }
             generation
         }
@@ -297,6 +297,62 @@ class CalendarRepository(
         }
     }
 
+    private fun externalIdentityMatches(tx: SqlTx, row: Calendar, generation: Int, frozen: Boolean): Boolean {
+        val current = tx.selectCalendarById(row.id) ?: return false
+        if (current != row || !accountGenerationMatches(tx, row.accountId, generation) ||
+            current.declaredComponents != Calendar.DeclaredComponents.VTODO_ONLY || current.remoteMissing != frozen) return false
+        if (tx.query("SELECT 1 FROM todo_list_ops WHERE calendar_id = ? OR (account_id = ? AND remote_url = ?) LIMIT 1", row.id, row.accountId, row.remoteUrl) { it.long(0) }.isNotEmpty()) return false
+        return true
+    }
+
+    fun markExternallyMissing(row: Calendar, generation: Int): Boolean = db.transaction { tx ->
+        if (!externalIdentityMatches(tx, row, generation, false)) return@transaction false
+        tx.exec("UPDATE calendars SET remote_missing = 1, external_missing = 1, updated_at_ms = ? WHERE id = ? AND remote_missing = 0 AND external_missing = 0", clock(), row.id)
+        tx.changes() == 1L
+    }
+
+    fun isExternallyMissing(id: String): Boolean = db.transaction { tx ->
+        tx.query("SELECT 1 FROM calendars WHERE id = ? AND remote_missing = 1 AND external_missing = 1", id) { it.long(0) }.isNotEmpty()
+    }
+
+    private fun externalCopySafe(tx: SqlTx, row: Calendar, generation: Int): Boolean {
+        if (!externalIdentityMatches(tx, row, generation, true)) return false
+        if (tx.query("SELECT 1 FROM calendars WHERE id = ? AND external_missing = 1", row.id) { it.long(0) }.isEmpty()) return false
+        val path = collectionPathOf(row.remoteUrl) ?: return false
+        if (tx.query("SELECT remote_href FROM todos WHERE calendar_id = ? AND remote_href IS NOT NULL", row.id) { it.string(0) }.any { !it.startsWith(path) }) return false
+        if (hasIndexRowsOutsideCollection(tx, row.id, row.remoteUrl) ||
+            countLong(tx, "SELECT COUNT(*) FROM events WHERE calendar_id = ?", row.id) != 0L ||
+            todoOutbox.hasPendingForCalendar(tx, row.id) || todoRecurrences.hasOperationsForCalendar(tx, row.id) ||
+            countLong(tx, "SELECT COUNT(*) FROM todo_put_attempts WHERE calendar_id = ? OR todo_id IN (SELECT id FROM todos WHERE calendar_id = ?)", row.id, row.id) != 0L ||
+            countLong(tx, "SELECT COUNT(*) FROM sync_outbox WHERE target_calendar_id = ? OR old_calendar_id = ?", row.id, row.id) != 0L ||
+            countLong(tx, "SELECT COUNT(*) FROM sync_shared_paths WHERE calendar_id = ?", row.id) != 0L ||
+            countLong(tx, "SELECT COUNT(*) FROM todo_shared_paths WHERE calendar_id = ?", row.id) != 0L ||
+            countLong(tx, "SELECT COUNT(*) FROM todos WHERE calendar_id = ? AND (sync_status != 'CLEAN' OR quarantine_reason IS NOT NULL OR deleted_at_ms IS NOT NULL OR uid IS NULL OR remote_href IS NULL OR conflict_remote_ics IS NOT NULL OR conflict_remote_etag IS NOT NULL OR conflict_remote_href IS NOT NULL OR conflict_remote_deleted != 0)", row.id) != 0L) return false
+        return true
+    }
+
+    fun removeExternalCopy(row: Calendar, generation: Int, taskCount: Long): Boolean = db.transaction { tx ->
+        if (countLong(tx, "SELECT COUNT(*) FROM todos WHERE calendar_id = ?", row.id) != taskCount) return@transaction false
+        if (!externalCopySafe(tx, row, generation)) return@transaction false
+        tx.exec("DELETE FROM todos WHERE calendar_id = ?", row.id)
+        tx.exec("DELETE FROM collection_resource_index WHERE calendar_id = ?", row.id)
+        tx.exec("DELETE FROM calendars WHERE id = ? AND remote_missing = 1 AND external_missing = 1", row.id)
+        check(tx.changes() == 1L)
+        true
+    }
+
+    fun restoreExternalCopy(row: Calendar, generation: Int, members: Map<String, String>): Boolean = db.transaction { tx ->
+        if (!externalCopySafe(tx, row, generation)) return@transaction false
+        if (members.any { (href, etag) -> !href.startsWith("/") || !isStrongEtag(etag) || etag.any { it.isWhitespace() || it == '"' } }) return@transaction false
+        val todos = tx.query("SELECT remote_href, etag FROM todos WHERE calendar_id = ?", row.id) { it.string(0) to if (it.isNull(1)) null else it.string(1) }
+        val index = tx.query("SELECT remote_href, etag, component_kind FROM collection_resource_index WHERE calendar_id = ?", row.id) { Triple(it.string(0), if (it.isNull(1)) null else it.string(1), it.string(2)) }
+        if (todos.size != members.size || index.size != members.size ||
+            todos.any { (href, etag) -> etag == null || members[href] != etag.removeSurrounding("\"") } ||
+            index.any { (href, etag, kind) -> kind != "VTODO" || etag == null || members[href] != etag.removeSurrounding("\"") }) return@transaction false
+        tx.exec("UPDATE calendars SET remote_missing = 0, external_missing = 0, ctag = NULL, sync_token = NULL, todos_initialized = 0, updated_at_ms = ? WHERE id = ? AND remote_missing = 1 AND external_missing = 1", clock(), row.id)
+        tx.changes() == 1L
+    }
+
     fun beginDeleteVerification(tx: SqlTx, row: Calendar, generation: Int): Boolean {
         val current = tx.selectCalendarById(row.id) ?: return false
         if (current != row || current.remoteMissing || !current.isVisible || current.isReadonly ||
@@ -312,7 +368,7 @@ class CalendarRepository(
 
     fun pendingDeletes(accountId: String, generation: Int): List<PendingListDelete> = db.transaction { tx ->
         if (!accountGenerationMatches(tx, accountId, generation)) emptyList() else
-            tx.query("SELECT account_id, generation, calendar_id, remote_url, display_name, phase FROM todo_list_ops WHERE account_id = ? AND generation = ? ORDER BY calendar_id", accountId, generation) {
+            tx.query("SELECT account_id, generation, calendar_id, remote_url, display_name, phase FROM todo_list_ops WHERE account_id = ? AND generation = ? AND kind = 'DELETE' ORDER BY calendar_id", accountId, generation) {
                 PendingListDelete(it.string(0), it.long(1).toInt(), it.string(2), it.string(3), it.string(4), it.string(5))
             }
     }
@@ -326,26 +382,26 @@ class CalendarRepository(
         if (row.accountId != op.accountId || row.remoteUrl != op.remoteUrl || row.displayName != op.displayName ||
             !row.remoteMissing || row.isReadonly || !row.isVisible || !row.todosEnabled ||
             row.declaredComponents != Calendar.DeclaredComponents.VTODO_ONLY) return false
-        return tx.query("SELECT 1 FROM todo_list_ops WHERE calendar_id = ? AND account_id = ? AND generation = ? AND remote_url = ? AND display_name = ? AND phase = ?", op.calendarId, op.accountId, op.generation, op.remoteUrl, op.displayName, phase) { it.long(0) }.isNotEmpty()
+        return tx.query("SELECT 1 FROM todo_list_ops WHERE calendar_id = ? AND account_id = ? AND generation = ? AND remote_url = ? AND display_name = ? AND phase = ? AND kind = 'DELETE'", op.calendarId, op.accountId, op.generation, op.remoteUrl, op.displayName, phase) { it.long(0) }.isNotEmpty()
     }
 
     fun recordDeleteSuccess(op: PendingListDelete): Boolean = db.transaction { tx ->
         if (!deleteOpMatches(tx, op, "VERIFY")) return@transaction false
-        tx.exec("UPDATE todo_list_ops SET phase = 'CLEANUP' WHERE calendar_id = ? AND phase = 'VERIFY'", op.calendarId)
+        tx.exec("UPDATE todo_list_ops SET phase = 'CLEANUP' WHERE calendar_id = ? AND phase = 'VERIFY' AND kind = 'DELETE'", op.calendarId)
         tx.changes() == 1L
     }
 
     fun finishDelete(op: PendingListDelete): Boolean = db.transaction { tx ->
         if (!deleteOpMatches(tx, op, "CLEANUP")) return@transaction false
         if (!deleteEmptyFrozenInternal(tx, op.calendarId, op.remoteUrl)) return@transaction false
-        tx.exec("DELETE FROM todo_list_ops WHERE calendar_id = ? AND phase = 'CLEANUP'", op.calendarId)
+        tx.exec("DELETE FROM todo_list_ops WHERE calendar_id = ? AND phase = 'CLEANUP' AND kind = 'DELETE'", op.calendarId)
         check(tx.changes() == 1L)
         true
     }
 
     fun cancelRejectedDelete(op: PendingListDelete): Boolean = db.transaction { tx ->
         if (!deleteOpMatches(tx, op, "VERIFY")) return@transaction false
-        tx.exec("DELETE FROM todo_list_ops WHERE calendar_id = ? AND phase = 'VERIFY'", op.calendarId)
+        tx.exec("DELETE FROM todo_list_ops WHERE calendar_id = ? AND phase = 'VERIFY' AND kind = 'DELETE'", op.calendarId)
         check(tx.changes() == 1L)
         check(clearRemoteMissingVerified(tx, op.calendarId, op.accountId, op.remoteUrl, op.displayName))
         true
@@ -384,7 +440,7 @@ class CalendarRepository(
         if (tx.query("SELECT 1 FROM todo_list_ops WHERE calendar_id = ?", id) { it.long(0) }.isNotEmpty()) return false
         tx.exec(
             "UPDATE calendars SET remote_missing = 0, updated_at_ms = ? " +
-                "WHERE id = ? AND account_id = ? AND remote_url = ? AND display_name = ? AND remote_missing = 1",
+                "WHERE id = ? AND account_id = ? AND remote_url = ? AND display_name = ? AND remote_missing = 1 AND external_missing = 0",
             clock(), id, expectedAccountId, expectedUrl, expectedDisplayName,
         )
         return tx.changes() == 1L
@@ -423,7 +479,7 @@ class CalendarRepository(
 
     private fun deleteEmptyFrozenInternal(tx: SqlTx, id: String, expectedUrl: String): Boolean {
         val frozen = tx.query(
-            "SELECT 1 FROM calendars WHERE id = ? AND remote_url = ? AND remote_missing = 1 LIMIT 1", id, expectedUrl,
+            "SELECT 1 FROM calendars WHERE id = ? AND remote_url = ? AND remote_missing = 1 AND external_missing = 0 LIMIT 1", id, expectedUrl,
         ) { it.long(0) }.firstOrNull() != null
         if (!frozen) return false
         if (hasDeleteDependencies(tx, id)) return false

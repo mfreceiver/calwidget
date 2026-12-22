@@ -211,7 +211,20 @@ class ContactSettingsViewModelTest {
 
     @Test
     fun `系统接管开启时状态标记为接管态供界面置灰`() = runTest(dispatcher.scheduler) {
-        withViewModel(systemSync = true) { assertTrue(vm.state.value.systemTakenOver) }
+        withViewModel(systemSync = true) {
+            assertTrue(vm.state.value.systemTakenOver)
+            val before = settings.current()
+            setNameOrder(ContactNameOrder.FAMILY_FIRST)
+            setSort(ContactSort.FAMILY)
+            setVisible("ab-1", false)
+            setColor("ab-1", "#335577")
+            setReadonly("ab-1", true)
+            vm.state.first { it.books.any { book -> book.id == "ab-1" && book.isLocalReadonly } }
+            assertEquals(before.contactNameOrder, settings.current().contactNameOrder)
+            assertEquals(before.contactSort, settings.current().contactSort)
+            assertTrue(db.records.getValue("ab-1").isVisible)
+            assertNull(db.records.getValue("ab-1").localColor)
+        }
     }
 
     private fun book(id: String, name: String) = AddressBookRecord(

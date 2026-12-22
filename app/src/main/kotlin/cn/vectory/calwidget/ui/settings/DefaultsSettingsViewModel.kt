@@ -62,7 +62,7 @@ class DefaultsSettingsViewModel @Inject constructor(
         }
     }
 
-    fun setDefaultCalendar(id: String) = update { it.copy(defaultCalendarId = id) }
+    fun setDefaultCalendar(id: String?) = update { it.copy(defaultCalendarId = id) }
 
     fun setDefaultDuration(option: QuickDurationOption) = update { it.copy(defaultDuration = option) }
 

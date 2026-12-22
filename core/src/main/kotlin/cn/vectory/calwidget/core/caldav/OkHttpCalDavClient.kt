@@ -243,7 +243,16 @@ class OkHttpCalDavClient(
         var hops = 0
         while (true) {
             val response = try {
-                call(buildRequest(currentMethod, current, currentBody, headers))
+                val request = buildRequest(currentMethod, current, currentBody, headers)
+                if (method == "PUT" || method == "DELETE") {
+                    // 保留同路径 307/308 的既有显式跟随；每一跳独立阻止 OkHttp 隐式重放。
+                    callCollection(request.newBuilder()
+                        .header("Accept-Encoding", "identity")
+                        .tag(CollectionWriteGuard::class.java, CollectionWriteGuard())
+                        .build())
+                } else {
+                    call(request)
+                }
             } catch (e: ProxyAuthenticationRequired) {
                 return DavResponse(407, e.headers, "", current.toString())
             }

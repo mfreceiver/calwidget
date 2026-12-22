@@ -2,6 +2,7 @@ package cn.vectory.calwidget.di
 
 import android.util.Log
 import cn.vectory.calwidget.core.model.PendingTodoListCreate
+import cn.vectory.calwidget.core.storage.TodoListOperation
 import cn.vectory.calwidget.core.sync.FrozenReview
 import cn.vectory.calwidget.core.sync.ListResult
 import cn.vectory.calwidget.core.sync.ListTarget
@@ -55,6 +56,15 @@ internal class TracedLists(
     override suspend fun reviewFrozen(target: ListTarget) =
         trace("reviewFrozen") { manager.reviewFrozen(target) }
 
+    override suspend fun dismissRename(target: ListTarget, expected: TodoListOperation) =
+        trace("dismissRename") { manager.dismissRename(target, expected) }
+
+    override suspend fun removeExternalCopy(target: ListTarget, taskCount: Long) =
+        trace("removeExternalCopy") { manager.removeExternalCopy(target, taskCount) }
+
+    override suspend fun detectExternalRemovalsLocked() =
+        trace("detectExternalRemovals") { manager.detectExternalRemovalsLocked() }
+
     override suspend fun recoverPendingCreate() =
         trace("recover") { manager.recoverPendingCreate() }
 
@@ -75,6 +85,7 @@ internal class TracedLists(
                 is ListResult.NeedsReview -> "needsReview"
                 is ListResult.Success -> "success"
                 ListResult.CreateAbandoned -> "abandoned"
+                Unit -> "success"
                 else -> "noResult"
             }
             return result

@@ -2,15 +2,10 @@ package cn.vectory.calwidget.widget
 
 import android.content.Context
 import android.content.Intent
-import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.Paint
 import android.util.Log
-import android.util.LruCache
 import android.view.View
 import android.widget.RemoteViews
 import android.widget.RemoteViewsService
-import androidx.core.graphics.createBitmap
 import cn.vectory.calwidget.R
 import cn.vectory.calwidget.core.domain.WidgetTodoRow
 import cn.vectory.calwidget.core.domain.WidgetTodoSection
@@ -20,7 +15,7 @@ import java.util.Collections
 
 /**
  * 专用待办桌面挂件列表服务（原生 `RemoteViewsService`，仅允许系统绑定）。
- * 不提供直接勾选完成框：点击单行打开 [WidgetTodoDetailActivity] 只读浮窗执行完成/编辑/删除。
+ * 方框仅作待办标识，不提供直接勾选：点击单行打开 [WidgetTodoDetailActivity] 只读浮窗执行完成/编辑/删除。
  */
 class TodoListService : RemoteViewsService() {
     override fun onGetViewFactory(intent: Intent): RemoteViewsFactory =
@@ -43,7 +38,7 @@ private class TodoListFactory(
     } ?: AgendaVariant.SMALL
 
     private val rowIds = StableRowIds()
-    private val markers = LruCache<MarkerKey, Bitmap>(32)
+    private val markers = WidgetMarkers(context)
 
     @Volatile
     private var snapshot: List<TodoSnapshotRow> = emptyList()
@@ -71,7 +66,7 @@ private class TodoListFactory(
     override fun onDestroy() {
         snapshot = emptyList()
         rowIds.clear()
-        markers.evictAll()
+        markers.clear()
     }
 
     override fun getCount(): Int = snapshot.size
@@ -96,11 +91,12 @@ private class TodoListFactory(
             setViewPadding(R.id.todo_row, startPadding, 0, 0, 0)
 
             setTextViewText(R.id.todo_row_title, row?.title.orEmpty())
+            setContentDescription(R.id.todo_row, row?.let { "待办：${it.title} ${it.compactDueLabel}" })
 
             if (row != null) {
                 val highPriority = row.priority in 1..4
                 setViewVisibility(R.id.todo_row_marker, View.VISIBLE)
-                setImageViewBitmap(R.id.todo_row_marker, hollowCircleBitmap(row.calendarColorArgb, highPriority))
+                setImageViewBitmap(R.id.todo_row_marker, markers.bitmap(row.calendarColorArgb, todo = true, emphasized = highPriority))
             } else {
                 setViewVisibility(R.id.todo_row_marker, View.GONE)
             }
@@ -130,30 +126,4 @@ private class TodoListFactory(
             )
         }
 
-    @Synchronized
-    private fun hollowCircleBitmap(argb: Long, emphasized: Boolean): Bitmap {
-        val density = context.resources.displayMetrics.density
-        val px = (10f * density).toInt().coerceAtLeast(10)
-        val key = MarkerKey(px, argb, emphasized, hollow = true)
-        markers.get(key)?.let { return it }
-        val bitmap = createBitmap(px, px, Bitmap.Config.ARGB_8888)
-        val strokeWidth = (if (emphasized) 2.2f else 1.5f) * density
-        val radius = (px - strokeWidth) / 2f
-        val center = px / 2f
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = argb.toInt()
-            style = Paint.Style.STROKE
-            this.strokeWidth = strokeWidth
-        }
-        Canvas(bitmap).drawCircle(center, center, radius, paint)
-        markers.put(key, bitmap)
-        return bitmap
-    }
 }
-
-internal data class MarkerKey(
-    val px: Int,
-    val argb: Long,
-    val emphasized: Boolean,
-    val hollow: Boolean,
-)

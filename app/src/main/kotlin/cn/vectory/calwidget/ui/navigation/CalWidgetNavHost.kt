@@ -280,7 +280,6 @@ fun CalWidgetNavHost(navController: NavHostController, modifier: Modifier = Modi
             SettingsHomeScreen(
                 onBack = { navController.popBackStack() },
                 onOpenAccount = { navController.navigate(Routes.SETTINGS_ACCOUNT) },
-                onOpenCalendars = { navController.openSettings(Routes.SETTINGS_CALENDARS) },
                 onOpenDefaults = { navController.navigate(Routes.SETTINGS_DEFAULTS) },
                 onOpenView = { navController.navigate(Routes.SETTINGS_VIEW) },
                 onOpenSync = { navController.openSettings(Routes.SETTINGS_SYNC) },
@@ -323,7 +322,11 @@ fun CalWidgetNavHost(navController: NavHostController, modifier: Modifier = Modi
         }
 
         composable(Routes.SETTINGS_DEFAULTS, enterTransition = SlideIn, exitTransition = SlideOut, popEnterTransition = PopSlideIn, popExitTransition = PopSlideOut) {
-            DefaultsSettingsScreen(onBack = { navController.popBackStack() })
+            DefaultsSettingsScreen(
+                onBack = { navController.popBackStack() },
+                onOpenCalendars = { navController.openSettings(Routes.SETTINGS_CALENDARS) },
+                onOpenSync = { navController.openSettings(Routes.SETTINGS_SYNC) },
+            )
         }
 
         composable(Routes.SETTINGS_VIEW, enterTransition = SlideIn, exitTransition = SlideOut, popEnterTransition = PopSlideIn, popExitTransition = PopSlideOut) {

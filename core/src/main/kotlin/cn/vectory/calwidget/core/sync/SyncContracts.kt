@@ -164,6 +164,11 @@ class SyncCoordinator(
     private val _listRevision = MutableStateFlow(0L)
     val listRevision = _listRevision.asStateFlow()
 
+    /** 仅通知界面重新读取本地清单状态，不触发挂件、提醒或同步。 */
+    fun notifyListReviewChanged() {
+        _listRevision.update { it + 1 }
+    }
+
     /** 清单管理回调（由 DI 在组合根设置，避免协调器与清单管理器的构造环）；未设置时登记的通知在冲刷时丢弃。 */
     @Volatile
     var listEffects: TodoListEffects? = null

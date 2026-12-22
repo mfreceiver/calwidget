@@ -210,7 +210,7 @@ class ContactSettingsViewModel @Inject constructor(
     }
 
     override fun setReadonly(id: String, readonly: Boolean) {
-        updateBook("保存失败") { booksSource.updateLocalReadonly(id, readonly); null }
+        updateBook("保存失败", displayOnly = false) { booksSource.updateLocalReadonly(id, readonly); null }
     }
 
     override fun setColor(id: String, color: String?) {
@@ -223,13 +223,16 @@ class ContactSettingsViewModel @Inject constructor(
 
     private fun updateSettings(transform: (AppSettings) -> AppSettings) {
         viewModelScope.launch {
-            settingsRepository.updateReporting(onError = { msg -> local.update { it.copy(message = msg) } }, transform = transform)
+            settingsRepository.updateReporting(onError = { msg -> local.update { it.copy(message = msg) } }) {
+                if (it.effectiveContactsSystemSyncEnabled) it else transform(it)
+            }
         }
     }
 
-    private fun updateBook(error: String, block: () -> AddressBookRecord?) {
+    private fun updateBook(error: String, displayOnly: Boolean = true, block: () -> AddressBookRecord?) {
         viewModelScope.launch(ioDispatcher) {
             try {
+                if (displayOnly && settingsRepository.current().effectiveContactsSystemSyncEnabled) return@launch
                 block()
             } catch (e: CancellationException) {
                 throw e

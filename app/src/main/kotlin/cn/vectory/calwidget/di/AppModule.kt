@@ -225,7 +225,11 @@ object AppModule {
         todoListSettings: TodoListSettings,
     ): SyncEngine = SyncEngineFactory.create(
         client, calendars, events, outbox, icsEditor, db,
-        pendingCreateRecovery = { todoLists.get().recoverPendingCreateLocked() },
+        pendingCreateRecovery = {
+            val manager = todoLists.get()
+            manager.detectExternalRemovalsLocked()
+            manager.recoverPendingCreateLocked()
+        },
         // 恢复后仍未决的创建路径：本轮普通发现 / 导入对该路径暂停（不被普通发现吞掉意图）
         pendingCreateHref = { todoListSettings.current().pendingTodoListCreate?.href },
     )

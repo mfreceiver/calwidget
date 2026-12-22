@@ -14,17 +14,14 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -48,9 +45,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import cn.vectory.calwidget.core.sync.SyncRunState
 import cn.vectory.calwidget.syncadapter.ContactsSystemSyncStatus
-import cn.vectory.calwidget.ui.onboarding.OnboardingPrefs
 import cn.vectory.calwidget.ui.contacts.ContactConflictSheet
-import cn.vectory.calwidget.ui.onboarding.OnboardingSyncMatrixSheet
 import cn.vectory.calwidget.ui.onboarding.hasContactsPermissions
 import cn.vectory.calwidget.ui.navigation.Routes
 import kotlinx.coroutines.launch
@@ -59,7 +54,7 @@ import java.time.ZoneId
 /**
  * 同步页（docs/REQUIREMENTS.md §7、§9.2 & §13.6.2）：
  * - 最近一次同步状态 + 多类别待上传与冲突中心；
- * - 「同步类别与系统接管」卡片（含 7 项诊断状态、系统账户设置与系统联系人快捷入口）；
+ * - 「同步内容」卡片（含 7 项诊断状态、系统账户设置与系统联系人快捷入口）；
  * - 「立即同步」/「重置同步状态」（二次确认）。
  * - [focus]（契约 §6，`Routes.settingsSync(focus)`）：进入时把对应卡片定位到可见位置，只定位一次；未知值忽略。
  */
@@ -81,7 +76,6 @@ fun SyncSettingsScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val state by viewModel.ui.collectAsStateWithLifecycle()
     var confirmFullResync by rememberSaveable { mutableStateOf(false) }
-    var showMatrixSheet by rememberSaveable { mutableStateOf(false) }
     var showContactConflicts by rememberSaveable { mutableStateOf(false) }
     var permissionHint by rememberSaveable { mutableStateOf<String?>(null) }
 
@@ -156,6 +150,10 @@ fun SyncSettingsScreen(
     ) {
         SyncStatusCard(
             state = state,
+            onOpenAccount = onOpenAccount,
+            onSync = { viewModel.syncNow(reset = false) },
+            onReset = { confirmFullResync = true },
+            showConflicts = focusKey == Routes.FOCUS_CONTACT_CONFLICTS,
             onOpenConflicts = onOpenConflicts,
             onOpenTodos = onOpenTodos,
             onOpenContacts = onOpenContacts,
@@ -197,40 +195,16 @@ fun SyncSettingsScreen(
             onOpenSystemContacts = {
                 openSystemContacts(context) { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } }
             },
-            onOpenMatrixGuide = { showMatrixSheet = true },
+            showDiagnosticsInitially = shouldExpandContactDiagnostics(focusKey),
             onOpenTodoSettings = onOpenTodoSettings,
         )
-        SettingsCardGroup(contentPadding = PaddingValues(bottom = 8.dp)) {
-            SettingsSectionHeader("同步操作")
-            if (state.isSyncing) {
-                SettingsProgress(visible = true)
-                SettingsHint(if (state.runState == SyncRunState.RESETTING) "正在核对远端集合…" else "正在同步…")
-            }
-            if (state.diagnostics.resetPending && !state.isSyncing && state.diagnostics.attemptMs == null) {
-                SettingsHint("重置已准备，等待联网")
-            }
-            if (!state.hasAccount) {
-                SettingsHint("请先配置账户")
-                SettingsButtonRow { Button(onClick = onOpenAccount) { Text("前往账户设置") } }
-            }
-            SettingsButtonRow {
-                Button(onClick = { viewModel.syncNow(reset = false) }, enabled = state.hasAccount && !state.isSyncing) {
-                    Text("立即同步")
-                }
-                OutlinedButton(
-                    onClick = { confirmFullResync = true },
-                    enabled = state.hasAccount && !state.isSyncing,
-                ) { Text("重置同步状态") }
-            }
-            SettingsHint("同步每小时在后台自动进行一次，也可以在这里手动触发。")
-        }
     }
 
     if (confirmFullResync) {
         AlertDialog(
             onDismissRequest = { confirmFullResync = false },
             title = { Text("重置同步状态") },
-            text = { Text("将重新核对远端集合。保留本地数据、待上传的 ${state.pendingCount} 项修改和冲突记录。") },
+            text = { Text("将重新检查服务器上的全部数据。本机数据、${state.pendingCount} 项待上传的修改和冲突记录都会保留。") },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -251,26 +225,13 @@ fun SyncSettingsScreen(
             onDismiss = { showContactConflicts = false },
         )
     }
-
-    if (showMatrixSheet) {
-        OnboardingSyncMatrixSheet(
-            settings = state.settings,
-            onUpdateSettings = viewModel::updateSuiteSettings,
-            onDismiss = {
-                OnboardingPrefs.markSyncMatrixDone(context)
-                showMatrixSheet = false
-            },
-            onConfirm = {
-                OnboardingPrefs.markSyncMatrixDone(context)
-                showMatrixSheet = false
-            },
-        )
-    }
 }
+
+internal fun shouldExpandContactDiagnostics(focus: String?): Boolean = focus == Routes.FOCUS_CONTACT_DIAGNOSTICS
 
 /** 同步类别与系统接管卡片：三类数据双层开关 + 通讯录 7 项状态诊断 + 系统快捷入口。 */
 @Composable
-private fun SuiteSyncCategoriesCard(
+internal fun SuiteSyncCategoriesCard(
     state: SyncUiState,
     permissionHint: String?,
     onCalendarServerSync: (Boolean) -> Unit,
@@ -279,53 +240,41 @@ private fun SuiteSyncCategoriesCard(
     onTodosServerSync: (Boolean) -> Unit,
     onOpenSystemAccountSettings: () -> Unit,
     onOpenSystemContacts: () -> Unit,
-    onOpenMatrixGuide: () -> Unit,
+    showDiagnosticsInitially: Boolean = false,
     onOpenTodoSettings: () -> Unit = {},
     locate: (String) -> Modifier = { Modifier },
 ) {
     val settings = state.settings
     val status = state.contactsSystemStatus
-    val diagnosticsStatus = status?.takeIf { settings.contactsServerSyncEnabled || it.accountExists }
+    var showDiagnostics by rememberSaveable(showDiagnosticsInitially) { mutableStateOf(showDiagnosticsInitially) }
     SettingsCardGroup(contentPadding = PaddingValues(bottom = 8.dp)) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(end = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            SettingsSectionHeader("同步类别与系统接管", modifier = Modifier.weight(1f))
-            TextButton(onClick = onOpenMatrixGuide) {
-                Text("引导说明")
-            }
-        }
-
-        // 日历（VEVENT）
+        SettingsSectionHeader("同步内容")
         SwitchRow(
-            title = "日历（VEVENT）服务器同步",
-            subtitle = "系统接管：不接入（私有 SQLite，不申请日历权限）",
+            title = "同步日程",
             checked = settings.calendarServerSyncEnabled,
             onCheckedChange = onCalendarServerSync,
         )
-        SettingsDivider()
-
-        // 通讯录（vCard）
         SwitchRow(
-            title = "通讯录（vCard）服务器同步",
-            subtitle = if (settings.contactsServerSyncEnabled && !settings.effectiveContactsSystemSyncEnabled) {
-                "应用内提供通讯录列表与基础编辑"
-            } else {
-                "关闭后将自动停用系统通讯录同步"
-            },
-            checked = settings.contactsServerSyncEnabled,
-            onCheckedChange = onContactsServerSync,
-            // 诊断块未显示时，contact_diagnostics 定位回退到通讯录开关行
-            modifier = locate(Routes.FOCUS_CONTACTS)
-                .then(if (diagnosticsStatus != null) Modifier else locate(Routes.FOCUS_CONTACT_DIAGNOSTICS)),
+            title = "同步待办",
+            checked = settings.todosServerSyncEnabled,
+            onCheckedChange = onTodosServerSync,
+            modifier = locate(Routes.FOCUS_TODOS),
         )
         SwitchRow(
-            title = "同步到系统 ContactsContract",
+            title = "同步通讯录",
+            checked = settings.contactsServerSyncEnabled,
+            onCheckedChange = onContactsServerSync,
+            modifier = locate(Routes.FOCUS_CONTACTS),
+        )
+        SwitchRow(
+            title = "同步到系统通讯录",
             subtitle = when {
-                !settings.contactsServerSyncEnabled -> "请先开启通讯录服务器同步"
-                settings.effectiveContactsSystemSyncEnabled -> "系统优先：增删改查交由系统联系人 / 电话应用"
-                else -> "开启后按需申请通讯录读写权限"
+                !settings.contactsServerSyncEnabled -> "请先开启通讯录同步"
+                !settings.effectiveContactsSystemSyncEnabled -> "开启时需要通讯录权限"
+                status?.runtimePermissionGranted == false -> "请在系统设置中允许访问通讯录"
+                status?.isEffectivelyActive != true -> "系统同步尚未就绪，请查看详情"
+                !status.masterSyncAuto || !status.systemSyncAuto -> "自动同步已关闭，可手动同步"
+                else -> "可在系统联系人和电话应用中使用"
             },
             checked = settings.effectiveContactsSystemSyncEnabled,
             enabled = settings.contactsServerSyncEnabled,
@@ -334,52 +283,23 @@ private fun SuiteSyncCategoriesCard(
         if (permissionHint != null) {
             SettingsHint(permissionHint, color = MaterialTheme.colorScheme.error)
         }
-        if (diagnosticsStatus != null) {
-            ContactsDiagnosticsBlock(diagnosticsStatus, modifier = locate(Routes.FOCUS_CONTACT_DIAGNOSTICS))
+        if (status?.needsReconcileHint == true && !showDiagnostics) {
+            SettingsHint("通讯录同步设置需要核对", color = MaterialTheme.colorScheme.error)
         }
         SettingsButtonRow {
-            OutlinedButton(onClick = onOpenSystemAccountSettings) {
-                Text("打开系统账户设置")
+            TextButton(onClick = onOpenTodoSettings) { Text("待办设置") }
+            TextButton(onClick = { showDiagnostics = !showDiagnostics }, modifier = locate(Routes.FOCUS_CONTACT_DIAGNOSTICS)) {
+                Text(if (showDiagnostics) "收起通讯录同步详情" else "通讯录同步详情")
             }
-            if (settings.effectiveContactsSystemSyncEnabled || status?.isEffectivelyActive == true) {
-                OutlinedButton(onClick = onOpenSystemContacts) {
-                    Text("打开系统联系人")
+        }
+        if (showDiagnostics) {
+            if (status != null) ContactsDiagnosticsBlock(status)
+            SettingsButtonRow {
+                OutlinedButton(onClick = onOpenSystemAccountSettings) { Text("系统账户设置") }
+                if (settings.effectiveContactsSystemSyncEnabled || status?.isEffectivelyActive == true) {
+                    OutlinedButton(onClick = onOpenSystemContacts) { Text("系统联系人") }
                 }
             }
-        }
-        SettingsDivider()
-
-        // 任务（VTODO）
-        SwitchRow(
-            title = "任务（VTODO）服务器同步",
-            subtitle = "优先独立集合，兼容混合集合",
-            checked = settings.todosServerSyncEnabled,
-            onCheckedChange = onTodosServerSync,
-            modifier = locate(Routes.FOCUS_TODOS),
-        )
-        SettingsButtonRow {
-            OutlinedButton(onClick = onOpenTodoSettings) { Text("待办设置") }
-        }
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "任务同步到系统",
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f),
-                )
-                Text(
-                    text = "Android 无公开标准任务提供方",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            Spacer(Modifier.width(16.dp))
-            Switch(checked = false, onCheckedChange = null, enabled = false)
         }
     }
 }
@@ -401,7 +321,7 @@ private fun ContactsDiagnosticsBlock(status: ContactsSystemSyncStatus, modifier:
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Text(
-            text = "服务器同步：${if (status.serverSyncEnabled) "开" else "关"} · 系统接管请求：${if (status.systemSyncRequested) "开" else "关"}",
+            text = "通讯录同步：${if (status.serverSyncEnabled) "开" else "关"} · 同步到系统：${if (status.systemSyncRequested) "开" else "关"}",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -421,7 +341,7 @@ private fun ContactsDiagnosticsBlock(status: ContactsSystemSyncStatus, modifier:
         )
         if (status.needsReconcileHint) {
             Text(
-                text = "检测到应用设置与系统账户同步位不一致，将在下次同步或切回前台时对账。",
+                text = "应用与系统的通讯录同步设置不一致，将在下次同步或返回应用时核对。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error,
             )
@@ -431,8 +351,12 @@ private fun ContactsDiagnosticsBlock(status: ContactsSystemSyncStatus, modifier:
 
 /** 状态卡片：上次同步时间 / 问题描述 / 分类别待上传数 / 全类别冲突中心。 */
 @Composable
-private fun SyncStatusCard(
+internal fun SyncStatusCard(
     state: SyncUiState,
+    onOpenAccount: () -> Unit,
+    onSync: () -> Unit,
+    onReset: () -> Unit,
+    showConflicts: Boolean,
     onOpenConflicts: (eventId: String) -> Unit,
     onOpenTodos: () -> Unit,
     onOpenContacts: () -> Unit,
@@ -440,20 +364,23 @@ private fun SyncStatusCard(
     onOpenContactConflicts: () -> Unit,
     locate: (String) -> Modifier = { Modifier },
 ) {
+    var showDetails by rememberSaveable { mutableStateOf(false) }
     SettingsCardGroup(contentPadding = PaddingValues(vertical = 8.dp)) {
-        SettingsSectionHeader("最近一次同步")
+        SettingsSectionHeader("同步状态")
+        if (state.isSyncing) SettingsProgress(visible = true)
         if (state.readFailed) SettingsHint("无法读取本地同步状态", color = MaterialTheme.colorScheme.error)
         val diagnostics = state.diagnostics
         val zone = ZoneId.systemDefault()
         SettingsHint(
             when {
-                diagnostics.resetPending && diagnostics.attemptMs == null -> "同步状态已重置，等待联网后重新核对"
-                else -> diagnostics.attemptMs?.let { "上次尝试 ${SyncReportSummary.formatSyncTime(it, zone)}" } ?: "尚未同步"
+                state.isSyncing -> if (state.runState == SyncRunState.RESETTING) "正在重新检查全部数据…" else "正在同步…"
+                !state.hasAccount -> "添加账户后即可同步"
+                diagnostics.resetPending && diagnostics.attemptMs == null -> "等待联网后重新同步"
+                else -> diagnostics.successMs?.let { "上次成功 ${SyncReportSummary.formatSyncTime(it, zone)}" } ?: "尚未成功同步"
             },
         )
-        SettingsHint(diagnostics.successMs?.let { "上次成功 ${SyncReportSummary.formatSyncTime(it, zone)}" } ?: "尚无成功记录")
-        SyncReportSummary.reasons(diagnostics).forEach { reason ->
-            SettingsHint(reason, color = if (diagnostics.hasProblems) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+        if (diagnostics.hasProblems && !state.isSyncing) {
+            SettingsHint("上次同步未完成，请查看同步详情。", color = MaterialTheme.colorScheme.error)
         }
         val pendingBreakdown = buildList {
             if (state.eventPendingCount > 0) add("日程 ${state.eventPendingCount}")
@@ -461,9 +388,31 @@ private fun SyncStatusCard(
             if (state.contactPendingCount > 0) add("联系人 ${state.contactPendingCount}")
         }
         val pendingSuffix = if (pendingBreakdown.isEmpty()) "" else "（${pendingBreakdown.joinToString(" · ")}）"
-        SettingsHint("待上传 ${state.pendingCount} 项$pendingSuffix")
+        if (state.pendingCount > 0 && !showDetails) SettingsHint("待上传 ${state.pendingCount} 项")
+        SettingsButtonRow {
+            if (state.hasAccount) {
+                Button(onClick = onSync, enabled = !state.isSyncing) { Text("立即同步") }
+            } else {
+                Button(onClick = onOpenAccount) { Text("添加账户") }
+            }
+            TextButton(onClick = { showDetails = !showDetails }) { Text(if (showDetails) "收起同步详情" else "同步详情") }
+        }
+        if (showDetails) {
+            diagnostics.attemptMs?.let { SettingsHint("上次尝试 ${SyncReportSummary.formatSyncTime(it, zone)}") }
+            SettingsHint("待上传 ${state.pendingCount} 项$pendingSuffix")
+            SettingsHint("日程和待办只在本应用及桌面挂件中显示，不会写入系统日历或系统待办。")
+            SyncReportSummary.reasons(diagnostics).forEach { reason ->
+                SettingsHint(reason, color = MaterialTheme.colorScheme.error)
+            }
+            if (state.hasAccount) {
+                SettingsHint("应用每小时尝试自动同步一次。")
+                SettingsButtonRow {
+                    OutlinedButton(onClick = onReset, enabled = !state.isSyncing) { Text("重置同步状态") }
+                }
+            }
+        }
         // 确无冲突时联系人冲突行不挂载：为 contact_conflicts 定位提供稳定落点（标题行）。
-        if (state.totalConflictCount == 0) SettingsHint("没有冲突", modifier = locate(Routes.FOCUS_CONTACT_CONFLICTS))
+        if (state.totalConflictCount == 0 && (showDetails || showConflicts)) SettingsHint("没有冲突", modifier = locate(Routes.FOCUS_CONTACT_CONFLICTS))
     }
 
     if (state.totalConflictCount == 0) return
@@ -496,7 +445,7 @@ private fun SyncStatusCard(
             )
         }
         if (state.contactConflictCount > 0) {
-            val sysNote = if (state.contactSystemConflictCount > 0) "（含系统分叉 ${state.contactSystemConflictCount} 项）" else ""
+            val sysNote = if (state.contactSystemConflictCount > 0) "（含系统联系人 ${state.contactSystemConflictCount} 项）" else ""
             val takenOver = state.settings.effectiveContactsSystemSyncEnabled
             ConflictSummaryRow(
                 label = "联系人冲突 ${state.contactConflictCount} 项$sysNote",

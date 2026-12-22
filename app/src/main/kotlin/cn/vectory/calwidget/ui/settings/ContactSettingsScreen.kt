@@ -1,54 +1,41 @@
 package cn.vectory.calwidget.ui.settings
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Contacts
-import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.ErrorOutline
-import androidx.compose.material.icons.outlined.Lock
-import androidx.compose.material.icons.outlined.LockOpen
+import androidx.compose.material.icons.outlined.ExpandLess
+import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.ManageAccounts
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.Troubleshoot
-import androidx.compose.material.icons.outlined.Visibility
-import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
@@ -58,7 +45,6 @@ import cn.vectory.calwidget.core.model.ContactNameOrder
 import cn.vectory.calwidget.core.model.ContactSort
 import cn.vectory.calwidget.core.storage.AddressBookRecord
 import cn.vectory.calwidget.ui.navigation.Routes
-import cn.vectory.calwidget.ui.theme.CalWidgetColors
 import kotlinx.coroutines.launch
 
 /**
@@ -123,15 +109,15 @@ fun ContactSettingsScreen(
             }
             SettingsHint(state.summary)
             if (!state.settings.contactsServerSyncEnabled) {
-                SettingsHint("通讯录服务器同步未开启：只能编辑偏好与缓存展示属性，重新发现地址簿需要先开启。")
+                SettingsHint("开启通讯录同步后，可以重新发现地址簿。")
             }
             SettingsButtonRow {
                 Button(onClick = { onOpenSync(Routes.FOCUS_CONTACTS) }) { Text("前往同步设置") }
             }
             if (takenOver) {
                 SettingsHint(
-                    "系统接管已开启：联系人由系统通讯录应用管理。姓名显示、排序、显隐与配色在本应用置灰，" +
-                        "地址簿只读保护与诊断仍然可用；关闭「同步到系统通讯录」后可修改这些选项。",
+                    "已开启同步到系统通讯录。你仍可设置只读保护和查看诊断。" +
+                        "关闭「同步到系统通讯录」后可调整姓名、排序、显示与配色。",
                 )
             }
         }
@@ -149,22 +135,30 @@ fun ContactSettingsScreen(
         }
         SettingsCardGroup {
             SettingsSectionHeader("地址簿")
-            if (state.busy && state.books.isEmpty()) {
-                SettingsProgress(visible = true)
-                SettingsHint("正在读取地址簿…")
-            } else if (state.books.isEmpty()) {
-                SettingsHint("尚未发现地址簿。请先在「同步」中开启通讯录服务器同步，再点击右上角刷新按钮重新发现。")
+            if (state.books.isEmpty()) {
+                when {
+                    state.busy -> SettingsHint("正在读取地址簿…")
+                    state.settings.contactsServerSyncEnabled -> {
+                        SettingsHint("尚未发现地址簿。")
+                        SettingsButtonRow {
+                            OutlinedButton(onClick = viewModel::rediscover) { Text("重新发现地址簿") }
+                        }
+                    }
+                    else -> SettingsHint("尚无地址簿，请先开启通讯录同步。")
+                }
             }
             state.books.forEachIndexed { index, book ->
                 if (index > 0) SettingsDivider(Modifier.padding(start = 68.dp, end = 16.dp))
-                AddressBookDisplayRow(
-                    book = book,
-                    displayEnabled = !takenOver,
-                    onVisible = { viewModel.setVisible(book.id, it) },
-                    onPickColor = { paletteFor = book.id },
-                    onResetColor = { viewModel.setColor(book.id, null) },
-                    onReadonly = { viewModel.setReadonly(book.id, it) },
-                )
+                key(book.accountId, book.id) {
+                    AddressBookDisplayRow(
+                        book = book,
+                        displayEnabled = !takenOver,
+                        onVisible = { viewModel.setVisible(book.id, it) },
+                        onPickColor = { paletteFor = book.id },
+                        onResetColor = { viewModel.setColor(book.id, null) },
+                        onReadonly = { viewModel.setReadonly(book.id, it) },
+                    )
+                }
             }
         }
         SettingsCardGroup {
@@ -205,7 +199,10 @@ fun ContactSettingsScreen(
     }
 
     val paletteBook = state.books.firstOrNull { it.id == paletteFor }
-    if (paletteBook != null) {
+    LaunchedEffect(takenOver, paletteBook?.id) {
+        if (takenOver || paletteBook == null) paletteFor = null
+    }
+    if (!takenOver && paletteBook != null) {
         ColorPaletteDialog(
             current = paletteBook.localColor ?: ColorPalette.DEFAULT_HEX,
             hasLocalOverride = paletteBook.localColor != null,
@@ -241,12 +238,9 @@ private fun SortRow(title: String, value: ContactSort, state: ContactSettingsSta
     RadioRow(title = title, selected = state.settings.contactSort == value, onClick = { onPick(value) }, enabled = enabled)
 }
 
-/**
- * 地址簿行：颜色圆点（点击选色）、名称、只读开关、可见性开关；存在本地配色时提供「恢复默认颜色」。
- * [displayEnabled] 为 false（系统接管）时显隐与配色置灰，只读保护仍可操作。
- */
+/** 名称与状态占用整行，展开后按开关分别操作，避免窄屏下颜色和开关挤占名称空间。 */
 @Composable
-private fun AddressBookDisplayRow(
+internal fun AddressBookDisplayRow(
     book: AddressBookRecord,
     displayEnabled: Boolean,
     onVisible: (Boolean) -> Unit,
@@ -254,93 +248,54 @@ private fun AddressBookDisplayRow(
     onResetColor: () -> Unit,
     onReadonly: (Boolean) -> Unit,
 ) {
-    val color = calendarColor(book.localColor ?: ColorPalette.DEFAULT_HEX)
-    val muted = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (displayEnabled) 1f else 0.5f)
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 60.dp)
-            .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Box(
-            modifier = Modifier
-                .size(42.dp)
-                .clip(CircleShape)
-                .clickable(enabled = displayEnabled, role = Role.Button, onClickLabel = "选择颜色", onClick = onPickColor),
-            contentAlignment = Alignment.Center,
-        ) {
-            Box(
-                Modifier
-                    .size(34.dp)
-                    .clip(CircleShape)
-                    .background(color.copy(alpha = if (book.isVisible) 1f else 0.45f)),
-            )
-            if (displayEnabled) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .size(16.dp)
-                        .clip(CircleShape)
-                        .background(CalWidgetColors.cardContainer)
-                        .border(1.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Edit,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(10.dp),
-                    )
-                }
-            }
+    var expanded by rememberSaveable(book.accountId, book.id) { mutableStateOf(false) }
+    val notes = buildList {
+        if (displayEnabled) add(if (book.isVisible) "已显示" else "已隐藏")
+        add(when {
+            book.remoteReadonly -> "服务器只读"
+            book.isLocalReadonly -> "本地只读"
+            else -> "可编辑"
+        })
+        if (displayEnabled && book.localColor != null) add("本地配色")
+    }
+    SettingsListItem(
+        headline = book.displayName,
+        supporting = notes.joinToString(" · "),
+        leading = { ColorDot(calendarColor(book.localColor ?: ColorPalette.DEFAULT_HEX)) },
+        trailing = {
+            Icon(if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore, null)
+        },
+        modifier = Modifier.testTag("address-book-${book.id}").semantics {
+            stateDescription = if (expanded) "已展开" else "已收起"
+        },
+        onClick = { expanded = !expanded },
+    )
+    if (!expanded) return
+    SwitchRow(
+        title = "在应用中显示",
+        subtitle = "隐藏后仍会同步联系人",
+        checked = book.isVisible,
+        enabled = displayEnabled,
+        onCheckedChange = onVisible,
+        modifier = Modifier.testTag("address-book-visible-${book.id}")
+            .semantics { contentDescription = "显示地址簿 ${book.displayName}" },
+    )
+    SwitchRow(
+        title = if (book.remoteReadonly) "服务器只读" else "本地只读",
+        subtitle = if (book.remoteReadonly) "服务器未授予修改权限" else "开启后禁止在本应用中修改联系人",
+        checked = book.isReadonly,
+        enabled = !book.remoteReadonly,
+        onCheckedChange = onReadonly,
+        modifier = Modifier.testTag("address-book-readonly-${book.id}")
+            .semantics { contentDescription = "只读保护 ${book.displayName}" },
+    )
+    SettingsButtonRow {
+        OutlinedButton(onClick = onPickColor, enabled = displayEnabled,
+            modifier = Modifier.testTag("address-book-color-${book.id}")) {
+            Text("选择颜色")
         }
-        Column(modifier = Modifier.weight(1f).padding(horizontal = 12.dp)) {
-            Text(
-                text = book.displayName,
-                style = MaterialTheme.typography.bodyLarge,
-                color = if (book.isVisible) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            val notes = buildList {
-                if (book.isReadonly) add("只读：不在本应用中修改")
-                if (book.localColor != null) add("本地配色")
-                if (!book.isVisible) add("已隐藏")
-            }
-            if (notes.isNotEmpty()) {
-                Text(
-                    text = notes.joinToString(" · "),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-            }
+        if (book.localColor != null) {
+            TextButton(onClick = onResetColor, enabled = displayEnabled) { Text("恢复默认颜色") }
         }
-        if (book.localColor != null && displayEnabled) {
-            Text(
-                text = "恢复默认颜色",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier
-                    .clickable(role = Role.Button, onClick = onResetColor)
-                    .padding(horizontal = 8.dp, vertical = 8.dp),
-            )
-        }
-        Spacer(Modifier.width(4.dp))
-        Icon(
-            imageVector = if (book.isReadonly) Icons.Outlined.Lock else Icons.Outlined.LockOpen,
-            contentDescription = if (book.isReadonly) "只读" else "可编辑",
-            tint = if (book.isReadonly) MaterialTheme.colorScheme.primary else muted,
-        )
-        Spacer(Modifier.width(4.dp))
-        Switch(checked = book.isReadonly, onCheckedChange = onReadonly)
-        Spacer(Modifier.width(8.dp))
-        Icon(
-            imageVector = if (book.isVisible) Icons.Outlined.Visibility else Icons.Outlined.VisibilityOff,
-            contentDescription = if (book.isVisible) "隐藏地址簿" else "显示地址簿",
-            tint = if (book.isVisible && displayEnabled) MaterialTheme.colorScheme.primary else muted,
-        )
-        Spacer(Modifier.width(4.dp))
-        Switch(checked = book.isVisible, onCheckedChange = onVisible, enabled = displayEnabled)
     }
 }

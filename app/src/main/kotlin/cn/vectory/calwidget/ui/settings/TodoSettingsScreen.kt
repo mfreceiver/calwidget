@@ -40,7 +40,7 @@ fun TodoSettingsScreen(
     }
 
     SettingsScaffold(
-        title = "待办设置",
+        title = "待办",
         onBack = onBack,
         modifier = modifier,
         snackbarHostState = snackbarHostState,

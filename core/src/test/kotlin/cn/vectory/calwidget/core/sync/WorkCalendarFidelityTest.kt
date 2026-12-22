@@ -2333,9 +2333,15 @@ class WorkCalendarFidelityTest {
                     else -> null
                 }
             }
+            fake.clearLog()
             val round1 = sync()
             fake.beforeProcessing = null
             fake.omitEtagOnGet = false
+            val pairingRequests = fake.requestLog.filter { it.path == href && it.method in setOf("PUT", "GET", "PROPFIND") }
+            val propfindIndex = pairingRequests.indexOfFirst { it.method == "PROPFIND" }
+            assertTrue("必须读到配对 PROPFIND", propfindIndex >= 0)
+            val pairingSequence = pairingRequests.take(propfindIndex + 1).map { it.method }
+            assertEquals(listOf("PUT", "GET", "GET", "PROPFIND"), pairingSequence)
             assertEquals(1, pairingPropfind)
             assertEquals(round1.errors.toString(), emptyList<String>(), round1.errors)
             // Round 30 修复轮 3（任务书 §3.2）：1 次待办恰好就是那 1 次 PUT 成功，没有任何退避
@@ -3553,6 +3559,53 @@ class WorkCalendarFidelityTest {
             assertEquals("回读到的标签与被拒的相同：不以同一条件重推", 1, puts.size)
             assertTrue(puts.drop(1).all { it.getHeader("If-Match") != null && it.getHeader("If-Match") != "\"W/W/\"" })
         }
+    }
+
+    @Test
+    fun `源 DELETE 得 412 后重读遇 503 时保留源和目标且不再次删除`() = runBlocking {
+        val work = seedCalendar("work", "/user/work/", "工作")
+        val personal = seedCalendar("personal", "/user/personal/", "个人")
+        val uid = "delete-412-read-503"
+        val source = "/user/work/$uid.ics"
+        val target = "/user/personal/$uid.ics"
+        val ics = singleEventResource(uid, "DTSTART;TZID=Asia/Shanghai:20260620T090000", "DTEND;TZID=Asia/Shanghai:20260620T100000")
+        fake.putResource("/user/work/", "$uid.ics", ics)
+        assertEquals(1, sync().pulledInserted)
+        val event = events.listByCalendar(work.id).single { it.uid == uid }
+        events.move(event.id, personal.id)
+        fake.clearLog()
+        var deleteRejected = false
+        var failedRecheck = false
+        fake.beforeProcessing = { req ->
+            when {
+                req.method == "DELETE" && req.path == source && !deleteRejected -> {
+                    deleteRejected = true
+                    MockResponse().setResponseCode(412)
+                }
+                req.method == "GET" && req.path == source && deleteRejected && !failedRecheck -> {
+                    failedRecheck = true
+                    MockResponse().setResponseCode(503)
+                }
+                else -> null
+            }
+        }
+        val result = sync()
+        fake.beforeProcessing = null
+        assertTrue(deleteRejected)
+        assertTrue(failedRecheck)
+        val relevant = fake.requestLog.filter { it.path == source && it.method in setOf("GET", "DELETE") }
+        val deleteIndex = relevant.indexOfFirst { it.method == "DELETE" }
+        assertTrue(deleteIndex > 0)
+        assertEquals("GET", relevant[deleteIndex - 1].method)
+        assertEquals("GET", relevant[deleteIndex + 1].method)
+        assertEquals(1, relevant.count { it.method == "DELETE" })
+        assertNotNull(relevant[deleteIndex].getHeader("If-Match"))
+        assertEquals(ics, fake.resource("/user/work/", "$uid.ics")!!.ics)
+        assertNotNull(fake.resource("/user/personal/", "$uid.ics"))
+        assertEquals(OutboxOpKind.MOVE, outbox.get(event.id)!!.opKind)
+        assertNotEquals(SyncStatus.CLEAN, events.get(event.id)!!.syncStatus)
+        assertTrue(result.pushRetrying > 0 || result.pushErrors > 0 || result.pushConflicts > 0)
+        assertTrue(fake.requestLog.any { it.method == "PUT" && it.path == target })
     }
 
     @Test

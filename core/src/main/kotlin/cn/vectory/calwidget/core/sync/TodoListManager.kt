@@ -30,6 +30,8 @@ import cn.vectory.calwidget.core.storage.SqlDatabase
 import cn.vectory.calwidget.core.storage.TodoListContents
 import cn.vectory.calwidget.core.storage.TodoListOutbox
 import cn.vectory.calwidget.core.storage.TodoListRecurrences
+import cn.vectory.calwidget.core.storage.TodoListOperation
+import cn.vectory.calwidget.core.storage.TodoListOperationStore
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 
@@ -43,7 +45,7 @@ data class ListTarget(
     val readonly: Boolean,
 )
 
-enum class FrozenReview { CLEANED, PRESENT, ABSENT_UNCONFIRMED, UNAVAILABLE, DISABLED, OFFLINE, CHANGED }
+enum class FrozenReview { CLEANED, PRESENT, ABSENT_UNCONFIRMED, UNAVAILABLE, DISABLED, OFFLINE, CHANGED, EXTERNAL_ABSENT, RESTORED, DIFFERENT, BLOCKED, REMOVED }
 
 enum class ListFailure(val message: String) {
     INVALID_NAME("请输入 1 至 64 个有效字符"),
@@ -86,9 +88,15 @@ interface TodoListManager {
 
     suspend fun renameList(target: ListTarget, newName: String): ListResult
 
+    suspend fun dismissRename(target: ListTarget, expected: TodoListOperation): ListResult = ListResult.Failure(ListFailure.CHANGED)
+
     suspend fun deleteList(confirmed: ListTarget): ListResult
 
     suspend fun reviewFrozen(target: ListTarget): FrozenReview = FrozenReview.UNAVAILABLE
+
+    suspend fun removeExternalCopy(target: ListTarget, taskCount: Long): FrozenReview = FrozenReview.UNAVAILABLE
+
+    suspend fun detectExternalRemovalsLocked() {}
 
     suspend fun recoverPendingCreate(): ListResult?
 
@@ -148,6 +156,13 @@ class DefaultTodoListManager(
     private val isOnline: () -> Boolean = { true },
     private val clock: () -> Long = System::currentTimeMillis,
 ) : TodoListManager {
+
+    private val externalReview = ExternalListReview(coordinator, settings, accounts, calendars, credentials, probe, isOnline)
+    private val listOperations = TodoListOperationStore(db)
+
+    override suspend fun removeExternalCopy(target: ListTarget, taskCount: Long): FrozenReview = externalReview.remove(target, taskCount)
+
+    override suspend fun detectExternalRemovalsLocked() = externalReview.detectLocked()
 
     private class Session(val account: Account, val serverUrl: String) {
         val generation: Int get() = account.accountGeneration
@@ -247,11 +262,43 @@ class DefaultTodoListManager(
         )
     }
 
+
+    private fun createOp(session: Session, intent: PendingTodoListCreate) = TodoListOperation(
+        "create:" + intent.href, session.account.id, intent.accountGeneration.toLong(), intent.href,
+        intent.name, intent.name, "CREATE", intent.createdAtMs,
+    )
+
+    // 先登记 DataStore，再补齐 SQLite。任一写入失败都不允许发包。升级前的意图也从这里补记。
+    private fun journalCreate(session: Session, intent: PendingTodoListCreate): Boolean {
+        val expected = createOp(session, intent)
+        val existing = listOperations.pending(expected.accountId, expected.generation).filter { it.kind == "CREATE" }
+        return if (existing.isEmpty()) listOperations.insert(expected) else existing.singleOrNull() == expected
+    }
+
+    // 先退日志再清 DataStore，崩溃后仍有原路径可做只读恢复，避免复活已放弃的意图。
+    private suspend fun finishCreate(session: Session, intent: PendingTodoListCreate): Boolean {
+        listOperations.remove(createOp(session, intent))
+        return settings.compareAndSetPending(intent, null)
+    }
+
+    // 写请求发出后以同世代 SQLite 记录为准。只修复镜像，本次操作不得因此发包。
+    private suspend fun reconcileCreate(session: Session, pending: PendingTodoListCreate?): Boolean {
+        val records = listOperations.pending(session.account.id, session.generation.toLong()).filter { it.kind == "CREATE" }
+        if (records.isEmpty()) return true
+        val op = records.singleOrNull() ?: return false
+        val saved = PendingTodoListCreate(op.remoteUrl, op.desiredName, op.createdAtMs, session.generation)
+        if (!saved.intact(session.serverUrl) || op != createOp(session, saved)) return false
+        if (pending == saved) return true
+        settings.compareAndSetPending(pending, saved)
+        return false
+    }
+
     private suspend fun createLocked(name: String, retry: Boolean): ListResult {
         val session = session() ?: return ListResult.Failure(ListFailure.ACCOUNT)
         val current = settings.current()
         if (!current.todosServerSyncEnabled) return ListResult.Failure(ListFailure.DISABLED)
         var pending = current.pendingTodoListCreate
+        if (!reconcileCreate(session, pending)) return ListResult.NeedsReview()
         if (pending != null) {
             if (!pending.intact(session.serverUrl)) return voidDamaged(pending)
             if (pending.accountGeneration != session.generation) {
@@ -300,6 +347,7 @@ class DefaultTodoListManager(
             }
             intent = existing
         }
+        if (!journalCreate(session, intent)) return ListResult.NeedsReview()
         return sendCreate(session, home, intent)
     }
 
@@ -346,7 +394,7 @@ class DefaultTodoListManager(
         val target = classifyTarget(session, home, intent.href)
         if (rejection != null && target is TargetRead.Gone && absentFromHome(session, intent.href, home) == true) {
             // 服务器明确拒绝且双证缺席：本次创建确未发生，清掉意图让用户可重新发起
-            settings.compareAndSetPending(intent, null)
+            finishCreate(session, intent)
             return ListResult.Failure(rejection)
         }
         val settled = settleTarget(session, intent, target, home, Entry.AFTER_SEND, allowServerName) ?: ListResult.NeedsReview()
@@ -426,7 +474,7 @@ class DefaultTodoListManager(
             is Registration.Merged -> r.row
         }
         // 清空待决：失败时保留意图，下次只读恢复会发现同 remote_url 的集合并再清一次
-        settings.compareAndSetPending(intent, null)
+        finishCreate(session, intent)
         val serverName = evidence.displayname
         return if (serverName != null && serverName != intent.name) {
             ListResult.NeedsReview(calendarId = row.id, message = "清单已创建，服务器名称为「$serverName」，请核对清单")
@@ -564,8 +612,9 @@ class DefaultTodoListManager(
         }
         if (!now.todosServerSyncEnabled) return ListResult.Failure(ListFailure.DISABLED)
         if (now.pendingTodoListCreate != pending) return ListResult.Failure(ListFailure.CHANGED)
+        if (!reconcileCreate(session, pending)) return ListResult.NeedsReview()
         val cleared = try {
-            settings.compareAndSetPending(pending, null)
+            finishCreate(session, pending)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -623,43 +672,137 @@ class DefaultTodoListManager(
         ) {
             return ListResult.Failure(ListFailure.CHANGED)
         }
+        val operation = TodoListOperation(row.id, session.account.id, session.generation.toLong(), row.remoteUrl,
+            target.displayName, name, "RENAME", clock())
+        if (!listOperations.insert(operation)) return ListResult.NeedsReview(calendarId = row.id)
+        coordinator.notifyListReviewChanged()
         val response = when (val sent = send { client.proppatch(url, probe.proppatchBody(name), EtagNormalizer.strongToken(evidence.etag)) }) {
             is SendResult.Done -> sent.response
-            is SendResult.Lost -> return verifyRename(session, url, href, row, target.displayName, name)
+            is SendResult.Lost -> return verifyRename(session, url, href, row, operation)
         }
-        failureFor(response.code)?.let { return ListResult.Failure(it) }
+        // 未通过属性核验的 207 不能报告本次改名成功，也不能推断未执行。保留意图供下一次只读核对。
         if (response.code == 207 && !probe.displayNamePatched(response, href)) {
-            return ListResult.Failure(ListFailure.RENAMED)
+            return ListResult.NeedsReview(calendarId = row.id)
         }
-        return verifyRename(session, url, href, row, target.displayName, name)
+        // 5xx 无法排除已执行。仅明确拒绝可直接结算，其余统一回读。
+        if (response.code in 400..499) {
+            failureFor(response.code)?.let {
+                if (listOperations.remove(operation)) coordinator.notifyListReviewChanged()
+                return ListResult.Failure(it)
+            }
+        }
+        return verifyRename(session, url, href, row, operation)
     }
 
-    /** 回读复用身份校验（账户、规范 href、日历 ONLY、可写），确认 displayname 已由原名称变为 [name] 才更新本地（只更新 displayName）。 */
+    /** 回读复用身份校验（账户、规范 href、日历 ONLY、可写），确认 displayname 已由原名称变为期望名称 才更新本地（只更新 displayName）。 */
     private suspend fun verifyRename(
         session: Session,
         url: String,
         href: String,
         row: Calendar,
-        originalName: String,
-        name: String,
+        operation: TodoListOperation,
     ): ListResult {
         val evidence = (read(url) as? ReadResult.Found)?.evidence
             ?: return ListResult.NeedsReview(calendarId = row.id)
         if (!evidence.matchesTarget(session, href) || !evidence.isCalendar || evidence.scope != CollectionScope.ONLY) {
             return ListResult.Failure(ListFailure.CHANGED)
         }
-        if (evidence.displayname != name) return ListResult.Failure(ListFailure.RENAMED)
-        val updated = calendars.updateDiscoveredMeta(
-            id = row.id,
-            displayName = name,
-            remoteColor = row.remoteColor,
-            remoteReadonly = row.remoteReadonly,
-            declaredComponents = row.declaredComponents,
-            todoCompat = row.todoCompat,
-        )
-        if (updated == null) return ListResult.Failure(ListFailure.LOCAL)
+        if (evidence.readonly) return ListResult.NeedsReview(calendarId = row.id)
+        if (evidence.displayname != operation.desiredName) return ListResult.NeedsReview(calendarId = row.id)
+        val updated = db.transaction { tx ->
+            tx.exec("""UPDATE calendars SET display_name = ?, updated_at_ms = ?
+                WHERE id = ? AND account_id = ? AND remote_url = ? AND display_name = ?
+                AND remote_missing = 0 AND remote_readonly = 0
+                AND EXISTS (SELECT 1 FROM accounts WHERE id = ? AND account_generation = ?)""",
+                operation.desiredName, clock(), row.id, operation.accountId, operation.remoteUrl, operation.displayName,
+                operation.accountId, operation.generation)
+            tx.changes() == 1L
+        }
+        // A crash after the local update but before removing the intent is also safe to settle.
+        if (!updated) {
+            val live = calendars.get(row.id)
+            if (accounts.get()?.accountGeneration?.toLong() != operation.generation ||
+                live == null || live.accountId != operation.accountId || live.remoteUrl != operation.remoteUrl ||
+                live.displayName != operation.desiredName || live.remoteMissing || live.remoteReadonly
+            ) return ListResult.Failure(ListFailure.CHANGED)
+        }
+        if (listOperations.remove(operation)) coordinator.notifyListReviewChanged()
         coordinator.postListChange(row.id, false)
         return ListResult.Success(row.id)
+    }
+
+    override suspend fun dismissRename(target: ListTarget, expected: TodoListOperation): ListResult {
+        var result: ListResult = ListResult.Failure(ListFailure.LOCAL)
+        coordinator.runExclusive { result = dismissRenameLocked(target, expected) }
+        return result
+    }
+
+    private suspend fun dismissRenameLocked(target: ListTarget, expected: TodoListOperation): ListResult {
+        val session = session() ?: return ListResult.Failure(ListFailure.ACCOUNT)
+        if (session.account.id != target.accountId || session.generation != target.accountGeneration ||
+            expected.accountId != session.account.id || expected.generation != session.generation.toLong()
+        ) return ListResult.Failure(ListFailure.ACCOUNT)
+        if (expected.kind != "RENAME" || expected.calendarId != target.calendarId || expected.remoteUrl != target.href ||
+            expected !in listOperations.pending(session.account.id, session.generation.toLong())
+        ) return ListResult.Failure(ListFailure.CHANGED)
+        if (!settings.current().todosServerSyncEnabled) return ListResult.Failure(ListFailure.DISABLED)
+        val row = boundRow(session, target) ?: return ListResult.Failure(ListFailure.CHANGED)
+        if (!TodoListPolicy.isIndependent(row.declaredComponents)) return ListResult.Failure(ListFailure.CHANGED)
+        if (!isOnline()) return ListResult.Failure(ListFailure.OFFLINE)
+        val home = when (val h = verifyHome(session)) {
+            is HomeResult.Found -> h.home
+            is HomeResult.Failed -> return ListResult.Failure(h.reason)
+        }
+        val href = hrefOf(session, expected.remoteUrl) ?: return ListResult.Failure(ListFailure.CHANGED)
+        if (!isDirectChild(session, home, href)) return ListResult.Failure(ListFailure.CHANGED)
+        val url = collectionUrl(home, href) ?: return ListResult.Failure(ListFailure.CHANGED)
+        when (val found = read(url)) {
+            is ReadResult.Found -> {
+                val evidence = found.evidence
+                if (!evidence.matchesTarget(session, href) || !evidence.isCalendar || evidence.scope != CollectionScope.ONLY ||
+                    evidence.displayname.isNullOrBlank()
+                ) return ListResult.NeedsReview(calendarId = row.id)
+                if (evidence.displayname == expected.desiredName) return verifyRename(session, url, href, row, expected)
+            }
+            is ReadResult.Http -> if (found.code != 404 || absentFromHome(session, href, home) != true) {
+                return ListResult.NeedsReview(calendarId = row.id)
+            }
+            ReadResult.Unknown -> return ListResult.NeedsReview(calendarId = row.id)
+        }
+        if (session() == null || accounts.get()?.accountGeneration != target.accountGeneration || boundRow(session, target) != row) {
+            return ListResult.Failure(ListFailure.CHANGED)
+        }
+        if (!listOperations.remove(expected)) return ListResult.Failure(ListFailure.CHANGED)
+        coordinator.notifyListReviewChanged()
+        return ListResult.Success(row.id)
+    }
+
+    private suspend fun recoverRenames(session: Session): ListResult? {
+        val operations = listOperations.pending(session.account.id, session.generation.toLong()).filter { it.kind == "RENAME" }
+        if (operations.isEmpty() || !isOnline()) return null
+        val home = when (val h = verifyHome(session)) {
+            is HomeResult.Found -> h.home
+            is HomeResult.Failed -> return ListResult.Failure(h.reason)
+        }
+        var result: ListResult? = null
+        for (operation in operations) {
+            val row = calendars.get(operation.calendarId)
+            if (row == null || row.accountId != session.account.id || row.remoteUrl != operation.remoteUrl ||
+                row.remoteMissing || row.remoteReadonly || !TodoListPolicy.isIndependent(row.declaredComponents) ||
+                (row.displayName != operation.displayName && row.displayName != operation.desiredName)
+            ) {
+                result = ListResult.Failure(ListFailure.CHANGED)
+                continue
+            }
+            val href = hrefOf(session, operation.remoteUrl)
+            val url = href?.takeIf { isDirectChild(session, home, it) }?.let { collectionUrl(home, it) }
+            if (href == null || url == null) {
+                result = ListResult.Failure(ListFailure.CHANGED)
+                continue
+            }
+            result = verifyRename(session, url, href, row, operation)
+        }
+        return result
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -673,6 +816,7 @@ class DefaultTodoListManager(
     }
 
     private suspend fun reviewFrozenLocked(target: ListTarget): FrozenReview {
+        if (calendars.isExternallyMissing(target.calendarId)) return externalReview.reviewLocked(target)
         val session = session() ?: return FrozenReview.CHANGED
         if (session.account.id != target.accountId || session.generation != target.accountGeneration) return FrozenReview.CHANGED
         val row = calendars.get(target.calendarId) ?: return FrozenReview.CHANGED
@@ -875,13 +1019,16 @@ class DefaultTodoListManager(
         val session = session() ?: return if (current.pendingTodoListCreate == null) null else ListResult.Failure(ListFailure.ACCOUNT)
         // 删除恢复不覆盖待决创建的结果。没有创建意图时，可向调用方报告本地存储故障。
         val cleanupFailure = if (current.todosServerSyncEnabled) recoverDeletes(session) else null
-        val pending = current.pendingTodoListCreate ?: return cleanupFailure
+        val renameRecovery = if (current.todosServerSyncEnabled) recoverRenames(session) else null
+        if (!reconcileCreate(session, current.pendingTodoListCreate)) return ListResult.NeedsReview()
+        val pending = current.pendingTodoListCreate ?: return renameRecovery ?: cleanupFailure
         if (!pending.intact(session.serverUrl)) return voidDamaged(pending)
         if (pending.accountGeneration != session.generation) {
             settings.compareAndSetPending(pending, null)
             return ListResult.Failure(ListFailure.ACCOUNT)
         }
         if (!current.todosServerSyncEnabled) return ListResult.Failure(ListFailure.DISABLED)
+        if (!journalCreate(session, pending)) return ListResult.NeedsReview()
         if (!isOnline()) return null
         val home = when (val h = verifyHome(session)) {
             is HomeResult.Found -> h.home
@@ -893,7 +1040,7 @@ class DefaultTodoListManager(
         if (local != null && local.accountId == session.account.id && TodoListPolicy.isIndependent(local.declaredComponents) &&
             !local.remoteMissing && !local.remoteReadonly && local.displayName == pending.name && local.updatedAtMs >= pending.createdAtMs
         ) {
-            settings.compareAndSetPending(pending, null)
+            finishCreate(session, pending)
             coordinator.postListChange(local.id, false)
             return ListResult.Success(local.id)
         }

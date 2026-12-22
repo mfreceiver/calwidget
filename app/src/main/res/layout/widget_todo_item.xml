@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 专用待办挂件单行（空心圆圈标识 + 层级提示 + 单行标题 + 截止角标/日期胶囊，无直接勾选框） -->
+<!-- 专用待办挂件单行（方形复选框标识 + 层级提示 + 单行标题 + 截止角标/日期胶囊，点击整行查看） -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/todo_row"
     android:layout_width="match_parent"
@@ -9,8 +9,8 @@
 
     <ImageView
         android:id="@+id/todo_row_marker"
-        android:layout_width="10dp"
-        android:layout_height="10dp"
+        android:layout_width="12dp"
+        android:layout_height="12dp"
         android:contentDescription="@null"
         android:scaleType="fitCenter" />
 

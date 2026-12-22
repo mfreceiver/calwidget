@@ -32,6 +32,7 @@ fun TodoListsScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     var createDialog by rememberSaveable { mutableStateOf(false) }
     var dialogName by rememberSaveable { mutableStateOf("") }
+    var reviewRename by remember { mutableStateOf<TodoListRow?>(null) }
     var renameTarget by remember { mutableStateOf<ListTarget?>(null) }
     var paletteFor by rememberSaveable { mutableStateOf<String?>(null) }
     var observedGeneration by rememberSaveable { mutableStateOf<Int?>(null) }
@@ -51,6 +52,7 @@ fun TodoListsScreen(
             createDialog = false
             dialogName = ""
             renameTarget = null
+            reviewRename = null
             paletteFor = null
             observedGeneration = generation
         }
@@ -93,6 +95,7 @@ fun TodoListsScreen(
                 }
             },
             onPickColor = { paletteFor = it },
+            onReviewRename = { reviewRename = it },
         )
     }
 
@@ -118,7 +121,7 @@ fun TodoListsScreen(
     renameTarget?.let { target ->
         val stillValid = state.settings.todosServerSyncEnabled && state.rows.any {
             it.calendar.id == target.calendarId &&
-                it.target == target &&
+                it.target == target && it.pendingRename == null &&
                 !it.calendar.remoteMissing &&
                 !it.calendar.isReadonly &&
                 it.calendar.declaredComponents == cn.vectory.calwidget.core.model.Calendar.DeclaredComponents.VTODO_ONLY
@@ -129,6 +132,7 @@ fun TodoListsScreen(
         TodoListNameDialog(
             name = dialogName,
             creating = false,
+            originalName = target.displayName,
             duplicate = duplicate && dialogName.isNotBlank(),
             busy = state.busy || status.writing,
             onChange = { dialogName = it },
@@ -139,6 +143,32 @@ fun TodoListsScreen(
                 renameTarget = null
             },
             onDismiss = { renameTarget = null },
+        )
+    }
+    reviewRename?.let { row ->
+        val current = state.rows.any { it.target == row.target && it.pendingRename == row.pendingRename }
+        TodoListConfirmation(
+            title = "核对『${row.target.displayName}』的改名结果？",
+            text = "将重新读取服务器名称。若仍未改为『${row.pendingRename?.desiredName}』，将放弃本机的改名记录。服务器可能稍后才完成改名。",
+            busy = state.busy || status.writing || status.loading,
+            onConfirm = {
+                if (current) viewModel.dismissRename(row)
+                reviewRename = null
+            },
+            onDismiss = { reviewRename = null },
+            confirmLabel = "核对并结束",
+            dismissLabel = "继续等待",
+        )
+    }
+    state.confirmingRemoval?.let { row ->
+        TodoListConfirmation(
+            title = "移除『${row.target.displayName}』的本地副本？",
+            text = "服务器上已找不到此清单。移除后，本机的 ${row.taskCount} 项任务将永久删除。不会修改服务器或其他设备。",
+            busy = state.busy || status.writing || status.loading,
+            onConfirm = viewModel::confirmRemoval,
+            onDismiss = viewModel::cancelRemoval,
+            confirmLabel = "移除本地副本",
+            dismissLabel = "保留副本",
         )
     }
     state.confirmingDelete?.let { target ->

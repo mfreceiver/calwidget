@@ -2,19 +2,14 @@ package cn.vectory.calwidget.widget
 
 import android.content.Context
 import android.content.Intent
-import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.Paint
 import android.graphics.Typeface
 import android.text.SpannableString
 import android.text.Spanned
 import android.text.style.StyleSpan
 import android.util.Log
-import android.util.LruCache
 import android.view.View
 import android.widget.RemoteViews
 import android.widget.RemoteViewsService
-import androidx.core.graphics.createBitmap
 import cn.vectory.calwidget.R
 import cn.vectory.calwidget.core.domain.WidgetFusionItem
 import cn.vectory.calwidget.core.domain.WidgetTodoSection
@@ -27,7 +22,7 @@ import java.util.Collections
  *
  * 严格约束：`getViewTypeCount()` 返回 **2**，精确对应 `getViewAt()` 可能返回的两个布局：
  * - 类型 0：`R.layout.widget_fusion_header`（分组头，可带逾期总数角标）
- * - 类型 1：`R.layout.widget_fusion_item`（兼容日程实心圆点、待办空心圆圈与加载/越界空白占位行）
+ * - 类型 1：`R.layout.widget_fusion_item`（兼容日程实心圆点、待办方框标识与加载/越界空白占位行）
  */
 class FusionListService : RemoteViewsService() {
     override fun onGetViewFactory(intent: Intent): RemoteViewsFactory =
@@ -45,7 +40,7 @@ private class FusionListFactory(
     private val context: Context,
 ) : RemoteViewsService.RemoteViewsFactory {
     private val rowIds = StableRowIds()
-    private val markers = LruCache<MarkerKey, Bitmap>(48)
+    private val markers = WidgetMarkers(context)
 
     @Volatile
     private var snapshot: List<FusionSnapshotItem> = emptyList()
@@ -73,7 +68,7 @@ private class FusionListFactory(
     override fun onDestroy() {
         snapshot = emptyList()
         rowIds.clear()
-        markers.evictAll()
+        markers.clear()
     }
 
     override fun getCount(): Int = snapshot.size
@@ -108,10 +103,11 @@ private class FusionListFactory(
         RemoteViews(context.packageName, R.layout.widget_fusion_item).apply {
             setViewPadding(R.id.fusion_row, 0, 0, 0, 0)
             setViewVisibility(R.id.fusion_row_marker, View.VISIBLE)
-            setImageViewBitmap(R.id.fusion_row_marker, markerBitmap(event.dotArgb, emphasized = false, hollow = false))
+            setImageViewBitmap(R.id.fusion_row_marker, markers.bitmap(event.dotArgb, todo = false))
             setTextViewText(R.id.fusion_row_depth_hint, "")
             setViewVisibility(R.id.fusion_row_depth_hint, View.GONE)
             setTextViewText(R.id.fusion_row_title, event.title.boldIf(event.ongoing))
+            setContentDescription(R.id.fusion_row, "日程：${event.title} ${event.timeText}")
 
             setTextViewText(R.id.fusion_row_time, if (event.ongoing) "" else event.timeText)
             setViewVisibility(R.id.fusion_row_time, if (event.ongoing) View.GONE else View.VISIBLE)
@@ -139,13 +135,14 @@ private class FusionListFactory(
         return RemoteViews(context.packageName, R.layout.widget_fusion_item).apply {
             setViewPadding(R.id.fusion_row, startPadding, 0, 0, 0)
             setViewVisibility(R.id.fusion_row_marker, View.VISIBLE)
-            setImageViewBitmap(R.id.fusion_row_marker, markerBitmap(row.calendarColorArgb, highPriority, hollow = true))
+            setImageViewBitmap(R.id.fusion_row_marker, markers.bitmap(row.calendarColorArgb, todo = true, emphasized = highPriority))
 
             val depthHint = row.depthHint
             setTextViewText(R.id.fusion_row_depth_hint, depthHint.orEmpty())
             setViewVisibility(R.id.fusion_row_depth_hint, if (depthHint.isNullOrBlank()) View.GONE else View.VISIBLE)
 
             setTextViewText(R.id.fusion_row_title, row.title)
+            setContentDescription(R.id.fusion_row, "待办：${row.title} ${row.compactDueLabel}")
 
             setTextViewText(R.id.fusion_row_time, if (!isOverdue) dueLabel.orEmpty() else "")
             setViewVisibility(R.id.fusion_row_time, if (!isOverdue && dueLabel != null) View.VISIBLE else View.GONE)
@@ -166,6 +163,7 @@ private class FusionListFactory(
     private fun renderBlankItem(): RemoteViews =
         RemoteViews(context.packageName, R.layout.widget_fusion_item).apply {
             setViewPadding(R.id.fusion_row, 0, 0, 0, 0)
+            setContentDescription(R.id.fusion_row, null)
             setViewVisibility(R.id.fusion_row_marker, View.GONE)
             setTextViewText(R.id.fusion_row_depth_hint, "")
             setViewVisibility(R.id.fusion_row_depth_hint, View.GONE)
@@ -177,35 +175,6 @@ private class FusionListFactory(
             setTextViewText(R.id.fusion_row_time_overdue, "")
             setViewVisibility(R.id.fusion_row_time_overdue, View.GONE)
         }
-
-    @Synchronized
-    private fun markerBitmap(argb: Long, emphasized: Boolean, hollow: Boolean): Bitmap {
-        val density = context.resources.displayMetrics.density
-        val px = (10f * density).toInt().coerceAtLeast(10)
-        val key = MarkerKey(px, argb, emphasized, hollow)
-        markers.get(key)?.let { return it }
-        val bitmap = createBitmap(px, px, Bitmap.Config.ARGB_8888)
-        val center = px / 2f
-        val canvas = Canvas(bitmap)
-        if (hollow) {
-            val strokeWidth = (if (emphasized) 2.2f else 1.5f) * density
-            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = argb.toInt()
-                style = Paint.Style.STROKE
-                this.strokeWidth = strokeWidth
-            }
-            canvas.drawCircle(center, center, (px - strokeWidth) / 2f, paint)
-        } else {
-            val radius = (3.5f * density).coerceAtMost(px / 2f)
-            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = argb.toInt()
-                style = Paint.Style.FILL
-            }
-            canvas.drawCircle(center, center, radius, paint)
-        }
-        markers.put(key, bitmap)
-        return bitmap
-    }
 
     private fun String.boldIf(bold: Boolean): CharSequence =
         if (!bold) this else SpannableString(this).apply {

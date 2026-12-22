@@ -88,6 +88,11 @@ class TodoListsViewModelTest {
         val abandons = mutableListOf<Pair<String, PendingTodoListCreate>>()
         var abandonGate: CompletableDeferred<Unit>? = null
         var review: suspend (ListTarget) -> FrozenReview = { FrozenReview.UNAVAILABLE }
+        val removals = mutableListOf<ListTarget>()
+        override suspend fun removeExternalCopy(target: ListTarget, taskCount: Long): FrozenReview {
+            removals += target
+            return FrozenReview.BLOCKED
+        }
         val reviews = mutableListOf<ListTarget>()
         override suspend fun reviewFrozen(target: ListTarget): FrozenReview {
             reviews += target
@@ -217,6 +222,46 @@ class TodoListsViewModelTest {
         settings.update { it.copy(contactsServerSyncEnabled = true, contactsSystemSyncEnabled = true) }
         assertTrue(home.ui.first { it.systemContacts }.contactSummary.startsWith("已开启同步到系统通讯录"))
         observer.cancel()
+    }
+
+    @Test fun `设置首页打开时未决改名出现和消除会刷新摘要`() = runTest(dispatcher.scheduler) {
+        accounts.upsert(account())
+        calendars.upsert(calendar("a"))
+        val home = SettingsHomeViewModel(credentials, settings, coordinator, dispatcher, db, calendars)
+        val observer = backgroundScope.launch(dispatcher) { home.ui.collect() }
+        home.ui.first { it.hasAccount }
+        val store = cn.vectory.calwidget.core.storage.TodoListOperationStore(db)
+        val op = cn.vectory.calwidget.core.storage.TodoListOperation("a", Account.SINGLE_ACCOUNT_ID, 1,
+            calendar("a").remoteUrl, "旧名称", "新名称", "RENAME", 1)
+        assertTrue(store.insert(op))
+        coordinator.notifyListReviewChanged()
+        assertEquals("1 个改名待核对", home.ui.first { it.pendingRenames == 1 }.todoSummary)
+        assertTrue(store.remove(op))
+        coordinator.notifyListReviewChanged()
+        assertFalse(home.ui.first { it.pendingRenames == 0 }.needsReview)
+        observer.cancel()
+    }
+
+    @Test fun `只有复核缺席后明确确认才移除副本且不能重复提交`() = runTest(dispatcher.scheduler) {
+        accounts.upsert(account())
+        calendars.upsert(calendar("a"))
+        calendars.markRemoteMissing("a", true)
+        settings.update { it.copy(todosServerSyncEnabled = true) }
+        manager.review = { FrozenReview.EXTERNAL_ABSENT }
+        createVm()
+        val target = vm.state.value.rows.single().target
+        vm.reviewFrozen(target)
+        assertEquals(target, vm.state.value.confirmingRemoval?.target)
+        vm.cancelRemoval()
+        vm.confirmRemoval()
+        assertTrue(manager.removals.isEmpty())
+        vm.reviewFrozen(target)
+        vm.confirmRemoval()
+        vm.confirmRemoval()
+        assertEquals(listOf(target), manager.removals)
+        assertTrue(manager.deletes.isEmpty())
+        assertNull(vm.state.value.confirmingRemoval)
+        assertTrue(vm.state.value.message!!.contains("已保留副本"))
     }
 
     @Test fun `冻结清单核对禁止重复并保留失败状态`() = runTest(dispatcher.scheduler) {
@@ -376,7 +421,7 @@ class TodoListsViewModelTest {
         val targetB = vm.state.value.rows.first { it.calendar.id == "b" }.target
 
         vm.requestDelete(targetA)
-        assertEquals(ListFailure.PROTECTED.message, vm.state.value.message)
+        assertEquals("请先更换默认清单", vm.state.value.message)
         assertNull(vm.state.value.confirmingDelete)
         vm.consumeMessage()
 
@@ -391,7 +436,7 @@ class TodoListsViewModelTest {
         vm.refresh()
         vm.state.first { it.rows.size == 1 }
         vm.requestDelete(targetA)
-        assertEquals(ListFailure.PROTECTED.message, vm.state.value.message)
+        assertEquals("请先更换默认清单", vm.state.value.message)
         assertNull(vm.state.value.confirmingDelete)
         vm.consumeMessage()
 
@@ -411,14 +456,15 @@ class TodoListsViewModelTest {
         vm.state.first { it.rows.size == 2 }
         val targetLastIndependent = vm.state.value.rows.first { it.calendar.id == "b" }.target
         vm.requestDelete(targetLastIndependent)
-        assertEquals(ListFailure.PROTECTED.message, vm.state.value.message)
+        assertEquals("需保留一个可用的独立清单", vm.state.value.message)
         assertNull(vm.state.value.confirmingDelete)
     }
 
     @Test fun `隐藏冻结只读未初始化均禁止删除`() = runTest(dispatcher.scheduler) {
         accounts.upsert(account())
         calendars.upsert(calendar("keep"))
-        calendars.upsert(calendar("frozen", missing = true))
+        calendars.upsert(calendar("frozen"))
+        calendars.markRemoteMissing("frozen", true)
         calendars.upsert(calendar("hidden", visible = false))
         calendars.upsert(calendar("ro", readonly = true))
         calendars.upsert(calendar("remote-ro", remoteReadonly = true))
@@ -426,10 +472,14 @@ class TodoListsViewModelTest {
         settings.update { it.copy(todosServerSyncEnabled = true) }
         createVm()
 
-        for (id in listOf("frozen", "hidden", "ro", "remote-ro", "new")) {
+        val reasons = mapOf(
+            "frozen" to "请先核对清单", "hidden" to "请先显示此清单",
+            "ro" to "请先关闭本地只读", "remote-ro" to "服务器只读", "new" to "请等待首次同步完成",
+        )
+        for ((id, reason) in reasons) {
             val target = vm.state.value.rows.first { it.calendar.id == id }.target
             vm.requestDelete(target)
-            assertEquals(id, ListFailure.PROTECTED.message, vm.state.value.message)
+            assertEquals(id, reason, vm.state.value.message)
             assertNull(id, vm.state.value.confirmingDelete)
             vm.consumeMessage()
         }

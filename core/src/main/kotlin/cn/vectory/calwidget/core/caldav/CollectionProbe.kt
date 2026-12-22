@@ -74,6 +74,8 @@ data class MemberSummary(
     val memberCount: Int,
     val taskCount: Int?,
     val self: CollectionEvidence? = null,
+    /** 全部成员均为有强 ETag 的待办资源时提供，键为保留文件路径的同源 href。 */
+    val inventory: Map<String, String>? = null,
 )
 
 /**
@@ -135,7 +137,7 @@ internal const val COLLECTION_PROPS_PROPFIND =
     """<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:resourcetype/><d:displayname/><c:supported-calendar-component-set/><d:current-user-privilege-set/><d:getetag/><d:supported-report-set/></d:prop></d:propfind>"""
 
 private const val MEMBER_LISTING_PROPFIND =
-    """<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:cs="http://calendarserver.org/ns/"><d:prop><d:resourcetype/><d:displayname/><d:current-user-privilege-set/><d:getcontenttype/><cs:content-class/><c:supported-calendar-component-set/></d:prop></d:propfind>"""
+    """<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:cs="http://calendarserver.org/ns/"><d:prop><d:resourcetype/><d:displayname/><d:current-user-privilege-set/><d:getcontenttype/><d:getetag/><cs:content-class/><c:supported-calendar-component-set/></d:prop></d:propfind>"""
 
 /** 集合路径段：RFC 3986 unreserved / sub-delims 子集，且不得以点开头（拒绝 `.`、`..`）。 */
 private val SLUG_PATTERN = Regex("[A-Za-z0-9_-][A-Za-z0-9._~-]*")
@@ -327,17 +329,29 @@ class DefaultCollectionProbe(private val client: CalendarCollectionClient) : Col
         val todoOnly = parseComponentEvidenceStrict(strict.self).toCollectionScope() == CollectionScope.ONLY
         var tasks = 0
         var unknown = false
-        for ((element, _) in strict.members) {
+        val inventory = mutableMapOf<String, String>()
+        for ((element, path) in strict.members) {
             if (element.verifiedProp(DavXml.NS_DAV, "resourcetype")?.hasStrictDescendant(DavXml.NS_DAV, "collection") == true) continue
             val contentType = element.verifiedProp(DavXml.NS_DAV, "getcontenttype")?.text()
             val contentClass = element.verifiedProp(DavXml.NS_CALENDAR_SERVER, "content-class")?.text()
             when (isTaskResource(contentType, contentClass, todoOnly)) {
-                true -> tasks++
+                true -> {
+                    tasks++
+                    val type = element.verifiedProp(DavXml.NS_DAV, "resourcetype")
+                    val etag = element.verifiedProp(DavXml.NS_DAV, "getetag")?.text()?.trim()
+                    if (type != null && type.directChildCount() == 0 && !element.href.endsWith('/') &&
+                        etag != null && etag.matches(Regex("\"[^\"\\s]+\""))) {
+                        inventory[path.trimEnd('/')] = etag.removeSurrounding("\"")
+                    }
+                }
                 null -> unknown = true
                 else -> Unit
             }
         }
-        MemberSummary(memberCount = strict.members.size, taskCount = if (unknown) null else tasks, self = evidenceOf(strict.self, selfHref))
+        MemberSummary(
+            strict.members.size, if (unknown) null else tasks, evidenceOf(strict.self, selfHref),
+            inventory.takeIf { todoOnly && it.size == strict.members.size },
+        )
     }
 
     // ---- 内部 ----

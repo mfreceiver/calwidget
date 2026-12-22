@@ -19,6 +19,24 @@
         android:textColor="@color/widget_text_primary"
         android:textSize="14sp" />
 
+    <TextView
+        android:id="@+id/widget_overdue_badge"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginEnd="6dp"
+        android:background="@drawable/widget_capsule_today"
+        android:fontFamily="sans-serif-medium"
+        android:fontFeatureSettings="tnum"
+        android:includeFontPadding="false"
+        android:maxLines="1"
+        android:paddingStart="6dp"
+        android:paddingTop="1dp"
+        android:paddingEnd="6dp"
+        android:paddingBottom="1dp"
+        android:textColor="@color/widget_conflict"
+        android:textSize="10sp"
+        android:visibility="gone" />
+
     <ImageView
         android:id="@+id/widget_conflict"
         android:layout_width="8dp"
@@ -31,16 +49,14 @@
     <FrameLayout
         android:id="@+id/widget_add"
         android:layout_width="26dp"
-        android:layout_height="@dimen/widget_header_height">
+        android:layout_height="@dimen/widget_header_height"
+        android:contentDescription="@string/widget_add_description">
 
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
+        <ImageView
+            android:layout_width="18dp"
+            android:layout_height="18dp"
             android:layout_gravity="center"
-            android:includeFontPadding="false"
-            android:text="@string/widget_add"
-            android:textColor="@color/widget_accent"
-            android:textSize="24sp"
-            android:textStyle="bold" />
+            android:contentDescription="@null"
+            android:src="@drawable/widget_add_icon" />
     </FrameLayout>
 </LinearLayout>

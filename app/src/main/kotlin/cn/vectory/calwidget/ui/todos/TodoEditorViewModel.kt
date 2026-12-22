@@ -860,11 +860,13 @@ class TodoEditorViewModel @Inject constructor(
 
             when (outcome) {
                 SaveResult.Success -> {
-                    viewModelScope.launch {
+                    // 先交给应用级分发器，再允许编辑页退出。上传由分发器异步调度。
+                    try {
                         mutationDispatcher.notifyChanged()
+                    } finally {
+                        _state.update { it.copy(saving = false, saved = true) }
+                        persist()
                     }
-                    _state.update { it.copy(saving = false, saved = true) }
-                    persist()
                 }
                 is SaveResult.Failed -> {
                     _state.update { it.copy(saving = false, error = outcome.message) }

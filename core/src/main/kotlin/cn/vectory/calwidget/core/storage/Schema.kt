@@ -16,7 +16,7 @@ class Migration(val from: Int, val to: Int, val apply: (SqlTx) -> Unit)
  * 生产端 `AndroidSqlDatabase` 与测试端 `JdbcSqlDatabase` 共用同一份 DDL 与迁移链，禁止在 app 模块另写 SQL 建表。
  */
 object Schema {
-    const val VERSION = 9
+    const val VERSION = 10
 
     /** v1 全部 DDL（docs/DESIGN.md §4.1 逐字拷贝；执行时按 `;` 拆成单条语句，因为 SQLite 的 exec 一次只跑一条）。 */
     val V1_DDL: String = """
@@ -246,6 +246,12 @@ object Schema {
                 remote_url TEXT NOT NULL, display_name TEXT NOT NULL,
                 phase TEXT NOT NULL CHECK(phase IN ('VERIFY', 'CLEANUP'))
             )""")
+        },
+        Migration(9, 10) { tx ->
+            tx.exec("ALTER TABLE todo_list_ops ADD COLUMN kind TEXT NOT NULL DEFAULT 'DELETE' CHECK(kind IN ('CREATE', 'RENAME', 'DELETE'))")
+            tx.exec("ALTER TABLE todo_list_ops ADD COLUMN desired_name TEXT")
+            tx.exec("ALTER TABLE todo_list_ops ADD COLUMN created_at_ms INTEGER NOT NULL DEFAULT 0")
+            tx.exec("ALTER TABLE calendars ADD COLUMN external_missing INTEGER NOT NULL DEFAULT 0")
         },
     )
 

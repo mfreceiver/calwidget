@@ -7,8 +7,11 @@ import cn.vectory.calwidget.core.model.AppSettings
 import cn.vectory.calwidget.core.model.Calendar
 import cn.vectory.calwidget.core.model.TodoListPolicy
 import cn.vectory.calwidget.core.storage.AddressBookRepository
+import cn.vectory.calwidget.core.storage.AccountRepository
 import cn.vectory.calwidget.core.storage.CalendarRepository
 import cn.vectory.calwidget.core.storage.SqlDatabase
+import cn.vectory.calwidget.core.storage.TodoListOperation
+import cn.vectory.calwidget.core.storage.TodoListOperationStore
 import cn.vectory.calwidget.core.sync.SyncCoordinator
 import cn.vectory.calwidget.data.credential.CredentialStore
 import cn.vectory.calwidget.data.settings.SettingsRepository
@@ -34,6 +37,7 @@ data class SettingsHomeUiState(
     val contactsEnabled: Boolean = false,
     val systemContacts: Boolean = false,
     val pendingCreate: Boolean = false,
+    val pendingRenames: Int = 0,
     val lastSyncAtMs: Long? = null,
     val syncHadProblems: Boolean = false,
 ) {
@@ -44,12 +48,13 @@ data class SettingsHomeUiState(
             lastSyncAtMs != null -> "已同步"
             else -> "已配置"
         }
-    val needsReview: Boolean get() = hasAccount && (frozenLists > 0 || pendingCreate)
+    val needsReview: Boolean get() = hasAccount && (frozenLists > 0 || pendingCreate || pendingRenames > 0)
     val todoSummary: String
         get() = when {
             !hasAccount -> "清单管理、默认值与提醒"
             needsReview -> listOfNotNull(
                 "新建结果待核对".takeIf { pendingCreate },
+                "${pendingRenames} 个改名待核对".takeIf { pendingRenames > 0 },
                 "${frozenLists} 个清单暂停写入".takeIf { frozenLists > 0 },
             ).joinToString(" · ")
             !todosEnabled -> "同步已关闭 · 清单管理与新建默认值"
@@ -73,18 +78,30 @@ internal fun categorySummary(
     rows: List<Calendar>,
     visibleBooks: Int,
     totalBooks: Int,
+    pendingRenames: Int = 0,
 ): SettingsHomeUiState = SettingsHomeUiState(
     hasAccount = hasAccount,
     calendarCount = rows.count(::showInCalendarManagement),
     availableLists = TodoListPolicy.candidates(settings, Account.SINGLE_ACCOUNT_ID, rows).size,
     frozenLists = rows.count { it.remoteMissing },
     pendingCreate = settings.pendingTodoListCreate != null,
+    pendingRenames = pendingRenames,
     todosEnabled = settings.todosServerSyncEnabled,
     contactsEnabled = settings.contactsServerSyncEnabled,
     systemContacts = settings.effectiveContactsSystemSyncEnabled,
     visibleBooks = visibleBooks,
     totalBooks = totalBooks,
 )
+
+internal fun countPendingRenames(account: Account?, rows: List<Calendar>, operations: List<TodoListOperation>): Int {
+    if (account == null) return 0
+    val eligible = rows.filter { it.accountId == account.id && !it.remoteMissing && TodoListPolicy.isIndependent(it.declaredComponents) }
+        .associateBy { it.id }
+    return operations.count { op ->
+        op.kind == "RENAME" && op.accountId == account.id && op.generation == account.accountGeneration.toLong() &&
+            eligible[op.calendarId]?.remoteUrl == op.remoteUrl
+    }
+}
 
 @HiltViewModel
 class SettingsHomeViewModel @Inject constructor(
@@ -97,6 +114,8 @@ class SettingsHomeViewModel @Inject constructor(
 ) : ViewModel() {
 
     private val books = AddressBookRepository(db)
+    private val accounts = AccountRepository(db)
+    private val operations = TodoListOperationStore(db)
 
     // 设置页可见时读取最新摘要。回到页面、偏好改变或同步完成都会重新查询本地集合。
     val ui: StateFlow<SettingsHomeUiState> = combine(
@@ -106,9 +125,12 @@ class SettingsHomeViewModel @Inject constructor(
         coordinator.listRevision,
     ) { settings, diagnostics, _, _ ->
         val addressBooks = books.list()
+        val rows = calendarRepository.list()
+        val account = accounts.get()
+        val pending = account?.let { operations.pending(it.id, it.accountGeneration.toLong()) }.orEmpty()
         categorySummary(
-            credentialStore.get() != null, settings, calendarRepository.list(),
-            addressBooks.count { it.isVisible }, addressBooks.size,
+            credentialStore.get() != null, settings, rows,
+            addressBooks.count { it.isVisible }, addressBooks.size, countPendingRenames(account, rows, pending),
         ).copy(lastSyncAtMs = diagnostics.successMs, syncHadProblems = diagnostics.hasProblems)
     }.flowOn(ioDispatcher).stateIn(viewModelScope, SharingStarted.WhileSubscribed(), SettingsHomeUiState())
 }

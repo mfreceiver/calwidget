@@ -32,6 +32,24 @@ class TodoListReviewComposeTest {
         return TodoListRow(calendar, ListTarget(calendar.accountId, 1, id, calendar.remoteUrl, id, false), 0)
     }
 
+    @Test fun renameNeedsNewNameAndSupportsKeyboardSubmit() {
+        val name = androidx.compose.runtime.mutableStateOf("工作")
+        var submitted = 0
+        compose.setContent {
+            CalWidgetTheme(darkTheme = false) {
+                TodoListNameDialog(name.value, false, false, false, { name.value = it }, { submitted++ }, {}, "工作")
+            }
+        }
+        val input = compose.onNodeWithTag("todo-list-name-input")
+        compose.onNodeWithTag("todo-list-name-confirm").assertIsNotEnabled()
+        input.performImeAction()
+        compose.runOnIdle { assertEquals(0, submitted) }
+        input.performTextReplacement("差旅")
+        compose.onNodeWithTag("todo-list-name-confirm").assertIsEnabled()
+        input.performImeAction()
+        compose.runOnIdle { assertEquals(1, submitted) }
+    }
+
     @Test fun frozenReviewIsSeparateFromWriteActionsAndAppearance() {
         val paused = row("paused", true)
         val normal = row("normal", false)
@@ -79,5 +97,8 @@ class TodoListReviewComposeTest {
         compose.onNodeWithTag("todo-list-visible-normal").performScrollTo().assertIsEnabled()
         compose.onNodeWithContentDescription("收起设置 normal").performScrollTo().performClick()
         compose.onNodeWithTag("todo-list-visible-normal").assertDoesNotExist()
+        compose.onNodeWithTag("todo-list-more-normal").performScrollTo().performClick()
+        compose.onNodeWithTag("todo-list-delete-normal").assertIsNotEnabled()
+        compose.onNodeWithText("请等待首次同步完成").assertIsDisplayed()
     }
 }

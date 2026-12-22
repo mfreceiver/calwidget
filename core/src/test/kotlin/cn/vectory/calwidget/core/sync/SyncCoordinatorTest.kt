@@ -18,6 +18,19 @@ class SyncCoordinatorTest {
     private val credentials = CalDavCredentials("https://example.invalid/", "test", "test")
 
     @Test
+    fun reviewSignalChangesRevisionWithoutRunningListEffects() = runTest {
+        val engine = object : SyncEngine {
+            override suspend fun sync(credentials: CalDavCredentials, forceFullPull: Boolean) = SyncReport()
+        }
+        val coordinator = SyncCoordinator(engine, backgroundScope)
+        var effects = 0
+        coordinator.listEffects = TodoListEffects { _, _ -> effects++ }
+        coordinator.runExclusive { coordinator.notifyListReviewChanged() }
+        assertEquals(1L, coordinator.listRevision.value)
+        assertEquals(0, effects)
+    }
+
+    @Test
     fun pendingResetAndFullPullAreMergedAndWaitersGetTheirOwnRound() = runTest {
         val started = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()

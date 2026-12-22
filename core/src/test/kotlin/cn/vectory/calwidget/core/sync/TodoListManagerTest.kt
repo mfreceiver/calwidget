@@ -272,6 +272,16 @@ class TodoListManagerTest {
         val href = pending!!.href
         assertEquals("/calendars/", href.substring(0, "/calendars/".length))
         val firstHref = href
+        fun journal() = h.db.query("SELECT remote_url FROM todo_list_ops WHERE kind = 'CREATE'") { it.string(0) }
+        assertEquals(listOf(href), journal())
+        settings.value = settings.value.copy(pendingTodoListCreate = null)
+        assertTrue(manager.createList("另一份") is ListResult.NeedsReview)
+        assertEquals(pending, settings.value.pendingTodoListCreate)
+        settings.value = settings.value.copy(pendingTodoListCreate = pending.copy(name = ""))
+        assertTrue(manager.recoverPendingCreate() is ListResult.NeedsReview)
+        assertEquals(pending, settings.value.pendingTodoListCreate)
+        assertEquals(ListResult.Failure(ListFailure.RETRY_CREATE), manager.recoverPendingCreate())
+        assertEquals(listOf(href), journal())
 
         // 名称不同：不发包
         val renamed = manager.createList("其他", retry = true)
@@ -292,6 +302,7 @@ class TodoListManagerTest {
         assertEquals(listOf("MKCALENDAR", "MKCALENDAR"), writes_all.map { it.method })
         assertEquals(firstHref, writes_all[0].path)
         assertEquals(writes_all[0].path, writes_all[1].path)
+        assertTrue(journal().isEmpty())
         assertNull("重试成功后应清掉意图", settings.value.pendingTodoListCreate)
     }
 
@@ -337,6 +348,97 @@ class TodoListManagerTest {
     }
 
     // ---- 改名 ----
+
+    @Test
+    fun `改名返回 202 且回读旧名时持久保留意图`() = verifyUnknownRename(202)
+
+    @Test fun `改名返回截断的 207 时不能直接清除意图`() = verifyUnknownRename(207)
+
+    @Test fun `改名返回 507 时不能直接清除意图`() = verifyUnknownRename(507)
+
+    @Test fun `207 属性拒绝不能因其他客户端已改名就报告本次成功`() = runTest {
+        var sent = false
+        router.on("PROPPATCH", "/calendars/todo-a/") {
+            sent = true
+            mockXml(body = davMultistatus(davResponse("/calendars/todo-a/", "<d:displayname/>")
+                .replace("200 OK", "403 Forbidden")))
+        }
+        router.on("PROPFIND", "/calendars/todo-a/", depth = 0) {
+            mockXml(body = davMultistatus(evidence("/calendars/todo-a/", if (sent) "新名称" else "工作")))
+        }
+        assertTrue(manager.renameList(target(), "新名称") is ListResult.NeedsReview)
+        assertEquals("工作", h.calendars.get("L1")!!.displayName)
+        assertTrue(manager.recoverPendingCreate() is ListResult.Success)
+        assertEquals(1, writes(recordedRequests()).size)
+    }
+
+    private fun verifyUnknownRename(code: Int) = runTest {
+        router.on("PROPPATCH", "/calendars/todo-a/") { MockResponse().setResponseCode(code).setBody("<multistatus>") }
+        router.on("PROPFIND", "/calendars/todo-a/", depth = 0) {
+            mockXml(body = davMultistatus(evidence("/calendars/todo-a/", "工作")))
+        }
+        assertTrue(manager.renameList(target(), "新名称") is ListResult.NeedsReview)
+        val store = cn.vectory.calwidget.core.storage.TodoListOperationStore(h.db)
+        assertEquals("新名称", store.pending(SINGLE_ACCOUNT_ID, 1).single().desiredName)
+        assertTrue(manager.recoverPendingCreate() is ListResult.NeedsReview)
+        assertEquals(1, writes(recordedRequests()).size)
+    }
+
+    @Test
+    fun `恢复改名只读核对远端并结算本地意图`() = runTest {
+        val store = cn.vectory.calwidget.core.storage.TodoListOperationStore(h.db)
+        val op = cn.vectory.calwidget.core.storage.TodoListOperation("L1", SINGLE_ACCOUNT_ID, 1, listA, "工作", "新名称", "RENAME", h.now)
+        assertTrue(store.insert(op))
+        router.on("PROPFIND", "/calendars/todo-a/", depth = 0) {
+            mockXml(body = davMultistatus(evidence("/calendars/todo-a/", "新名称")))
+        }
+
+        assertEquals(ListResult.Success("L1"), manager.recoverPendingCreate())
+        assertEquals("新名称", h.calendars.get("L1")!!.displayName)
+        assertTrue(store.pending(SINGLE_ACCOUNT_ID, 1).isEmpty())
+        assertTrue(writes(recordedRequests()).isEmpty())
+    }
+
+    @Test
+    fun `恢复改名时本地旧名称变化则保留意图且不覆盖`() = runTest {
+        val store = cn.vectory.calwidget.core.storage.TodoListOperationStore(h.db)
+        val op = cn.vectory.calwidget.core.storage.TodoListOperation("L1", SINGLE_ACCOUNT_ID, 1, listA, "旧名称", "新名称", "RENAME", h.now)
+        assertTrue(store.insert(op))
+        assertEquals(ListResult.Failure(ListFailure.CHANGED), manager.recoverPendingCreate())
+        assertEquals("工作", h.calendars.get("L1")!!.displayName)
+        assertEquals(listOf(op), store.pending(SINGLE_ACCOUNT_ID, 1))
+        assertTrue(writes(recordedRequests()).isEmpty())
+    }
+
+    @Test
+    fun `恢复改名发现远端仍为旧名称时保留意图直到用户放弃`() = runTest {
+        val store = cn.vectory.calwidget.core.storage.TodoListOperationStore(h.db)
+        val op = cn.vectory.calwidget.core.storage.TodoListOperation("L1", SINGLE_ACCOUNT_ID, 1, listA, "工作", "新名称", "RENAME", h.now)
+        assertTrue(store.insert(op))
+        router.on("PROPFIND", "/calendars/todo-a/", depth = 0) {
+            mockXml(body = davMultistatus(evidence("/calendars/todo-a/", "工作")))
+        }
+        assertTrue(manager.recoverPendingCreate() is ListResult.NeedsReview)
+        assertEquals("工作", h.calendars.get("L1")!!.displayName)
+        assertEquals(listOf(op), store.pending(SINGLE_ACCOUNT_ID, 1))
+        assertEquals(ListResult.Success("L1"), manager.dismissRename(target(), op))
+        assertTrue(store.pending(SINGLE_ACCOUNT_ID, 1).isEmpty())
+        assertTrue(writes(recordedRequests()).isEmpty())
+    }
+
+    @Test
+    fun `放弃改名允许重新发现的第三名称且不覆盖本地`() = runTest {
+        val store = cn.vectory.calwidget.core.storage.TodoListOperationStore(h.db)
+        val op = cn.vectory.calwidget.core.storage.TodoListOperation("L1", SINGLE_ACCOUNT_ID, 1, listA, "旧名称", "新名称", "RENAME", h.now)
+        assertTrue(store.insert(op))
+        router.on("PROPFIND", "/calendars/todo-a/", depth = 0) {
+            mockXml(body = davMultistatus(evidence("/calendars/todo-a/", "第三名称")))
+        }
+        assertEquals(ListResult.Success("L1"), manager.dismissRename(target(), op))
+        assertEquals("工作", h.calendars.get("L1")!!.displayName)
+        assertTrue(store.pending(SINGLE_ACCOUNT_ID, 1).isEmpty())
+        assertTrue(writes(recordedRequests()).isEmpty())
+    }
 
     @Test
     fun `改名：PROPPATCH 带 If-Match，回读一致后只更新 displayName`() = runTest {
@@ -896,11 +998,17 @@ class TodoListManagerTest {
         }
         assertEquals(ListResult.Failure(ListFailure.CREATE_OCCUPIED), manager.createList("原名"))
         assertNotNull(settings.value.pendingTodoListCreate)
-        settings.value = settings.value.copy(pendingTodoListCreate = null)
+        settings.value.pendingTodoListCreate!!.let { pending ->
+            homeChildren = { davCollection(pending.href, "服务器名称") }
+            assertEquals(ListResult.CreateAbandoned, manager.abandonPendingCreate(SINGLE_ACCOUNT_ID, pending))
+        }
         code = 412
         assertEquals(ListResult.Failure(ListFailure.CREATE_OCCUPIED), manager.createList("原名"))
         assertNotNull(settings.value.pendingTodoListCreate)
-        settings.value = settings.value.copy(pendingTodoListCreate = null)
+        settings.value.pendingTodoListCreate!!.let { pending ->
+            homeChildren = { davCollection(pending.href, "服务器名称") }
+            assertEquals(ListResult.CreateAbandoned, manager.abandonPendingCreate(SINGLE_ACCOUNT_ID, pending))
+        }
         code = 201
         val created = manager.createList("原名") as ListResult.NeedsReview
         val calendarId = requireNotNull(created.calendarId)

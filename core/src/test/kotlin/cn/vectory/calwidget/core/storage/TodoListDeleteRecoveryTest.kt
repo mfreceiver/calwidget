@@ -71,12 +71,15 @@ class TodoListDeleteRecoveryTest {
         openInMemorySchema().use { db ->
             db.transaction { tx ->
                 tx.exec("INSERT INTO accounts (id, server_url, username, created_at_ms, updated_at_ms, account_generation) VALUES ('default', 'https://example.test/', 'u', 1, 1, 1)")
-                tx.exec("INSERT INTO todo_list_ops VALUES ('a', 'default', 1, '/a/', 'A', 'CLEANUP')")
-                tx.exec("INSERT INTO todo_list_ops VALUES ('b', 'default', 1, '/b/', 'B', 'VERIFY')")
+                tx.exec("INSERT INTO todo_list_ops(calendar_id, account_id, generation, remote_url, display_name, phase) VALUES ('a', 'default', 1, '/a/', 'A', 'CLEANUP')")
+                tx.exec("INSERT INTO todo_list_ops(calendar_id, account_id, generation, remote_url, display_name, phase) VALUES ('b', 'default', 1, '/b/', 'B', 'VERIFY')")
             }
+            val ops = TodoListOperationStore(db)
+            assertTrue(ops.insert(TodoListOperation("c", "default", 1, "/c/", "C", "New", "RENAME", 1)))
+            assertTrue(ops.insert(TodoListOperation("create:/d/", "default", 1, "/d/", "D", "D", "CREATE", 1)))
             assertEquals(2, AccountRepository(db).incrementAccountGeneration(contactsMirrorOnly = true))
             val rows = db.query("SELECT calendar_id, generation FROM todo_list_ops ORDER BY calendar_id") { it.string(0) to it.long(1) }
-            assertEquals(listOf("a" to 2L, "b" to 1L), rows)
+            assertEquals(listOf("a" to 2L, "b" to 1L, "c" to 2L, "create:/d/" to 2L), rows)
             assertEquals(3, AccountRepository(db).incrementAccountGeneration())
             assertTrue(CalendarRepository(db).pendingDeletes("default", 3).isEmpty())
         }

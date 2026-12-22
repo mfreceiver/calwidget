@@ -18,68 +18,7 @@
         android:paddingEnd="@dimen/widget_padding_horizontal"
         android:paddingBottom="@dimen/widget_padding_vertical">
 
-        <LinearLayout
-            android:id="@+id/widget_fusion_header"
-            android:layout_width="match_parent"
-            android:layout_height="@dimen/widget_header_height"
-            android:gravity="center_vertical"
-            android:orientation="horizontal">
-
-            <TextView
-                android:id="@+id/widget_fusion_title"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:ellipsize="end"
-                android:fontFamily="sans-serif-medium"
-                android:maxLines="1"
-                android:text="@string/fusion_widget_title"
-                android:textColor="@color/widget_text_primary"
-                android:textSize="14sp" />
-
-            <TextView
-                android:id="@+id/widget_fusion_overdue_badge"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginEnd="6dp"
-                android:background="@drawable/widget_capsule_today"
-                android:fontFamily="sans-serif-medium"
-                android:fontFeatureSettings="tnum"
-                android:includeFontPadding="false"
-                android:maxLines="1"
-                android:paddingStart="6dp"
-                android:paddingTop="1dp"
-                android:paddingEnd="6dp"
-                android:paddingBottom="1dp"
-                android:textColor="@color/widget_conflict"
-                android:textSize="10sp"
-                android:visibility="gone" />
-
-            <ImageView
-                android:id="@+id/widget_fusion_conflict"
-                android:layout_width="8dp"
-                android:layout_height="8dp"
-                android:layout_marginEnd="6dp"
-                android:contentDescription="@null"
-                android:src="@drawable/widget_conflict_dot"
-                android:visibility="gone" />
-
-            <FrameLayout
-                android:id="@+id/widget_fusion_add"
-                android:layout_width="26dp"
-                android:layout_height="@dimen/widget_header_height">
-
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_gravity="center"
-                    android:includeFontPadding="false"
-                    android:text="@string/widget_add"
-                    android:textColor="@color/widget_accent"
-                    android:textSize="24sp"
-                    android:textStyle="bold" />
-            </FrameLayout>
-        </LinearLayout>
+        <include layout="@layout/widget_agenda_header" />
 
         <ListView
             android:id="@+id/fusion_list"

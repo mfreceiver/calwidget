@@ -5,6 +5,7 @@ import cn.vectory.calwidget.core.model.AppSettings
 import cn.vectory.calwidget.core.model.Calendar
 import cn.vectory.calwidget.core.model.PendingTodoListCreate
 import cn.vectory.calwidget.core.model.TodoCompat
+import cn.vectory.calwidget.core.storage.TodoListOperation
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -36,5 +37,20 @@ class CategorySummaryTest {
         assertEquals("新建结果待核对 · 1 个清单暂停写入", state.todoSummary)
         assertFalse(state.copy(hasAccount = false).needsReview)
         assertEquals(0, state.availableLists)
+    }
+
+    @Test fun pendingRenamesOnlyCountCurrentAccountAndManageableIndependentLists() {
+        val account = Account(Account.SINGLE_ACCOUNT_ID, "https://example.test/", "u", null, null, null, 1, 1, 2)
+        val operation = TodoListOperation(list.id, account.id, 2, list.remoteUrl, "private", "secret", "RENAME", 1)
+        val rows = listOf(list, list.copy(id = "mixed", declaredComponents = Calendar.DeclaredComponents.BOTH), list.copy(id = "frozen", remoteMissing = true))
+        val ops = listOf(operation, operation.copy(calendarId = "mixed"), operation.copy(calendarId = "frozen"),
+            operation.copy(generation = 1), operation.copy(accountId = "other"), operation.copy(remoteUrl = "/different/"))
+        assertEquals(1, countPendingRenames(account, rows, ops))
+        assertEquals(0, countPendingRenames(null, rows, ops))
+        val state = categorySummary(true, AppSettings(), rows, 0, 0, pendingRenames = 1)
+        assertTrue(state.needsReview)
+        assertEquals("1 个改名待核对 · 1 个清单暂停写入", state.todoSummary)
+        assertFalse(state.todoSummary.contains("private"))
+        assertFalse(state.todoSummary.contains("secret"))
     }
 }

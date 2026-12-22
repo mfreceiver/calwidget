@@ -81,11 +81,12 @@ internal object TodoWidgetRenderer {
 
         return RemoteViews(ctx.packageName, R.layout.widget_todo_frame).apply {
             setViewPadding(R.id.widget_content, horizontal, vertical, horizontal, vertical)
-            setTextViewText(R.id.widget_todo_overdue_badge, if (overdue > 0) "逾期 $overdue" else "")
-            setViewVisibility(R.id.widget_todo_overdue_badge, if (overdue > 0) View.VISIBLE else View.GONE)
-            setViewVisibility(R.id.widget_todo_conflict, if (loaded.hasConflicts) View.VISIBLE else View.GONE)
-            setOnClickPendingIntent(R.id.widget_todo_header, headerPending)
-            setOnClickPendingIntent(R.id.widget_todo_add, addPending)
+            setTextViewText(R.id.widget_title, ctx.getString(R.string.todo_widget_title))
+            setTextViewText(R.id.widget_overdue_badge, if (overdue > 0) "逾期 $overdue" else "")
+            setViewVisibility(R.id.widget_overdue_badge, if (overdue > 0) View.VISIBLE else View.GONE)
+            setViewVisibility(R.id.widget_conflict, if (loaded.hasConflicts) View.VISIBLE else View.GONE)
+            setOnClickPendingIntent(R.id.widget_header, headerPending)
+            setOnClickPendingIntent(R.id.widget_add, addPending)
             setOnClickPendingIntent(R.id.widget_todo_message, emptyPending)
             setEmptyView(R.id.todo_list, R.id.widget_todo_message)
             setRemoteAdapter(R.id.todo_list, serviceIntent)

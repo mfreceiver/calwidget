@@ -26,7 +26,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -96,9 +95,6 @@ fun CalendarManagementScreen(
     val discoverySummary = (state.outcome as? DiscoveryOutcome.Success)?.let { success ->
         state.addedCount?.let { "已发现 ${success.result.calendars.size} 个日历，新增 $it 个" }
     } ?: (state.outcome as? DiscoveryOutcome.Connected)?.let { DiscoveryMessages.CONNECTED_NO_LISTS }
-    val hasDiscoveryCard = state.isRediscovering || failureText != null || discoverySummary != null
-    val hasNoAccountCard = state.loaded && !state.hasAccount
-    val hasEmptyCard = state.loaded && state.hasAccount && state.calendars.isEmpty()
     LaunchedEffect(focusCalendarId, state.loaded, state.calendars, focusConsumed) {
         val target = focusCalendarId
         if (target.isNullOrBlank() || focusConsumed || !state.loaded) return@LaunchedEffect
@@ -146,24 +142,24 @@ fun CalendarManagementScreen(
         }
         if (state.loaded && !state.hasAccount) {
             SettingsCardGroup(contentPadding = PaddingValues(vertical = 8.dp)) {
-                SettingsHint("尚未配置账户，请先添加 CalDAV 账户并测试连接。")
+                SettingsHint("请先添加账户并测试连接。")
                 SettingsButtonRow { Button(onClick = onOpenAccount) { Text("前往账户设置") } }
             }
         }
-        SettingsCardGroup(contentPadding = PaddingValues(vertical = 8.dp)) {
-            SettingsHint("颜色、显隐和只读也会影响日程。")
-            SettingsHint("兼容集合的待办开关与共享外观请在「管理待办清单」中调整；颜色、显隐和只读也会同时影响待办。")
-            SettingsButtonRow {
-                OutlinedButton(onClick = onOpenTodoLists) { Text("管理待办清单") }
+        if (state.calendars.any { it.sharedWithTodos }) {
+            SettingsCardGroup {
+                SettingsListItem("清单管理", supporting = "选择哪些日历也用于待办", onClick = onOpenTodoLists)
             }
         }
         if (state.loaded && state.hasAccount && state.calendars.isEmpty()) {
             SettingsCardGroup(contentPadding = PaddingValues(vertical = 8.dp)) {
-                SettingsHint("尚未发现集合，点击右上角刷新按钮重新发现。")
+                SettingsHint("还没有日历，点右上角刷新试试。")
             }
         }
-        Column(Modifier.fillMaxWidth()) {
-            state.calendars.forEach { item ->
+        if (state.calendars.isNotEmpty()) SettingsCardGroup {
+            state.calendars.forEachIndexed { index, item ->
+                if (index > 0) SettingsDivider()
+                var expanded by rememberSaveable(item.id, focusCalendarId) { mutableStateOf(focusCalendarId == item.id) }
                 val frozen = item.remoteMissing
                 val rowEnabled = !frozen
                 val highlighted = highlightId == item.id
@@ -179,67 +175,44 @@ fun CalendarManagementScreen(
                         .testTag("calendar-row-${item.id}"),
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        val swatch = calendarColor(CalendarColor.effectiveHex(item.localColor, item.remoteColor))
-                        IconButton(
-                            onClick = { paletteFor = item.id },
-                            enabled = rowEnabled,
-                            modifier = Modifier
-                                .testTag("calendar-color-${item.id}")
-                                .semantics {
-                                    contentDescription = "选择颜色 ${item.displayName}"
-                                    selected = item.localColor != null
-                                },
-                        ) {
-                            ColorDot(swatch)
-                        }
-                        Spacer(Modifier.width(4.dp))
+                        ColorDot(calendarColor(CalendarColor.effectiveHex(item.localColor, item.remoteColor)))
+                        Spacer(Modifier.width(8.dp))
                         Column(Modifier.weight(1f)) {
                             Text(item.displayName, style = MaterialTheme.typography.bodyLarge)
                             val notes = buildList {
-                                item.remoteName?.let { add("远端：$it") }
-                                if (item.sharedWithTodos) add("同时用于待办")
+                                if (item.sharedWithTodos) add("日程与待办共用")
                                 if (frozen) add("待核对")
-                                if (item.remoteReadonly) add("远端只读")
+                                if (!item.isVisible) add("已隐藏")
+                                if (item.remoteReadonly) add("服务器只读") else if (item.isLocalReadonly) add("本地只读")
+                                item.remoteName?.let { add("服务器名称 $it") }
                             }
-                            if (notes.isNotEmpty()) {
-                                Text(
-                                    notes.joinToString(" · "),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
+                            if (notes.isNotEmpty()) Text(notes.joinToString(" · "),
+                                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
-                    SwitchRow(
-                        title = "显示",
-                        checked = item.isVisible,
-                        onCheckedChange = { viewModel.setVisible(item.id, it) },
-                        enabled = rowEnabled,
-                        modifier = Modifier
-                            .testTag("calendar-visible-${item.id}")
-                            .semantics { contentDescription = "显示 ${item.displayName}" },
-                    )
-                    SwitchRow(
-                        title = "本地只读",
-                        checked = item.isLocalReadonly,
-                        onCheckedChange = { viewModel.setLocalReadonly(item.id, it) },
-                        enabled = rowEnabled && !item.remoteReadonly,
-                        subtitle = if (item.remoteReadonly) "远端只读，无法在本地解除" else null,
-                        modifier = Modifier
-                            .testTag("calendar-readonly-${item.id}")
-                            .semantics { contentDescription = "本地只读 ${item.displayName}" },
-                    )
-                    if (item.sharedWithTodos) {
-                        SettingsHint("颜色、显隐和只读也会影响待办", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    TextButton(onClick = { expanded = !expanded }, enabled = rowEnabled,
+                        modifier = Modifier.semantics {
+                            contentDescription = "${if (expanded) "收起" else "展开"}设置 ${item.displayName}"
+                        }) {
+                        Text(if (expanded) "收起设置" else "显示、只读与颜色")
+                    }
+                    if (expanded && rowEnabled) {
+                        if (item.sharedWithTodos) SettingsHint("以下设置也会影响待办。")
+                        ListAppearance(
+                            "calendar", item.id, item.displayName, item.isVisible,
+                            item.isLocalReadonly, item.remoteReadonly, item.localColor != null,
+                            onVisible = { viewModel.setVisible(item.id, it) },
+                            onReadonly = { viewModel.setLocalReadonly(item.id, it) },
+                            onColor = { paletteFor = item.id },
+                        )
                     }
                 }
-                SettingsDivider()
             }
         }
     }
 
     val paletteCalendar = state.calendars.firstOrNull { it.id == paletteFor }
-    if (paletteCalendar != null) {
+    if (paletteCalendar != null && !paletteCalendar.remoteMissing) {
         ColorPaletteDialog(
             current = CalendarColor.effectiveHex(paletteCalendar.localColor, paletteCalendar.remoteColor),
             hasLocalOverride = paletteCalendar.localColor != null,
