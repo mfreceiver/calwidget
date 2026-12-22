@@ -109,6 +109,7 @@ fun FullEditorScreen(
 ) {
     val vm: FullEditorViewModel = hiltViewModel()
     val state by vm.state.collectAsStateWithLifecycle()
+    val exit = cn.vectory.calwidget.ui.editor.editorExit(vm.isDirty(state), state.saving || state.deleting, onCancelled)
     val saved by vm.saved.collectAsStateWithLifecycle()
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
@@ -170,7 +171,7 @@ fun FullEditorScreen(
         topBar = {
             TopAppBar(
                 title = { Text(if (state.isNew) "新建日程" else "编辑日程") },
-                navigationIcon = { IconButton(onClick = onCancelled) { Icon(Icons.Outlined.Close, contentDescription = "关闭") } },
+                navigationIcon = { IconButton(onClick = exit) { Icon(Icons.Outlined.Close, contentDescription = "关闭") } },
                 actions = {
                     if (state.canDelete) {
                         IconButton(onClick = { vm.showDelete(true) }, enabled = !state.saving && !state.deleting) {

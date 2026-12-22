@@ -123,6 +123,9 @@ class ContactEditorViewModel @Inject constructor(
     private var existingRecord: ContactRecord? = null
     private var nextLocalRowId = 2000L
 
+    private var baseline: ContactEditorDraft? = null
+    internal fun isDirty(state: ContactEditorUiState) = baseline != null && baseline != state.draft
+
     fun load(contactId: String?) {
         val normalizedId = contactId?.takeIf { it.isNotBlank() && it != NEW_CONTACT_ID }
         val key = normalizedId ?: NEW_CONTACT_ID
@@ -155,6 +158,7 @@ class ContactEditorViewModel @Inject constructor(
                     )
                 }
             } else {
+                baseline = draft
                 val maxId = (draft.phones + draft.emails).maxOfOrNull { it.id } ?: 2000L
                 nextLocalRowId = maxOf(nextLocalRowId, maxId + 1L)
                 _ui.update {

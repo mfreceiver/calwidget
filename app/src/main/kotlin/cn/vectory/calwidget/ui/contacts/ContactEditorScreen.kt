@@ -68,6 +68,7 @@ fun ContactEditorScreen(
     val viewModel: ContactEditorViewModel = hiltViewModel()
     val ui by viewModel.ui.collectAsStateWithLifecycle()
 
+    val exit = cn.vectory.calwidget.ui.editor.editorExit(viewModel.isDirty(ui), ui.isSaving, onCancelled)
     LaunchedEffect(contactId) {
         viewModel.load(contactId)
     }
@@ -83,7 +84,7 @@ fun ContactEditorScreen(
             TopAppBar(
                 title = { Text(if (ui.isNew) "新建联系人" else "编辑联系人") },
                 navigationIcon = {
-                    IconButton(onClick = onCancelled) {
+                    IconButton(onClick = exit) {
                         Icon(Icons.Outlined.Close, contentDescription = "取消")
                     }
                 },

@@ -444,6 +444,23 @@ class TodoReminderDeliveryTest {
         assertEquals(now, scheduled.single().first)
         assertEquals(next.firedKey, scheduled.single().second?.firedKey)
 
+        scheduled.clear()
+        rescheduleUnifiedChainHead(
+            now, emptyEventRead, next = null, hasTodoCandidates = false, readFailed = true,
+            retryDelivery = false, failed = null,
+            scheduleHead = { at, appt -> scheduled += at to appt },
+            cancelHead = { error("待办读取失败不得取消链头") },
+        )
+        assertEquals(now.plusSeconds(60), scheduled.single().first)
+        assertEquals(null, scheduled.single().second)
+        scheduled.clear()
+        rescheduleUnifiedChainHead(
+            now, emptyEventRead, UnifiedAlarmAppointment(next.identity, next.triggerAt) to next.triggerAt,
+            hasTodoCandidates = true, readFailed = true, retryDelivery = false, failed = null,
+            scheduleHead = { at, appt -> scheduled += at to appt }, cancelHead = { error("不能取消更早的提醒") },
+        )
+        assertEquals(now, scheduled.single().first)
+
         // 检查旧事件路径在未安装待办时依旧返回 false/安全退出
         assertFalse(ReminderPlanner.planTodos(now, emptyList(), { true }, { false }, emitSnoozes = true).isNotEmpty())
     }

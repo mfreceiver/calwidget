@@ -55,7 +55,7 @@ internal fun widgetTodoTitle(summary: String, description: String?): String =
 @InstallIn(SingletonComponent::class)
 internal interface WidgetSuiteEntryPoint {
     fun accounts(): AccountRepository
-    fun db(): SqlDatabase
+    fun todos(): TodoRepository
     fun calendars(): CalendarRepository
     fun credentialStore(): CredentialStore
     fun events(): EventRepository
@@ -123,12 +123,26 @@ internal object WidgetTodoLoader {
     private fun entryPoint(context: Context): WidgetSuiteEntryPoint =
         EntryPointAccessors.fromApplication(context.applicationContext, WidgetSuiteEntryPoint::class.java)
 
-    suspend fun loadTodo(context: Context): TodoSuiteLoaded? = withContext(Dispatchers.IO) {
+    /** 生命周期仅为一次受互斥锁保护的刷新，不跨刷新复用账户或集合快照。 */
+    class Round(val now: Instant = Instant.now(), val zone: ZoneId = ZoneId.systemDefault()) {
+        private var tasks: Pair<List<WidgetTodoInput>, Boolean>? = null
+        private var agenda: cn.vectory.calwidget.core.storage.AgendaRead? = null
+
+        fun todos(load: () -> Pair<List<WidgetTodoInput>, Boolean>) = tasks ?: load().also { tasks = it }
+
+        fun events(series: SeriesRepository): cn.vectory.calwidget.core.storage.AgendaRead {
+            val today = now.atZone(zone).toLocalDate()
+            val window = QueryWindow.forDates(DateRange(today, today.plusDays(WidgetAgendaProjector.WINDOW_DAYS)), zone)
+            return agenda ?: series.queryDisplay(window, zone, OCCURRENCE_READ_BUDGET).also { agenda = it }
+        }
+    }
+
+    suspend fun loadTodo(context: Context, round: Round = Round()): TodoSuiteLoaded? = withContext(Dispatchers.IO) {
         val ctx = context.applicationContext
         val deps = entryPoint(ctx)
         val noAccount = readNoAccount(deps.credentialStore()) ?: return@withContext null
-        val now = Instant.now()
-        val zone = ZoneId.systemDefault()
+        val now = round.now
+        val zone = round.zone
         val openMain = openMainIntent(ctx)
         if (noAccount) {
             pruneVisibleTodoCaches("", emptySet())
@@ -144,7 +158,7 @@ internal object WidgetTodoLoader {
             )
         }
         try {
-            val (todoInputs, hasTodoConflicts) = loadVisibleTodoInputs(deps)
+            val (todoInputs, hasTodoConflicts) = round.todos { loadVisibleTodoInputs(deps) }
             val projection = WidgetTodoProjector.project(todoInputs, now, zone)
             TodoRowCache.publish(projection)
             val hasEventConflicts = readHasEventConflicts(deps.events())
@@ -187,12 +201,12 @@ internal object WidgetTodoLoader {
         }
     }
 
-    suspend fun loadFusion(context: Context): FusionSuiteLoaded? = withContext(Dispatchers.IO) {
+    suspend fun loadFusion(context: Context, round: Round = Round()): FusionSuiteLoaded? = withContext(Dispatchers.IO) {
         val ctx = context.applicationContext
         val deps = entryPoint(ctx)
         val noAccount = readNoAccount(deps.credentialStore()) ?: return@withContext null
-        val now = Instant.now()
-        val zone = ZoneId.systemDefault()
+        val now = round.now
+        val zone = round.zone
         val openMain = openMainIntent(ctx)
         if (noAccount) {
             pruneVisibleTodoCaches("", emptySet())
@@ -209,8 +223,8 @@ internal object WidgetTodoLoader {
             )
         }
         try {
-            val (todoInputs, hasTodoConflicts) = loadVisibleTodoInputs(deps)
-            val (eventInputs, completeness, earliestRawTimedEnd) = loadVisibleEventInputs(deps.series(), now, zone)
+            val (todoInputs, hasTodoConflicts) = round.todos { loadVisibleTodoInputs(deps) }
+            val (eventInputs, completeness, earliestRawTimedEnd) = loadVisibleEventInputs(deps.series(), now, zone, round)
             val rawProjection = WidgetFusionProjector.project(eventInputs, todoInputs, now, zone)
             val nextEventEnd = listOfNotNull(rawProjection.nextTimedEventEnd, earliestRawTimedEnd).minOrNull()
             val projection = rawProjection.copy(nextTimedEventEnd = nextEventEnd)
@@ -294,7 +308,7 @@ internal object WidgetTodoLoader {
             pruneVisibleTodoCaches("", emptySet())
             return emptyList<WidgetTodoInput>() to false
         }
-        val todoRepo = TodoRepository(deps.db())
+        val todoRepo = deps.todos()
         val allCalendars = deps.calendars().list()
         val visibleTodoCalendars = visibleTodoCalendars(account.id, allCalendars)
         pruneVisibleTodoCaches(account.id, visibleTodoCalendars.mapTo(HashSet()) { it.id })
@@ -363,10 +377,10 @@ internal object WidgetTodoLoader {
         series: SeriesRepository,
         now: Instant,
         zone: ZoneId,
+        round: Round = Round(now, zone),
     ): Triple<List<WidgetFusionEventInput>, Completeness, Instant?> {
         val today = now.atZone(zone).toLocalDate()
-        val window = QueryWindow.forDates(DateRange(today, today.plusDays(WidgetAgendaProjector.WINDOW_DAYS)), zone)
-        val read = series.query(window, zone, OCCURRENCE_READ_BUDGET)
+        val read = round.events(series)
         val projected = WidgetAgendaProjector.projectAll(now, zone, read)
         // 从未经过显示裁切的原始可见日程集合独立计算最早定时结束时刻，避免截断遗漏重绘
         val earliestRawTimedEnd = read.occurrences.items

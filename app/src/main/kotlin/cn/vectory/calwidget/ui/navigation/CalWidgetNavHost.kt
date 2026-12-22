@@ -43,7 +43,6 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.navArgument
 import cn.vectory.calwidget.core.model.AppSettings
 import cn.vectory.calwidget.core.series.OccurrenceId
-import cn.vectory.calwidget.ui.todos.KEY_TODO_QUICK_HANDOFF
 import cn.vectory.calwidget.ui.calendar.CalendarActions
 import cn.vectory.calwidget.ui.calendar.CalendarScreen
 import cn.vectory.calwidget.ui.contacts.ContactEditorScreen
@@ -66,7 +65,7 @@ import cn.vectory.calwidget.ui.settings.TodoSettingsScreen
 import cn.vectory.calwidget.ui.settings.ViewSettingsScreen
 import cn.vectory.calwidget.ui.todos.TodoEditorScreen
 import cn.vectory.calwidget.ui.todos.TodosScreen
-import cn.vectory.calwidget.widget.WidgetQuickCreateActivity
+import cn.vectory.calwidget.ui.quickcreate.QuickCreateActivity
 
 /**
  * 应用顶层套件外壳：按 [SuiteNavigationPolicy] 动态展示底栏（默认仅日历时完全隐藏），
@@ -176,13 +175,23 @@ fun CalWidgetNavHost(navController: NavHostController, modifier: Modifier = Modi
             )
         }
 
+        composable(Routes.TODO_OPEN) { entry ->
+            TodosScreen(
+                initialTodoId = entry.arguments?.getString("todoId"),
+                onOpenSettings = { navController.navigate(Routes.SETTINGS) },
+                onOpenEditor = { navController.navigate(Routes.todoEditor(it)) },
+                onCreateTodo = { navController.navigate(Routes.todoEditor()) },
+                onFinishRequest = { navController.popBackStack() },
+            )
+        }
+
         composable(Routes.TODOS) {
             TodosScreen(
                 onOpenSettings = { navController.navigate(Routes.SETTINGS) },
                 onOpenEditor = { todoId -> navController.navigate(Routes.todoEditor(todoId)) },
                 onCreateTodo = {
-                    val intent = Intent(context, WidgetQuickCreateActivity::class.java)
-                        .putExtra(WidgetQuickCreateActivity.EXTRA_MODE, WidgetQuickCreateActivity.MODE_TODO)
+                    val intent = Intent(context, QuickCreateActivity::class.java)
+                        .putExtra(QuickCreateActivity.EXTRA_MODE, QuickCreateActivity.MODE_TODO)
                     context.startActivity(intent)
                 },
                 onOpenTodoLists = { navController.openSettings(Routes.SETTINGS_TODO_LISTS) },
@@ -198,7 +207,7 @@ fun CalWidgetNavHost(navController: NavHostController, modifier: Modifier = Modi
             val todoId = rawId?.takeIf { it.isNotBlank() && it != Routes.NEW_TODO_ID }
             TodoEditorScreen(
                 todoId = todoId,
-                handoff = entry.savedStateHandle.get<Bundle>(KEY_TODO_QUICK_HANDOFF)
+                handoff = entry.savedStateHandle.get<Bundle>(DraftHandoff.EXTRA_TODO)
                     ?.let { bundle -> bundle.keySet().associateWith { bundle.getString(it).orEmpty() } },
                 onSaved = { navController.popBackStack() },
                 onCancelled = { navController.popBackStack() },
@@ -390,7 +399,7 @@ private fun RoutedSyncSettings(navController: NavHostController, focus: String? 
         onBack = { navController.popBackStack() },
         onOpenConflicts = { eventId -> navController.navigate(Routes.recovery(eventId)) },
         onOpenAccount = { navController.navigate(Routes.SETTINGS_ACCOUNT) },
-        onOpenTodos = { navController.navigateToTopLevel(Routes.TODOS) },
+        onOpenTodos = { navController.navigate(Routes.TODO_CONFLICTS) },
         onOpenContacts = { navController.navigateToTopLevel(Routes.CONTACTS) },
         focus = focus,
         onOpenTodoSettings = { navController.openSettings(Routes.SETTINGS_TODOS) },

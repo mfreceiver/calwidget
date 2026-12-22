@@ -452,7 +452,7 @@ class CalendarViewModel internal constructor(
         savedState = savedState,
         queryWindow = { window, zone ->
             withContext(Dispatchers.IO) {
-                series.query(QueryWindow.forDates(DateRange(window.start, window.end.plusDays(1)), zone), zone, OCCURRENCE_READ_BUDGET)
+                series.queryDisplay(QueryWindow.forDates(DateRange(window.start, window.end.plusDays(1)), zone), zone, OCCURRENCE_READ_BUDGET)
             }
         },
         querySyncCounts = {

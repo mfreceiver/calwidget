@@ -107,7 +107,15 @@ object AppGraph {
         private set
 
     /** 由组合根一次性注册运行期回调：本地变更后的统一回传（挂件重绘 + 提醒链重算）与通讯录系统 SyncAdapter 的手动加急请求。 */
-    fun installHooks(rerender: () -> Unit, contactsSystemSyncRequester: (String) -> Unit, accountCleared: (String?) -> Unit) {
+    private var refreshHourly: (suspend () -> Unit)? = null
+
+    fun installHooks(
+        rerender: () -> Unit,
+        contactsSystemSyncRequester: (String) -> Unit,
+        accountCleared: (String?) -> Unit,
+        hourlyRefresh: (suspend () -> Unit)? = null,
+    ) {
+        refreshHourly = hourlyRefresh
         widgetRerender = rerender
         this.contactsSystemSyncRequester = contactsSystemSyncRequester
         accountClearedHook = accountCleared
@@ -221,12 +229,19 @@ object AppGraph {
         val atMs = report.startedAtMs.takeIf { it > 0 } ?: System.currentTimeMillis()
         settingsRepository.recordSyncResult(atMs, request.source, report, request.reset)
         try {
-            widgetRerender?.invoke()
+            if (request.source != SyncSource.HOURLY || refreshHourly == null) widgetRerender?.invoke()
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
             // 已提交同步结果，挂件和提醒调度不改变该结果。
         }
+    }
+
+    /** 等协调锁释放再等待桌面与闹钟更新，避免 Worker 提前退出。 */
+    suspend fun syncHourly(credentials: cn.vectory.calwidget.core.caldav.CalDavCredentials): SyncReport {
+        val report = syncCoordinator.syncNow(credentials, source = SyncSource.HOURLY)
+        refreshHourly?.invoke()
+        return report
     }
 
     suspend fun changeAccount(change: suspend () -> Unit) {

@@ -1,5 +1,6 @@
 package cn.vectory.calwidget.core.ical
 
+import cn.vectory.calwidget.core.domain.TodoChecklist
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -448,7 +449,7 @@ class VTodoEditorTest {
     fun recurrence_keepsChecklistInArchiveAndResetsNextOccurrence() {
         val input = vtodo(extra = "DESCRIPTION:- [x] first\\n- [ ] second\r\n" +
             "DUE;VALUE=DATE:20260501\r\nRRULE:FREQ=DAILY;COUNT=2\r\n")
-        val result = VTodoRecurrenceMath.advance(input, "todo-1", now, shanghai) as VTodoRecurrenceNext.Advanced
+        val result = VTodoRecurrenceMath.advance(input, "todo-1", now, shanghai, TodoChecklist::reset) as VTodoRecurrenceNext.Advanced
         assertTrue(result.archiveIcs.contains("DESCRIPTION:- [x] first\\n- [ ] second"))
         assertTrue(result.masterIcs.contains("DESCRIPTION:- [ ] first\\n- [ ] second"))
     }

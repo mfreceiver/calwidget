@@ -84,6 +84,19 @@ internal class OccurrenceStore : AutoCloseable {
         events.upsertFromRemote(calendarId, uid, "/$calendarId/$variant.ics", "etag-${++nextEtag}",
             (listOf("BEGIN:VCALENDAR", "VERSION:2.0") + components + "END:VCALENDAR").joinToString("\r\n", postfix = "\r\n")).event
 
+    /** 固定窗口外的历史资源，批量装载避免把夹具写入耗时计入读取。 */
+    fun seedHistory(count: Int) {
+        db.transaction { tx ->
+            tx.exec(
+                """WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < ?)
+                   INSERT INTO events(id, calendar_id, uid, icalendar_data, start_epoch_ms, end_epoch_ms, created_at_ms, updated_at_ms)
+                   SELECT 'history-' || n, 'cal', 'history-' || n, ? || n || ?, 946684800000, 946688400000, 0, 0 FROM seq""",
+                count, "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:history-",
+                "\r\nDTSTART:20000101T000000Z\r\nDTEND:20000101T010000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+            )
+        }
+    }
+
     override fun close() = db.close()
 }
 

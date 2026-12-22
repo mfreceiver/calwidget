@@ -1,5 +1,8 @@
 package cn.vectory.calwidget.widget
 
+import cn.vectory.calwidget.core.storage.AccountRepository
+import cn.vectory.calwidget.data.settings.visibleTodoCalendars
+import cn.vectory.calwidget.core.domain.TodoChecklist
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -68,6 +71,7 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -97,7 +101,7 @@ import cn.vectory.calwidget.core.storage.TodoOutboxRepository
 import cn.vectory.calwidget.core.storage.TodoRecurrenceOpRepository
 import cn.vectory.calwidget.core.storage.TodoRecord
 import cn.vectory.calwidget.core.storage.TodoRepository
-import cn.vectory.calwidget.core.sync.CompleteRecurringResult
+import cn.vectory.calwidget.core.sync.TodoActions
 import cn.vectory.calwidget.core.sync.VTodoRecurrenceAdvancer
 import cn.vectory.calwidget.core.sync.safeStoredPushError
 import cn.vectory.calwidget.core.sync.toTodoFields
@@ -125,7 +129,11 @@ import javax.inject.Inject
 @AndroidEntryPoint
 class WidgetTodoDetailActivity : AppCompatActivity() {
 
-    @Inject lateinit var db: SqlDatabase
+    @Inject lateinit var accounts: AccountRepository
+    @Inject lateinit var calendars: CalendarRepository
+    @Inject lateinit var todos: TodoRepository
+    @Inject lateinit var recurrenceOps: TodoRecurrenceOpRepository
+    @Inject lateinit var actions: TodoActions
     @Inject lateinit var settingsRepository: SettingsRepository
     @Inject lateinit var mutationDispatcher: SuiteMutationDispatcher
 
@@ -144,6 +152,16 @@ class WidgetTodoDetailActivity : AppCompatActivity() {
         private const val TODO_EDITOR_ROUTE_PREFIX = "todo-editor/"
     }
 
+    private var resumeVersion by mutableIntStateOf(0)
+
+    override fun onResume() {
+        super.onResume()
+        resumeVersion++
+    }
+
+    private fun visible(record: TodoRecord): Boolean =
+        !record.isDeleted && visibleTodoCalendars(accounts.get()?.id, listOfNotNull(calendars.get(record.calendarId))).isNotEmpty()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -151,13 +169,6 @@ class WidgetTodoDetailActivity : AppCompatActivity() {
         targetTodoId = savedInstanceState?.getString(EXTRA_TODO_ID)
             ?.takeIf(String::isNotBlank)
             ?: intent?.getStringExtra(EXTRA_TODO_ID)?.takeIf(String::isNotBlank)
-
-        val calendars = CalendarRepository(db)
-        val todos = TodoRepository(db)
-        val outbox = TodoOutboxRepository(db)
-        val recurrenceOps = TodoRecurrenceOpRepository(db)
-        val advancer = VTodoRecurrenceAdvancer(db, calendars, todos, outbox, recurrenceOps)
-        val editor = VTodoEditor()
 
         setContent {
             val settings by settingsRepository.settings.collectAsStateWithLifecycle(initialValue = AppSettings.DEFAULT)
@@ -172,7 +183,7 @@ class WidgetTodoDetailActivity : AppCompatActivity() {
             var showDeleteDialog by remember { mutableStateOf(false) }
             val currentId = targetTodoId
 
-            LaunchedEffect(currentId) {
+            LaunchedEffect(currentId, resumeVersion, settings.todosServerSyncEnabled) {
                 showDeleteDialog = false
                 if (currentId.isNullOrBlank()) {
                     uiState = TodoCardLoadState.Missing
@@ -181,7 +192,7 @@ class WidgetTodoDetailActivity : AppCompatActivity() {
                 uiState = TodoCardLoadState.Loading
                 uiState = withContext(Dispatchers.IO) {
                     val record = todos.get(currentId)
-                    if (record == null || record.isDeleted) {
+                    if (record == null || !visible(record) || !settings.todosServerSyncEnabled) {
                         TodoCardLoadState.Missing
                     } else {
                         TodoCardLoadState.Loaded(
@@ -218,18 +229,16 @@ class WidgetTodoDetailActivity : AppCompatActivity() {
                                 state = state,
                                 busy = busy,
                                 onClose = { finish() },
+                                onOpenDetail = {
+                                    startActivity(openTodoIntent(state.todo.id, edit = false))
+                                    finish()
+                                },
                                 onToggleComplete = {
                                     if (busy) return@TodoDetailCardContent
                                     busy = true
                                     scope.launch {
                                         val result = withContext(Dispatchers.IO) {
-                                            executeToggleComplete(
-                                                todoId = state.todo.id,
-                                                todos = todos,
-                                                calendars = calendars,
-                                                advancer = advancer,
-                                                editor = editor,
-                                            )
+                                            executeToggleComplete(state.todo).also { if (it.mutated) mutationDispatcher.notifyChanged() }
                                         }
                                         busy = false
                                         Toast.makeText(
@@ -238,7 +247,6 @@ class WidgetTodoDetailActivity : AppCompatActivity() {
                                             Toast.LENGTH_SHORT,
                                         ).show()
                                         if (result.mutated) {
-                                            mutationDispatcher.notifyChanged()
                                             finish()
                                         } else if (result.missing) {
                                             uiState = TodoCardLoadState.Missing
@@ -247,7 +255,7 @@ class WidgetTodoDetailActivity : AppCompatActivity() {
                                 },
                                 onEdit = {
                                     if (busy) return@TodoDetailCardContent
-                                    startActivity(openTodoEditorIntent(state.todo.id))
+                                    startActivity(openTodoIntent(state.todo.id, edit = true))
                                     finish()
                                 },
                                 onRequestDelete = {
@@ -270,7 +278,7 @@ class WidgetTodoDetailActivity : AppCompatActivity() {
                                                 busy = true
                                                 scope.launch {
                                                     val result = withContext(Dispatchers.IO) {
-                                                        executeDelete(state.todo.id, todos, calendars)
+                                                        executeDelete(state.todo).also { if (it.mutated) mutationDispatcher.notifyChanged() }
                                                     }
                                                     busy = false
                                                     Toast.makeText(
@@ -279,8 +287,7 @@ class WidgetTodoDetailActivity : AppCompatActivity() {
                                                         Toast.LENGTH_SHORT,
                                                     ).show()
                                                     if (result.mutated) {
-                                                        mutationDispatcher.notifyChanged()
-                                                                    finish()
+                                                        finish()
                                                     } else if (result.missing) {
                                                         uiState = TodoCardLoadState.Missing
                                                     }
@@ -318,21 +325,15 @@ class WidgetTodoDetailActivity : AppCompatActivity() {
         super.onSaveInstanceState(outState)
     }
 
-    private fun openTodoEditorIntent(todoId: String): Intent =
+    private fun openTodoIntent(todoId: String, edit: Boolean): Intent =
         Intent()
             .setComponent(ComponentName(applicationContext, MAIN_ACTIVITY_CLASS))
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            .putExtra(EXTRA_ROUTE, "$TODO_EDITOR_ROUTE_PREFIX$todoId")
+            .putExtra(EXTRA_ROUTE, (if (edit) TODO_EDITOR_ROUTE_PREFIX else "todo-open/") + android.net.Uri.encode(todoId))
 
-    private fun executeToggleComplete(
-        todoId: String,
-        todos: TodoRepository,
-        calendars: CalendarRepository,
-        advancer: VTodoRecurrenceAdvancer,
-        editor: VTodoEditor,
-    ): MutationOutcome {
-        val current = todos.get(todoId)
-        if (current == null || current.isDeleted) {
+    private suspend fun executeToggleComplete(shown: TodoRecord): MutationOutcome {
+        val current = todos.get(shown.id)
+        if (current == null || !visible(current) || !settingsRepository.current().todosServerSyncEnabled) {
             return MutationOutcome(message = "待办已不存在", mutated = false, missing = true)
         }
         val calendar = calendars.get(current.calendarId)
@@ -345,31 +346,9 @@ class WidgetTodoDetailActivity : AppCompatActivity() {
                 mutated = false,
             )
         }
-        val now = Instant.now()
-        val zone = ZoneId.systemDefault()
-        val currentlyCompleted = current.isCompletedOrCancelled()
         return try {
-            if (!currentlyCompleted && !current.rrule.isNullOrBlank()) {
-                when (val result = advancer.completeRecurring(current.id, now, zone)) {
-                    is CompleteRecurringResult.Advanced -> MutationOutcome("已完成本期并推进至下一期", mutated = true)
-                    is CompleteRecurringResult.Finalized -> MutationOutcome("已完成最后一期", mutated = true)
-                    is CompleteRecurringResult.Rejected -> MutationOutcome(result.message, mutated = false)
-                }
-            } else {
-                val updatedIcs = if (currentlyCompleted) {
-                    editor.reopen(current.icalendarData, current.uid, now, zone)
-                } else {
-                    editor.completeNonRecurring(current.icalendarData, current.uid, now, zone)
-                }
-                val index = editor.index(updatedIcs, current.uid, zone)
-                todos.updateLocal(
-                    id = current.id,
-                    icalendarData = updatedIcs,
-                    fields = index.toTodoFields(),
-                )
-                val msg = if (currentlyCompleted) "已重新打开待办" else "已完成待办"
-                MutationOutcome(msg, mutated = true)
-            }
+            val message = actions.setCompleted(shown, !shown.isCompletedOrCancelled())
+            MutationOutcome(message, mutated = true)
         } catch (e: CancellationException) {
             throw e
         } catch (e: IllegalStateException) {
@@ -384,13 +363,11 @@ class WidgetTodoDetailActivity : AppCompatActivity() {
         }
     }
 
-    private fun executeDelete(
-        todoId: String,
-        todos: TodoRepository,
-        calendars: CalendarRepository,
+    private suspend fun executeDelete(
+        shown: TodoRecord,
     ): MutationOutcome {
-        val current = todos.get(todoId)
-        if (current == null || current.isDeleted) {
+        val current = todos.get(shown.id)
+        if (current == null || !visible(current) || !settingsRepository.current().todosServerSyncEnabled) {
             return MutationOutcome(message = "待办已不存在", mutated = false, missing = true)
         }
         val calendar = calendars.get(current.calendarId)
@@ -398,12 +375,8 @@ class WidgetTodoDetailActivity : AppCompatActivity() {
             return MutationOutcome(message = "所属清单为只读，无法删除", mutated = false)
         }
         return try {
-            val deleted = todos.markDeletedLocal(current.id)
-            if (deleted == null) {
-                MutationOutcome("待办已不存在", mutated = false, missing = true)
-            } else {
-                MutationOutcome("已删除待办", mutated = true)
-            }
+            todos.markDeletedLocal(current.id, shown)
+            MutationOutcome("已删除待办", mutated = true)
         } catch (e: CancellationException) {
             throw e
         } catch (e: IllegalStateException) {
@@ -517,6 +490,7 @@ private fun TodoDetailCardContent(
     state: TodoCardLoadState.Loaded,
     busy: Boolean,
     onClose: () -> Unit,
+    onOpenDetail: () -> Unit,
     onToggleComplete: () -> Unit,
     onEdit: () -> Unit,
     onRequestDelete: () -> Unit,
@@ -528,8 +502,8 @@ private fun TodoDetailCardContent(
     val isCompleted = todo.isCompletedOrCancelled()
     val isRecurring = !todo.rrule.isNullOrBlank()
     val isOverdue = !isCompleted && isTodoOverdue(todo, state.nowMs, state.zone)
-    val canMutate = !isReadonly && !isQuarantined && !busy
-    val canDelete = !isReadonly && !state.hasActiveRecurrenceOp && !busy
+    val canMutate = todo.syncStatus != ResourceSyncStatus.CONFLICT && !isReadonly && !isQuarantined && !busy
+    val canDelete = todo.syncStatus != ResourceSyncStatus.CONFLICT && !isReadonly && !state.hasActiveRecurrenceOp && !busy
     val accent = Color(CalendarColor.parseArgb(calendar?.effectiveColor))
     val hasDue = todo.effectiveDueEpochMs != null || !todo.dueDate.isNullOrBlank()
 
@@ -625,9 +599,9 @@ private fun TodoDetailCardContent(
             TodoWarningBanner(formatQuarantineReason(todo.quarantineReason.orEmpty()))
         } else if (todo.syncStatus == ResourceSyncStatus.CONFLICT) {
             val msg = if (todo.conflictRemoteDeleted) {
-                "同步冲突：远端已删除该待办，请在同步设置中处理。"
+                "同步冲突：远端已删除该待办，请在应用中比较版本。"
             } else {
-                "同步冲突：远端已修改该待办，请在同步设置中处理。"
+                "同步冲突：远端已修改该待办，请在应用中比较版本。"
             }
             TodoWarningBanner(msg)
         } else if (todo.syncStatus == ResourceSyncStatus.ERROR) {
@@ -682,10 +656,13 @@ private fun TodoDetailCardContent(
                     value = formatTodoReminderSummary(todo.reminderMinutes, hasDue, todo.dueIsAllDay),
                 )
                 if (!todo.description.isNullOrBlank()) {
+                    val items = TodoChecklist.items(todo.description.orEmpty())
                     TodoDetailRow(
                         icon = Icons.AutoMirrored.Outlined.Notes,
-                        label = "备注",
-                        value = todo.description.orEmpty(),
+                        label = if (items.isEmpty()) "备注" else "清单 ${items.count { it.checked }}/${items.size}",
+                        value = if (items.isEmpty()) todo.description.orEmpty() else items.joinToString("\n") {
+                            (if (it.checked) "☑ " else "☐ ") + it.text
+                        },
                     )
                 }
             }
@@ -693,6 +670,11 @@ private fun TodoDetailCardContent(
 
         Spacer(Modifier.height(2.dp))
 
+        if (TodoChecklist.isPureChecklist(todo.description.orEmpty()) || todo.syncStatus == ResourceSyncStatus.CONFLICT) {
+            TextButton(onClick = onOpenDetail, enabled = !busy) {
+                Text(if (todo.syncStatus == ResourceSyncStatus.CONFLICT) "在应用中处理冲突" else "打开清单")
+            }
+        }
         // 操作按钮：完成/取消完成 · 编辑 · 删除
         Row(
             modifier = Modifier.fillMaxWidth(),

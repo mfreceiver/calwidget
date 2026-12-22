@@ -15,11 +15,12 @@ import cn.vectory.calwidget.core.model.TodoSortMode
 import cn.vectory.calwidget.core.storage.AccountRepository
 import cn.vectory.calwidget.core.storage.CalendarRepository
 import cn.vectory.calwidget.core.storage.SqlDatabase
+import cn.vectory.calwidget.core.storage.ResourceSyncStatus
 import cn.vectory.calwidget.core.storage.TodoOutboxRepository
 import cn.vectory.calwidget.core.storage.TodoRecurrenceOpRepository
 import cn.vectory.calwidget.core.storage.TodoRecord
 import cn.vectory.calwidget.core.storage.TodoRepository
-import cn.vectory.calwidget.core.sync.CompleteRecurringResult
+import cn.vectory.calwidget.core.sync.TodoActions
 import cn.vectory.calwidget.core.sync.SyncCoordinator
 import cn.vectory.calwidget.core.sync.SyncRunState
 import cn.vectory.calwidget.core.sync.VTodoRecurrenceAdvancer
@@ -43,6 +44,8 @@ import javax.inject.Inject
 /** 待办主列表界面状态。 */
 data class TodosUiState(
     val loading: Boolean = true,
+    val conflicts: List<TodoRecord> = emptyList(),
+    val activeRecurrences: Set<String> = emptySet(),
     val projection: TodoListProjection = TodoListProjection(emptyList(), emptyList(), 0, 0),
     val allCalendars: List<Calendar> = emptyList(),
     val hasVisibleTodoList: Boolean = false,
@@ -103,17 +106,16 @@ class TodosViewModel @Inject constructor(
     private val db: SqlDatabase,
     private val accountRepository: AccountRepository,
     private val savedStateHandle: SavedStateHandle,
-    @Suppress("unused") private val settingsRepository: SettingsRepository,
+    private val settingsRepository: SettingsRepository,
     private val syncCoordinator: SyncCoordinator,
     private val mutationDispatcher: SuiteMutationDispatcher,
+    private val calendars: CalendarRepository = CalendarRepository(db),
+    private val todos: TodoRepository = TodoRepository(db),
+    private val recurrenceOps: TodoRecurrenceOpRepository = TodoRecurrenceOpRepository(db),
+    private val editor: VTodoEditor = VTodoEditor(),
+    private val actions: TodoActions = TodoActions(todos, editor,
+        VTodoRecurrenceAdvancer(db, calendars, todos, TodoOutboxRepository(db), recurrenceOps, editor)),
 ) : ViewModel() {
-
-    private val calendars = CalendarRepository(db)
-    private val todos = TodoRepository(db)
-    private val outbox = TodoOutboxRepository(db)
-    private val recurrenceOps = TodoRecurrenceOpRepository(db)
-    private val advancer = VTodoRecurrenceAdvancer(db, calendars, todos, outbox, recurrenceOps)
-    private val editor = VTodoEditor()
 
     private val _state = MutableStateFlow(TodosUiState())
     val state: StateFlow<TodosUiState> = _state.asStateFlow()
@@ -131,6 +133,7 @@ class TodosViewModel @Inject constructor(
     private var latestSettings: AppSettings = AppSettings.DEFAULT
 
     private var refreshSequence = 0
+    private var checklistRevision = 0
 
     init {
         viewModelScope.launch {
@@ -145,7 +148,15 @@ class TodosViewModel @Inject constructor(
         }
         viewModelScope.launch {
             settingsRepository.settings.collect { settings ->
+                val channelChanged = latestSettings.todosServerSyncEnabled != settings.todosServerSyncEnabled
                 latestSettings = settings
+                if (channelChanged) {
+                    if (!settings.todosServerSyncEnabled) {
+                        lastRawTodos = emptyList()
+                        _state.update { TodosUiState(loading = true) }
+                    }
+                    refresh()
+                }
                 val restoredExpanded = savedStateHandle.get<Boolean>(KEY_COMPLETED_EXPANDED)
                 val alreadyInitialized = _state.value.expansionInitialized || restoredExpanded != null
                 _state.update { current ->
@@ -186,9 +197,28 @@ class TodosViewModel @Inject constructor(
         refresh()
     }
 
-    /** 重新从本地 SQLite 加载可见待办清单与全部待办记录。 */
+    private var manualPending = false
+
+    fun manualSync() {
+        if (manualPending || _state.value.isSyncing) return
+        manualPending = true
+        viewModelScope.launch {
+            val feedback = try {
+                withContext(Dispatchers.IO) { mutationDispatcher.syncTodos() }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                "同步失败，请检查网络和账户设置"
+            } finally {
+                manualPending = false
+            }
+            _state.update { it.copy(message = feedback) }
+        }
+    }
+
     fun refresh() {
         val sequence = ++refreshSequence
+        val revision = checklistRevision
         viewModelScope.launch {
             val nowMs = System.currentTimeMillis()
             val zone = ZoneId.systemDefault()
@@ -197,30 +227,38 @@ class TodosViewModel @Inject constructor(
                 val account = accountRepository.get()
                 val allCalendars = calendars.list()
                 val visibleTodoCals = visibleTodoCalendars(account?.id, allCalendars)
-                val rawTodos = visibleTodoCals.flatMap { todos.listByCalendar(it.id, includeDeleted = false) }
+                val rawTodos = if (!settings.todosServerSyncEnabled) emptyList() else visibleTodoCals.flatMap { todos.listByCalendar(it.id, includeDeleted = false) }
                 val activeOpMasterIds = recurrenceOps.listActive().mapTo(HashSet()) { it.masterTodoId }
                 val canCreate = TodoListPolicy.candidates(settings, account?.id.orEmpty(), allCalendars).isNotEmpty()
                 LoadedTodos(settings, allCalendars, visibleTodoCals.isNotEmpty(), rawTodos, activeOpMasterIds, canCreate)
             }
             if (sequence != refreshSequence) return@launch
+            if (revision != checklistRevision) {
+                refresh()
+                return@launch
+            }
             latestSettings = loaded.settings
             lastCalendars = loaded.allCalendars
             lastRawTodos = loaded.rawTodos
             lastActiveRecurrenceIds = loaded.activeOpMasterIds
+            val collapsed = _state.value.collapsedIds
+            val sort = loaded.settings.todoSort
+            val projection = withContext(Dispatchers.Default) {
+                buildTodoListProjection(loaded.rawTodos, loaded.allCalendars, collapsed,
+                    loaded.activeOpMasterIds, nowMs, zone, sort)
+            }
+            if (sequence != refreshSequence) return@launch
+            if (revision != checklistRevision || collapsed != _state.value.collapsedIds || sort != latestSettings.todoSort) {
+                refresh()
+                return@launch
+            }
             _state.update { current ->
-                val sort = loaded.settings.todoSort
-                val projection = buildTodoListProjection(
-                    todos = loaded.rawTodos,
-                    calendars = loaded.allCalendars,
-                    collapsedIds = current.collapsedIds,
-                    activeRecurrenceMasterIds = loaded.activeOpMasterIds,
-                    nowMs = nowMs,
-                    zone = zone,
-                    sort = sort,
-                )
                 current.copy(
                     loading = false,
                     projection = projection,
+                    activeRecurrences = loaded.activeOpMasterIds,
+                    conflicts = loaded.rawTodos.filter { it.syncStatus == ResourceSyncStatus.CONFLICT ||
+                        it.syncStatus == ResourceSyncStatus.ERROR },
                     allCalendars = loaded.allCalendars,
                     hasVisibleTodoList = loaded.hasVisibleTodoList,
                     canCreateTodo = loaded.canCreateTodo,
@@ -284,8 +322,37 @@ class TodosViewModel @Inject constructor(
         }
     }
 
+    fun resolveConflict(shown: TodoRecord, choice: TodoActions.Resolution, onSuccess: () -> Unit = {}) {
+        if (_state.value.checklistSaving) return
+        _state.update { it.copy(checklistSaving = true) }
+        viewModelScope.launch {
+            val succeeded = withContext(Dispatchers.IO) {
+                try {
+                    syncCoordinator.runExclusive {
+                        check(settingsRepository.current().todosServerSyncEnabled)
+                        val calendar = visibleTodoCalendars(accountRepository.get()?.id, calendars.list()).single { it.id == shown.calendarId }
+                        actions.resolve(shown, calendar, choice)
+                    }
+                    mutationDispatcher.notifyChanged()
+                    true
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    false
+                }
+            }
+            val message = if (succeeded) "已处理冲突" else "处理失败，请检查清单权限和最新版本后重新比较"
+            _state.update { it.copy(checklistSaving = false, message = message, selectedTodoId = null) }
+            if (succeeded) onSuccess()
+            refresh()
+        }
+    }
+
     fun openDetail(todoId: String) {
-        _state.update { it.copy(selectedTodoId = todoId) }
+        _state.update {
+            val selected = it.copy(selectedTodoId = todoId)
+            if (selected.selectedItem == null) it.copy(message = "待办已隐藏或不存在") else selected
+        }
     }
 
     fun closeDetail() {
@@ -314,7 +381,7 @@ class TodosViewModel @Inject constructor(
                 try {
                     val zone = ZoneId.systemDefault()
                     val ics = editor.updateDescription(todo.icalendarData, todo.uid, updated, Instant.now(), zone)
-                    todos.updateLocal(todo.id, ics, editor.index(ics, todo.uid, zone).toTodoFields(), expectedIcalendarData = todo.icalendarData) to null
+                    todos.updateLocal(todo.id, ics, editor.index(ics, todo.uid, zone).toTodoFields(), expectedIcalendarData = todo.icalendarData, expectedCalendarId = todo.calendarId).also { mutationDispatcher.notifyChanged() } to null
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: IllegalStateException) {
@@ -327,14 +394,14 @@ class TodosViewModel @Inject constructor(
             }
             val (saved, error) = result
             if (saved != null) {
-                mutationDispatcher.notifyChanged()
+                checklistRevision++
                 lastRawTodos = lastRawTodos.map { if (it.id == saved.id) saved else it }
             }
             val progress = TodoChecklist.progress(updated)
             _state.update { current -> current.copy(checklistSaving = false, message = error,
-                projection = if (saved == null) current.projection else buildTodoListProjection(lastRawTodos, lastCalendars, current.collapsedIds, lastActiveRecurrenceIds, current.nowMs, current.zone, current.sort),
+                projection = if (saved == null) current.projection else current.projection.replaceTodo(saved),
                 checklistCompletionPrompt = saved?.takeIf { current.selectedTodoId == it.id && !it.isCompletedOrCancelled() && progress != null && progress.completed == progress.total }) }
-            refresh()
+            if (saved == null) refresh()
         }
     }
 
@@ -369,32 +436,10 @@ class TodosViewModel @Inject constructor(
         }
         viewModelScope.launch {
             val feedback = withContext(Dispatchers.IO) {
-                val now = Instant.now()
-                val zone = ZoneId.systemDefault()
                 try {
-                    val currentlyCompleted = todo.isCompletedOrCancelled()
-                    if (!currentlyCompleted && !todo.rrule.isNullOrBlank()) {
-                        when (val result = advancer.completeRecurring(todo.id, now, zone, expectedIcalendarData = todo.icalendarData)) {
-                            is CompleteRecurringResult.Advanced -> "已完成本期并推进至下一期" to true
-                            is CompleteRecurringResult.Finalized -> "已完成最后一期" to true
-                            is CompleteRecurringResult.Rejected -> result.message to false
-                        }
-                    } else {
-                        val updatedIcs = if (currentlyCompleted) {
-                            editor.reopen(todo.icalendarData, todo.uid, now, zone)
-                        } else {
-                            editor.completeNonRecurring(todo.icalendarData, todo.uid, now, zone)
-                        }
-                        val index = editor.index(updatedIcs, todo.uid, zone)
-                        todos.updateLocal(
-                            id = todo.id,
-                            icalendarData = updatedIcs,
-                            fields = index.toTodoFields(),
-                            expectedIcalendarData = todo.icalendarData,
-                        )
-                        val text = if (currentlyCompleted) "已重新打开待办" else "已完成待办"
-                        text to true
-                    }
+                    val message = actions.setCompleted(todo, !todo.isCompletedOrCancelled())
+                    mutationDispatcher.notifyChanged()
+                    message to true
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: IllegalStateException) {
@@ -410,7 +455,6 @@ class TodosViewModel @Inject constructor(
             }
             val (message, mutated) = feedback
             if (mutated) {
-                mutationDispatcher.notifyChanged()
                 _state.update { current ->
                     current.copy(
                         selectedTodoId = if (current.selectedTodoId == todo.id) null else current.selectedTodoId,
@@ -436,7 +480,8 @@ class TodosViewModel @Inject constructor(
         viewModelScope.launch {
             val feedback = withContext(Dispatchers.IO) {
                 try {
-                    todos.markDeletedLocal(target.id)
+                    todos.markDeletedLocal(target.id, target)
+                    mutationDispatcher.notifyChanged()
                     "已删除待办" to true
                 } catch (e: CancellationException) {
                     throw e
@@ -447,7 +492,6 @@ class TodosViewModel @Inject constructor(
             }
             val (message, mutated) = feedback
             if (mutated) {
-                mutationDispatcher.notifyChanged()
                 _state.update { current ->
                     current.copy(
                         selectedTodoId = if (current.selectedTodoId == target.id) null else current.selectedTodoId,

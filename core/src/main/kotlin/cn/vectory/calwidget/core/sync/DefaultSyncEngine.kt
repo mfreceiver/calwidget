@@ -2787,11 +2787,6 @@ class DefaultSyncEngine(
         p.pushConflicts++
     }
 
-    /** 仅采纳已提交的整个资源，避免同 UID 的旧内容被当作本次写入成功。 */
-    private fun sameGenerationAndTarget(currentOp: OutboxEntry, expectedGeneration: Long?, expectedTargetCalendarId: String?): Boolean =
-        (expectedGeneration == null || currentOp.generation == expectedGeneration) &&
-            (expectedTargetCalendarId == null || currentOp.targetCalendarId == expectedTargetCalendarId)
-
     private suspend fun adoptSubmitted(
         event: Event,
         path: String,
@@ -3464,23 +3459,6 @@ class DefaultSyncEngine(
         }
     }
 
-    private fun classifyIcsComponentKind(ics: String): String {
-        val doc = try {
-            IcsDocument.parse(ics)
-        } catch (e: Exception) {
-            if (e is CancellationException) throw e
-            return "UNKNOWN"
-        }
-        val hasEvent = doc.findComponents("VEVENT").isNotEmpty()
-        val hasTodo = doc.findComponents("VTODO").isNotEmpty()
-        return when {
-            hasEvent && hasTodo -> "MIXED_UNSUPPORTED"
-            hasEvent -> "VEVENT"
-            hasTodo -> "VTODO"
-            else -> "UNKNOWN"
-        }
-    }
-
     /** 主 VEVENT（无 RECURRENCE-ID）的 UID；解析失败记错误并返回 null，无 UID 时退回 href 末段。 */
     private fun mainUid(ics: String, href: String, zone: ZoneId): String? {
         val parsed = try {
@@ -3733,12 +3711,11 @@ class DefaultSyncEngine(
         representationMatches: () -> Boolean,
     ): Boolean {
         val prior = op.sourceDeleteEtag ?: return false
-        if (!EtagNormalizer.sameStrong(prior, directStrongEtag(source))) return false
-        return if (events.isPairedTag(event.id, oldPath, prior)) {
-            events.isPairedTag(event.id, oldPath, prior, source.body)
-        } else {
-            representationMatches()
-        }
+        return mayResumeSourceDelete(prior, directStrongEtag(source),
+            hasPair = { events.isPairedTag(event.id, oldPath, prior) },
+            matchesPair = { events.isPairedTag(event.id, oldPath, prior, source.body) },
+            matchesTarget = representationMatches,
+        )
     }
 
     private fun canonical(href: String?): String? = HrefNormalizer.canonicalize(href, origin)

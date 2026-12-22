@@ -48,15 +48,15 @@ internal object WidgetAgendaLoader {
      * 账户状态先于投影判定：已确认「无账户」时不投影（空日程），这样即使投影随后抛错，无账户布局也一定会下发；
      * 已配置账户而投影失败则返回 null（已记日志），调用方保留上一次的外框与行缓存。
      */
-    suspend fun load(context: Context): Loaded? = withContext(Dispatchers.IO) {
-        val zone = ZoneId.systemDefault()
-        val now = Instant.now()
+    suspend fun load(context: Context, round: WidgetTodoLoader.Round = WidgetTodoLoader.Round()): Loaded? = withContext(Dispatchers.IO) {
+        val zone = round.zone
+        val now = round.now
         val ctx = context.applicationContext
         // 只有凭据读取成功且确认无凭据才算「无账户」；Keystore / 加密偏好读取失败时返回 null，保留上一次的外框，
         // 不能把一次瞬时读错当成账户已清除
         val noAccount = runCatching { !AppGraph.credentialStore.isAvailable }.getOrNull() ?: return@withContext null
         Loaded(
-            agenda = if (noAccount) WidgetAgendaSnapshot(emptyList(), Completeness.Complete) else agendaAt(now, zone) ?: return@withContext null,
+            agenda = if (noAccount) WidgetAgendaSnapshot(emptyList(), Completeness.Complete) else agendaAt(now, zone, round) ?: return@withContext null,
             now = now,
             zone = zone,
             hasConflicts = runCatching { AppGraph.events.listRecoveryItems().isNotEmpty() }.getOrDefault(false),
@@ -70,8 +70,8 @@ internal object WidgetAgendaLoader {
         agendaAt(Instant.now(), ZoneId.systemDefault())
     }
 
-    private fun agendaAt(now: Instant, zone: ZoneId): WidgetAgendaSnapshot? =
-        runCatching { build(now, zone) }
+    private fun agendaAt(now: Instant, zone: ZoneId, round: WidgetTodoLoader.Round = WidgetTodoLoader.Round(now, zone)): WidgetAgendaSnapshot? =
+        runCatching { build(now, zone, round) }
             .onFailure { Log.w(TAG, "挂件日程投影失败", it) }
             .getOrNull()
 
@@ -101,10 +101,9 @@ internal object WidgetAgendaLoader {
             }
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS)
 
-    private fun build(now: Instant, zone: ZoneId): WidgetAgendaSnapshot {
+    private fun build(now: Instant, zone: ZoneId, round: WidgetTodoLoader.Round): WidgetAgendaSnapshot {
         val today = now.atZone(zone).toLocalDate()
-        val window = QueryWindow.forDates(DateRange(today, today.plusDays(WidgetAgendaProjector.WINDOW_DAYS)), zone)
-        val read = AppGraph.series.query(window, zone, OCCURRENCE_READ_BUDGET)
+        val read = round.events(AppGraph.series)
         val agenda = WidgetAgendaProjector.projectAll(now, zone, read)
         return WidgetAgendaSnapshot(
             Collections.unmodifiableList(agenda.rows.map { AgendaRow.from(it, now, today, zone) }),

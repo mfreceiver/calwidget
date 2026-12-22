@@ -13,10 +13,10 @@ import cn.vectory.calwidget.core.model.TodoDefaultPriority
 import cn.vectory.calwidget.core.model.TodoDefaultReminder
 import cn.vectory.calwidget.core.model.TodoDraftDue
 import cn.vectory.calwidget.core.model.TodoDraftReminder
-import cn.vectory.calwidget.widget.TodoDuePreset
-import cn.vectory.calwidget.widget.TodoQuickDraft
-import cn.vectory.calwidget.widget.TodoQuickPriority
-import cn.vectory.calwidget.widget.initializeTodoQuickDraft
+import cn.vectory.calwidget.ui.quickcreate.TodoDuePreset
+import cn.vectory.calwidget.ui.quickcreate.TodoQuickDraft
+import cn.vectory.calwidget.ui.quickcreate.TodoQuickPriority
+import cn.vectory.calwidget.ui.quickcreate.initializeTodoQuickDraft
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.ZoneId

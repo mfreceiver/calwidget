@@ -72,6 +72,9 @@ data class ContactListItem(
     /** 未经显示投影的原始 FN；搜索时与显示值一并匹配。 */
     val rawDisplayName: String? = null,
 ) {
+    internal val searchFields = listOfNotNull(displayName, rawDisplayName, subtitle, primaryPhone, primaryEmail, org, title, note)
+        .map { it.lowercase() }
+
     val badgeText: String?
         get() = when {
             isQuarantined -> "隔离"
@@ -145,6 +148,8 @@ class ContactsViewModel @Inject constructor(
     @Volatile
     private var currentSettings: AppSettings = AppSettings.DEFAULT
 
+    private var snapshot = emptyList<ContactListItem>()
+    private var searchJob: Job? = null
     private var refreshJob: Job? = null
     private var detailJob: Job? = null
 
@@ -158,18 +163,20 @@ class ContactsViewModel @Inject constructor(
     }
 
     fun refresh() {
-        val query = _ui.value.searchQuery
+        searchJob?.cancel()
         val settings = currentSettings
         refreshJob?.cancel()
         refreshJob = viewModelScope.launch {
             val result = withContext(Dispatchers.IO) {
-                loadContactsSnapshot(addressBookRepo, contactRepo, query, settings)
+                loadContactsSnapshot(addressBookRepo, contactRepo, settings)
             }
+            searchJob?.cancel()
+            snapshot = result.second
             _ui.update { state ->
                 state.copy(
                     loaded = true,
                     addressBooks = result.first,
-                    contacts = result.second,
+                    contacts = filterContacts(snapshot, state.searchQuery),
                 )
             }
         }
@@ -177,8 +184,8 @@ class ContactsViewModel @Inject constructor(
 
     fun toggleSearch(active: Boolean) {
         if (!active) {
-            _ui.update { it.copy(isSearchActive = false, searchQuery = "") }
-            refresh()
+            searchJob?.cancel()
+            _ui.update { it.copy(isSearchActive = false, searchQuery = "", contacts = snapshot) }
         } else {
             _ui.update { it.copy(isSearchActive = true) }
         }
@@ -186,7 +193,12 @@ class ContactsViewModel @Inject constructor(
 
     fun onSearchQueryChange(query: String) {
         _ui.update { it.copy(searchQuery = query) }
-        refresh()
+        searchJob?.cancel()
+        val items = snapshot
+        searchJob = viewModelScope.launch {
+            val result = withContext(Dispatchers.Default) { filterContacts(items, query) }
+            if (items === snapshot && query == _ui.value.searchQuery) _ui.update { it.copy(contacts = result) }
+        }
     }
 
     fun openDetail(contactId: String) {
@@ -287,13 +299,12 @@ class ContactsViewModel @Inject constructor(
 private fun loadContactsSnapshot(
     addressBookRepo: AddressBookRepository,
     contactRepo: ContactRepository,
-    query: String,
     settings: AppSettings,
 ): Pair<List<AddressBookRecord>, List<ContactListItem>> {
     val books = addressBookRepo.list().filter { it.isVisible }
     val items = books.flatMap { ab ->
         contactRepo.listByAddressBook(ab.id, includeDeleted = false).map { it.toListItem(ab, settings) }
-    }.let { filterContacts(it, query) }
+    }
         .sortedWith(contactListOrder())
     return books to items
 }
@@ -452,15 +463,7 @@ internal fun filterContacts(items: List<ContactListItem>, query: String): List<C
     if (trimmed.isEmpty()) return items
     val needle = trimmed.lowercase()
     return items.filter { item ->
-        // 显示值（按「姓名显示」投影后的标题）与原始 FN 都参与匹配
-        item.displayName.lowercase().contains(needle) ||
-            (item.rawDisplayName?.lowercase()?.contains(needle) == true) ||
-            item.subtitle.lowercase().contains(needle) ||
-            (item.primaryPhone?.lowercase()?.contains(needle) == true) ||
-            (item.primaryEmail?.lowercase()?.contains(needle) == true) ||
-            (item.org?.lowercase()?.contains(needle) == true) ||
-            (item.title?.lowercase()?.contains(needle) == true) ||
-            (item.note?.lowercase()?.contains(needle) == true)
+        item.searchFields.any { it.contains(needle) }
     }
 }
 

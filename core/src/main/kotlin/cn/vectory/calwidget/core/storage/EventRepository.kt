@@ -212,9 +212,16 @@ class EventRepository(
      * 整笔事务回滚，事件的标题 / ical / 日历归属 / outbox 均不变），成功后主行与同源分离 `RECURRENCE-ID` 例外行在同一事务内一起迁入目标日历，
      * outbox 按 §4.2 合并（UPDATE→MOVE 等）。
      */
-    fun update(eventId: String, draft: EventDraft, targetCalendarId: String? = null): Event = db.transaction { tx ->
+    fun update(
+        eventId: String,
+        draft: EventDraft,
+        targetCalendarId: String? = null,
+        expected: Event? = null,
+    ): Event = db.transaction { tx ->
         val systemZone = zoneProvider()
         val old = tx.selectEventById(eventId) ?: throw IllegalArgumentException("事件不存在")
+        check(expected == null || (old.id == expected.id && old.calendarId == expected.calendarId &&
+            old.icalendarData == expected.icalendarData)) { "日程已变化，请复制修改后重新打开" }
         tx.requireEditableCalendar(old.calendarId)
         val destCalendarId = targetCalendarId ?: old.calendarId
         val movable = if (destCalendarId != old.calendarId) tx.requireMovableTarget(old, destCalendarId) else null

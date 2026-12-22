@@ -1,5 +1,6 @@
 package cn.vectory.calwidget.core.sync
 
+import cn.vectory.calwidget.core.domain.TodoChecklist
 import cn.vectory.calwidget.core.caldav.CalDavClient
 import cn.vectory.calwidget.core.caldav.CalDavException
 import cn.vectory.calwidget.core.caldav.EtagNormalizer
@@ -67,10 +68,13 @@ class VTodoRecurrenceAdvancer(
         completedAt: Instant = Instant.now(),
         systemZone: ZoneId = ZoneId.systemDefault(),
         expectedIcalendarData: String? = null,
+        expectedCalendarId: String? = null,
     ): CompleteRecurringResult {
         val master = todos.get(masterTodoId)
             ?: return CompleteRecurringResult.Rejected("NOT_FOUND", "待办不存在")
-        if (expectedIcalendarData != null && master.icalendarData != expectedIcalendarData) {
+        if ((expectedIcalendarData != null && master.icalendarData != expectedIcalendarData) ||
+            (expectedCalendarId != null && master.calendarId != expectedCalendarId)
+        ) {
             return CompleteRecurringResult.Rejected("STALE", "待办已发生变化，请刷新后重试")
         }
         if (master.isQuarantined) {
@@ -86,7 +90,7 @@ class VTodoRecurrenceAdvancer(
         val originRrule = master.rrule?.takeIf { it.isNotBlank() }
             ?: return CompleteRecurringResult.Rejected("NOT_RECURRING", "非重复待办")
 
-        return when (val result = VTodoRecurrenceMath.advance(master.icalendarData, uid, completedAt, systemZone)) {
+        return when (val result = VTodoRecurrenceMath.advance(master.icalendarData, uid, completedAt, systemZone, TodoChecklist::reset)) {
             is VTodoRecurrenceNext.Rejected -> CompleteRecurringResult.Rejected(result.reason, result.message)
             is VTodoRecurrenceNext.Finalized -> {
                 val index = editor.index(result.masterIcs, uid, systemZone)
@@ -96,6 +100,7 @@ class VTodoRecurrenceAdvancer(
                     fields = index.toTodoFields(),
                     rruleChanged = false,
                     expectedIcalendarData = master.icalendarData,
+                    expectedCalendarId = master.calendarId,
                 )
                 CompleteRecurringResult.Finalized(updated)
             }
@@ -124,6 +129,7 @@ class VTodoRecurrenceAdvancer(
                     expectedNextDue = result.expectedNextDue,
                     expectedNextRrule = result.expectedNextRrule,
                     expectedMasterIcalendarData = master.icalendarData,
+                    expectedCalendarId = master.calendarId,
                 )
                 CompleteRecurringResult.Advanced(
                     op = op,

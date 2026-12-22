@@ -110,6 +110,23 @@ class TodoUiModelsTest {
     )
 
     @Test
+    fun checklistChangesMatchFullProjectionAtScale() {
+        val calendars = listOf(calendar())
+        for (count in listOf(100, 1_000, 5_000)) {
+            val rows = MutableList(count) { i -> todo("$i", priority = i % 10, createdAtMs = i.toLong()) }
+            var projection = buildTodoListProjection(rows, calendars, nowMs = nowMs, zone = zone)
+            var body = (1..100).joinToString("\n") { "- [ ] 项目$it" }
+            repeat(10) { i ->
+                body = cn.vectory.calwidget.core.domain.TodoChecklist.toggle(body, i)
+                val updated = rows[count / 2].copy(description = body)
+                rows[count / 2] = updated
+                projection = projection.replaceTodo(updated)
+            }
+            assertEquals(buildTodoListProjection(rows, calendars, nowMs = nowMs, zone = zone), projection)
+        }
+    }
+
+    @Test
     fun groupingOrder_isStrict_overdueTodayUpcomingUndated() {
         val cal = calendar()
         val items = listOf(

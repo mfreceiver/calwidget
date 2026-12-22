@@ -30,7 +30,7 @@ import cn.vectory.calwidget.core.storage.SeriesRepository
 import cn.vectory.calwidget.data.OCCURRENCE_READ_BUDGET
 import cn.vectory.calwidget.core.storage.EventRepository
 import cn.vectory.calwidget.data.settings.SettingsRepository
-import cn.vectory.calwidget.di.AppGraph
+import cn.vectory.calwidget.di.SuiteMutationDispatcher
 import cn.vectory.calwidget.ui.navigation.Routes
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
@@ -138,6 +138,7 @@ class FullEditorViewModel @Inject constructor(
     private val settings: SettingsRepository,
     private val icsEditor: IcsEditor,
     private val savedStateHandle: SavedStateHandle,
+    private val mutationDispatcher: SuiteMutationDispatcher,
 ) : ViewModel() {
     private val systemZone: ZoneId get() = ZoneId.systemDefault()
     private val eventIdArg: String? = savedStateHandle.get<String>(Routes.ARG_EVENT_ID)?.takeIf { it != Routes.NEW_EVENT_ID }
@@ -151,6 +152,17 @@ class FullEditorViewModel @Inject constructor(
     private var initialized = false
     private var deleteSnapshot: DetailRead? = null
     private var deleteZone: ZoneId? = null
+
+    private var baseline: FullEditorUiState? = null
+    private var hasHandoff = false
+    private fun FullEditorUiState.formOnly() = copy(
+        loading = false, saving = false, deleting = false, error = null, showDeleteDialog = false,
+        calendars = emptyList(), canDelete = false, isRecurringMaster = false,
+    )
+    internal fun isDirty(state: FullEditorUiState) = !state.loading &&
+        (hasHandoff || baseline?.let { it.formOnly() != state.formOnly() } == true)
+
+    private var openedEvent: Event? = null
 
     internal fun initialize(handoff: DraftHandoff.Pending?) {
         if (initialized) return
@@ -184,21 +196,29 @@ class FullEditorViewModel @Inject constructor(
             val form = savedStateHandle.get<Bundle>(KEY_FORM)
             val restored = if (existing != null) {
                 val sourceEvent = occurrence?.seriesMasterEvent?.takeIf { validMaster } ?: existing
+                openedEvent = sourceEvent
+                if (savedStateHandle.get<String>("eventBase") == null) {
+                    savedStateHandle["eventBase"] = sourceEvent.calendarId + ":" + icsEditor.representationFingerprint(sourceEvent.icalendarData)
+                }
                 val initial = initialEditorState(sourceEvent, icsEditor, zone)
+                baseline = initial
                 form?.let {
                     // 旧版应用写出的表单没有「保留原提醒」键：按旧版口径复现同一事件的初始回显值，才能判定用户是否真的改过提醒
                     val legacyBaseline = if (it.containsKey("preserveOriginalReminders")) null else legacyEditorReminderBaseline(sourceEvent, icsEditor, zone)
                     initial.restoreForm(it, legacyBaseline)
                 } ?: initial
             } else {
-                form?.let { _state.value.restoreForm(it) }
-                    ?: loadNew(handoff, prefs.timedReminderMinutes, prefs.allDayReminder)
+                hasHandoff = handoff != null
+                val fresh = loadNew(handoff, prefs.timedReminderMinutes, prefs.allDayReminder)
+                baseline = fresh
+                form?.let { _state.value.restoreForm(it) } ?: fresh
             }
             // 已有事件所属日历若已不可编辑日程（被隐藏、变为只读或不接收日程），仍保留在候选里，保存时不静默挪到别的日历。
             val own = if (existing != null) allCalendars.firstOrNull { it.id == restored.calendarId }?.takeIf { !it.isEventEditable } else null
             val choices = editable + listOfNotNull(own)
             val selected = listOfNotNull(restored.calendarId, prefs.defaultCalendarId)
                 .firstOrNull { id -> choices.any { it.id == id } } ?: editable.firstOrNull()?.id
+            if (existing == null) baseline = baseline?.copy(calendarId = selected)
             storeForm(restored.copy(
                 loading = false, calendars = choices, calendarId = selected,
                 canDelete = deleteSnapshot != null,
@@ -322,14 +342,25 @@ class FullEditorViewModel @Inject constructor(
         val calendarId = s.calendarId ?: run { _state.update { it.copy(error = "请选择日历") }; return }
         _state.update { it.copy(saving = true, error = null) }
         viewModelScope.launch {
-            runCatching { executeEditorSave(events, s, draft, calendarId) }.onSuccess { event ->
-                AppGraph.widgetRerender?.invoke()
-                AppGraph.requestSyncIfConfigured()
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    val base = openedEvent
+                    if (!s.isNew) {
+                        check(base != null && savedStateHandle.get<String>("eventBase") ==
+                            base.calendarId + ":" + icsEditor.representationFingerprint(base.icalendarData)) {
+                            "日程已变化，请复制修改后重新打开"
+                        }
+                    }
+                    executeEditorSave(events, s, draft, calendarId, base).also {
+                        mutationDispatcher.notifyChanged()
+                    }
+                }
+            }.onSuccess { event ->
                 _state.update { it.copy(saving = false, deleted = false) }
                 savedFlow.value = event.id
             }.onFailure { e ->
                 if (e is CancellationException) throw e
-                _state.update { it.copy(saving = false, error = "保存失败") }
+                _state.update { it.copy(saving = false, error = if (e is IllegalStateException) "日程可能已变化，请复制修改后重新打开" else "保存失败") }
             }
         }
     }
@@ -354,8 +385,7 @@ class FullEditorViewModel @Inject constructor(
                         is OccurrenceId.Recurring -> series.deleteSeries(id.seriesKey, snapshot.expectedRows, zone, now)
                     }.also {
                         if (it == MutationResult.Applied) {
-                            AppGraph.widgetRerender?.invoke()
-                            AppGraph.requestSyncIfConfigured()
+                            mutationDispatcher.notifyChanged()
                         }
                     }
                 }
@@ -504,8 +534,8 @@ internal fun editorDraftOf(s: FullEditorUiState, recurrence: RruleEdit): EventDr
 }
 
 /** 实际落库（[FullEditorViewModel.save] 的写路径）：编辑 + 换日历在同一事务内完成，只重写一次 ical、只合并一次 outbox。 */
-internal fun executeEditorSave(events: EventRepository, s: FullEditorUiState, draft: EventDraft, calendarId: String): Event =
-    if (s.isNew) events.create(calendarId, draft) else events.update(checkNotNull(s.eventId), draft, targetCalendarId = calendarId)
+internal fun executeEditorSave(events: EventRepository, s: FullEditorUiState, draft: EventDraft, calendarId: String, expected: Event? = null): Event =
+    if (s.isNew) events.create(calendarId, draft) else events.update(checkNotNull(s.eventId), draft, targetCalendarId = calendarId, expected = expected)
 
 /** 把 DISPLAY VALARM 映射为全天提醒预设（当天 09:00 / 前一天 21:00），否则按相对开始时间折算。 */
 internal fun ParsedValarm.toAllDayReminder(startDate: LocalDate): ReminderSpec.AllDayAt? {

@@ -209,14 +209,14 @@ class EditorFormStateTest {
             assertTrue(cleared.reminders.isEmpty())
 
             // 显式修改提醒 → false，并按新选择生成提醒
-            val vm2 = editor(rotated, null)
+            val vm2 = editor(rotated.parcelCopy(), null)
             assertTrue(vm2.loaded().preserveOriginalReminders)
             instrumentation.runOnMainSync { vm2.onReminderMinutes(30) }
             assertFalse(vm2.state.value.preserveOriginalReminders)
             assertEquals(listOf(ReminderSpec.BeforeStart(30)), vm2.draft()!!.reminders)
 
             // 切换全天：同值不清除，语义改变才清除
-            val vm3 = editor(rotated, null)
+            val vm3 = editor(rotated.parcelCopy(), null)
             vm3.loaded()
             instrumentation.runOnMainSync {
                 vm3.onAllDayChange(false)
@@ -512,6 +512,7 @@ class EditorFormStateTest {
         instrumentation.runOnMainSync {
             vm = FullEditorViewModel(
                 AppGraph.events, AppGraph.calendars, AppGraph.series, AppGraph.settingsRepository, DefaultIcsEditor(), handle,
+                (instrumentation.targetContext.applicationContext as cn.vectory.calwidget.CalWidgetApplication).mutationDispatcher,
             )
             vm.initialize(initial)
         }

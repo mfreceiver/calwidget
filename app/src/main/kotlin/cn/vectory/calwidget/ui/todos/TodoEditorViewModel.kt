@@ -19,7 +19,6 @@ import cn.vectory.calwidget.core.model.TodoListPolicy
 import cn.vectory.calwidget.core.storage.AccountRepository
 import cn.vectory.calwidget.core.storage.CalendarRepository
 import cn.vectory.calwidget.core.storage.SqlDatabase
-import cn.vectory.calwidget.core.storage.TodoOutboxRepository
 import cn.vectory.calwidget.core.storage.TodoRecurrenceOpRepository
 import cn.vectory.calwidget.core.storage.TodoRecord
 import cn.vectory.calwidget.core.storage.TodoRepository
@@ -191,18 +190,20 @@ class TodoEditorViewModel @Inject constructor(
     private val settingsRepository: SettingsRepository,
     private val syncCoordinator: SyncCoordinator,
     private val mutationDispatcher: SuiteMutationDispatcher,
+    private val calendars: CalendarRepository = CalendarRepository(db),
+    private val todos: TodoRepository = TodoRepository(db),
+    private val recurrenceOps: TodoRecurrenceOpRepository = TodoRecurrenceOpRepository(db),
+    private val editor: VTodoEditor = VTodoEditor(),
 ) : ViewModel() {
-
-    private val calendars = CalendarRepository(db)
-    private val todos = TodoRepository(db)
-    private val outbox = TodoOutboxRepository(db)
-    private val recurrenceOps = TodoRecurrenceOpRepository(db)
-    private val editor = VTodoEditor()
 
     private val _state = MutableStateFlow(TodoEditorUiState())
     val state: StateFlow<TodoEditorUiState> = _state.asStateFlow()
 
-    private var existingRecord: TodoRecord? = null
+    private var baseline: TodoEditorDraftSnapshot? = null
+    private var hasHandoff = false
+    internal fun isDirty(state: TodoEditorUiState) = state.initialized &&
+        (hasHandoff || baseline?.let { it.copy(fallbackConsumed = true) != state.toDraftSnapshot().copy(fallbackConsumed = true) } == true)
+
     private var initInProgress = false
     private var targetsGeneration = 0
     private var lastCandidates: List<Calendar> = emptyList()
@@ -321,6 +322,8 @@ class TodoEditorViewModel @Inject constructor(
                         reminderOverridden = false,
                         fallbackMessage = fallback,
                     )
+                    baseline = base.toDraftSnapshot()
+                    hasHandoff = handoff != null && restoredSnapshot != null
                     val merged = applyRestoredSnapshot(base, restoredSnapshot, currentAccountGeneration)
                     initInProgress = false
                     _state.value = merged
@@ -427,7 +430,9 @@ class TodoEditorViewModel @Inject constructor(
                     val allChoices = buildCalendarChoices(result.candidates, result.calendar)
                     lastCandidates = result.candidates
                     currentAccountGeneration = result.account?.accountGeneration
-                    existingRecord = rec
+                    if (savedStateHandle.get<String>("todoBase") == null) {
+                        savedStateHandle["todoBase"] = rec.calendarId + ":" + editor.representationFingerprint(rec.icalendarData)
+                    }
                     val base = TodoEditorUiState(
                         loading = false,
                         initialized = true,
@@ -474,6 +479,8 @@ class TodoEditorViewModel @Inject constructor(
                         reminderOverridden = false,
                         fallbackMessage = null,
                     )
+                    baseline = base.toDraftSnapshot()
+                    hasHandoff = handoff != null && restoredSnapshot != null
                     val merged = applyRestoredSnapshot(base, restoredSnapshot, currentAccountGeneration)
                     initInProgress = false
                     _state.value = merged
@@ -564,7 +571,6 @@ class TodoEditorViewModel @Inject constructor(
             }
             currentAccountGeneration = loaded.account?.accountGeneration
             lastCandidates = loaded.candidates
-            existingRecord = loaded.existing
             _state.update { current ->
                 val originalCal = if (current.isNew) null else {
                     loaded.allCalendars.firstOrNull { it.id == current.originalCalendarId }
@@ -706,7 +712,6 @@ class TodoEditorViewModel @Inject constructor(
             }
             currentAccountGeneration = loaded.account?.accountGeneration
             lastCandidates = loaded.candidates
-            existingRecord = loaded.existing ?: existingRecord
             _state.update { state ->
                 if (state.calendarId != nextCalendarId) return@update state
                 val originalCal = if (state.isNew) null else {
@@ -840,6 +845,7 @@ class TodoEditorViewModel @Inject constructor(
                     syncCoordinator.runExclusive {
                         result = performSave(frozen, trimmedTitle)
                     }
+                    if (result == SaveResult.Success) mutationDispatcher.notifyChanged()
                     result
                 } catch (e: CancellationException) {
                     throw e
@@ -860,13 +866,8 @@ class TodoEditorViewModel @Inject constructor(
 
             when (outcome) {
                 SaveResult.Success -> {
-                    // 先交给应用级分发器，再允许编辑页退出。上传由分发器异步调度。
-                    try {
-                        mutationDispatcher.notifyChanged()
-                    } finally {
-                        _state.update { it.copy(saving = false, saved = true) }
-                        persist()
-                    }
+                    _state.update { it.copy(saving = false, saved = true) }
+                    persist()
                 }
                 is SaveResult.Failed -> {
                     _state.update { it.copy(saving = false, error = outcome.message) }
@@ -933,6 +934,9 @@ class TodoEditorViewModel @Inject constructor(
         if (existing.isDeleted || existing.isQuarantined) {
             return SaveResult.Failed("当前状态不允许保存")
         }
+        if (savedStateHandle.get<String>("todoBase") != existing.calendarId + ":" + editor.representationFingerprint(existing.icalendarData)) {
+            return SaveResult.Failed("待办已变化，请复制修改后重新打开")
+        }
         if (existing.calendarId != s.originalCalendarId) {
             return SaveResult.Failed("待办所在清单已变化，请重新打开", refreshTargets = true)
         }
@@ -996,6 +1000,8 @@ class TodoEditorViewModel @Inject constructor(
             targetCalendarId = if (isMoving) targetCalendarId else null,
             targetHref = nextHref,
             rruleChanged = rruleChanged,
+            expectedIcalendarData = existing.icalendarData,
+            expectedCalendarId = existing.calendarId,
         )
         return SaveResult.Success
     }

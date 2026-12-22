@@ -88,6 +88,38 @@ class TodoStorageTest {
     }
 
     @Test
+    fun conflictDecisionRequiresTheExactLocalAndRemoteSnapshots() {
+        val h = Harness()
+        val row = h.insertRawTodo("review")
+        h.db.transaction { it.exec("UPDATE todos SET sync_status = 'CONFLICT', conflict_remote_deleted = 1 WHERE id = ?", row.id) }
+        val shown = checkNotNull(h.todos.get(row.id))
+        h.db.transaction { it.exec("UPDATE todos SET conflict_remote_deleted = 0, conflict_remote_ics = 'changed' WHERE id = ?", row.id) }
+        val latest = h.todos.get(row.id)
+        assertThrows(IllegalStateException::class.java) { h.todos.resolveConflictKeepLocal(row.id, expected = shown) }
+        assertThrows(IllegalStateException::class.java) { h.todos.resolveConflictKeepRemote(row.id, expected = shown) }
+        assertThrows(IllegalStateException::class.java) {
+            h.todos.resolveConflictSaveAsCopy(row.id, "copy", "/cal/1/copy.ics", "copy", expected = shown)
+        }
+        assertEquals(latest, h.todos.get(row.id))
+        assertTrue(h.outbox.listAll().isEmpty())
+    }
+
+    @Test
+    fun staleWidgetCannotReopenCompletedTodoOrDeleteMovedTask() {
+        val h = Harness()
+        val shown = h.insertRawTodo("review")
+        val actions = cn.vectory.calwidget.core.sync.TodoActions(h.todos, cn.vectory.calwidget.core.ical.VTodoEditor(),
+            cn.vectory.calwidget.core.sync.VTodoRecurrenceAdvancer(h.db, CalendarRepository(h.db), h.todos, h.outbox, h.recurrenceOps))
+        h.db.transaction { it.exec("UPDATE todos SET status = 'COMPLETED', icalendar_data = 'updated' WHERE id = ?", shown.id) }
+        actions.setCompleted(shown, true)
+        assertEquals("COMPLETED", h.todos.get(shown.id)?.status)
+        h.db.transaction { it.exec("UPDATE todos SET calendar_id = 'cal-2' WHERE id = ?", shown.id) }
+        assertThrows(IllegalStateException::class.java) { actions.setCompleted(shown, true) }
+        assertThrows(IllegalStateException::class.java) { h.todos.markDeletedLocal(shown.id, shown) }
+        assertTrue(h.outbox.listAll().isEmpty())
+    }
+
+    @Test
     fun userWritesRecheckListPermissionsAndLeaveSyncAvailable() {
         for (column in listOf("is_visible", "is_local_readonly", "remote_readonly", "todos_enabled", "remote_missing")) {
             val h = Harness()

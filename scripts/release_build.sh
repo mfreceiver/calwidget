@@ -317,6 +317,9 @@ else
   [[ -f "$REPO_ROOT/local.properties" ]] && cp -- "$REPO_ROOT/local.properties" "$CHECKOUT_DIR/local.properties"
   BUILD_ROOT="$CHECKOUT_DIR"
 fi
+log "验证架构依赖与基线"
+( cd "$BUILD_ROOT" && python3 scripts/verify_arch_guard.py --check-baseline-tightness --verify-links ) \
+  > "$EVIDENCE_DIR/arch-guard.log" 2>&1 || fail "架构守卫失败（$EVIDENCE_DIR/arch-guard.log）"
 log "验证发版门禁脚本"
 PYTHONDONTWRITEBYTECODE=1 python3 "$BUILD_ROOT/scripts/verify_release_gate.py" self-test "$BUILD_ROOT/scripts" \
   > "$EVIDENCE_DIR/gate-self-test.log" 2>&1 || fail "发版门禁自测失败（$EVIDENCE_DIR/gate-self-test.log）"

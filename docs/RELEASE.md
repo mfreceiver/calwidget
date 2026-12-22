@@ -1,5 +1,8 @@
 # CalWidget 发版流程
 
+正式构建会在构建根目录执行 `python3 scripts/verify_arch_guard.py --check-baseline-tightness --verify-links`。依赖违规时在构建与归档前停止，检查记录见证据目录的 `arch-guard.log`。
+
+
 > 流程骨架学习自同生态项目 `dshdroid`（`~/home_projects/dshdroid/scripts/release_build.sh`），按本项目「单 arm64 产物、
 > 无 mTLS PKI、纯个人自用」裁剪；所有硬纪律原样保留。**本文是发版的唯一操作说明**，与 `AGENTS.md`「发版纪律」一节互相引用。
 

@@ -79,6 +79,8 @@ class CalWidgetApplication : Application() {
     @Inject lateinit var outbox: OutboxRepository
     @Inject lateinit var calDavClient: CalDavClient
     @Inject lateinit var db: SqlDatabase
+    @Inject lateinit var todos: TodoRepository
+    @Inject lateinit var todoEditor: VTodoEditor
     @Inject lateinit var mutationDispatcher: SuiteMutationDispatcher
     @Inject lateinit var todoListManager: TodoListManager
     @Inject lateinit var todoListEffects: TodoListEffects
@@ -94,7 +96,7 @@ class CalWidgetApplication : Application() {
         applyAppCompatNightModeOnce(runBlocking { settingsRepository.current().themeMode })
         AppGraph.install(
             this, credentialStore, settingsRepository, syncCoordinator, events, series, snoozes, fired, calendars, outbox, calDavClient,
-            todos = TodoRepository(db), todoEditor = VTodoEditor(),
+            todos = todos, todoEditor = todoEditor,
         )
         // 清单管理在协调器锁内登记的「清单已变化」通知统一在锁外送回套件（刷新挂件 / 提醒链 / 按需首拉）
         syncCoordinator.listEffects = todoListEffects
@@ -112,7 +114,10 @@ class CalWidgetApplication : Application() {
             ReminderScheduler.rescheduleAll(this)
         }
         // 手动 / 重置同步时通讯录由系统 SyncAdapter 独占执行：接管开启则同步加急请求一次（系统调度之外给用户即时反馈）
-        AppGraph.installHooks(rerender, ::requestContactsSystemSync, ::onAccountCleared)
+        AppGraph.installHooks(rerender, ::requestContactsSystemSync, ::onAccountCleared) {
+            WidgetUpdater.update(this).join()
+            ReminderScheduler.rescheduleNow(this)
+        }
         ContactsSyncAdapterRuntime.syncRequester = ::requestContactsSystemSync
         mutationDispatcher.onMutated = rerender
         ReminderScheduler.rescheduleAll(this)
@@ -175,13 +180,35 @@ class CalWidgetApplication : Application() {
         }
     }
 
-    /**
-     * 系统通讯录数据变化（用户在系统联系人 App 增删改）经去抖后走到这里：本应用 SyncAdapter 刚结束的镜像写入
-     * 也会触发同一通知，刚结束的那一次运行写出的变化不再回环请求一次同步（期间的真实用户修改由周期同步兜底）。
-     */
+    private var pendingContactsCheck: kotlinx.coroutines.Job? = null
+
+    /** 合并镜像写入通知，静默窗口后仅为同一账户的真实脏行请求同步。 */
+    @Synchronized
     private fun requestContactsSyncAfterSystemChange(username: String) {
-        if (!ContactsChangeGate.shouldRequest(SystemClock.elapsedRealtime(), ContactsSyncAdapterRuntime.lastRunFinishedAtMs, SYNC_SETTLE_WINDOW_MS)) return
-        requestContactsSystemSync(username)
+        pendingContactsCheck?.cancel()
+        pendingContactsCheck = appScope.launch {
+            try {
+                val generation = AccountRepository(db).get()?.accountGeneration ?: return@launch
+                val finished = ContactsSyncAdapterRuntime.lastRunFinishedAtMs
+                val now = SystemClock.elapsedRealtime()
+                if (!ContactsChangeGate.shouldRequest(now, finished, SYNC_SETTLE_WINDOW_MS)) {
+                    kotlinx.coroutines.delay((finished + SYNC_SETTLE_WINDOW_MS - now).coerceAtLeast(1))
+                    val dirty = contentResolver.query(
+                        android.provider.ContactsContract.RawContacts.CONTENT_URI,
+                        arrayOf("_id"), "account_type = ? AND account_name = ? AND (dirty = 1 OR deleted = 1)",
+                        arrayOf(getString(R.string.account_type), username), null,
+                    )?.use { it.moveToFirst() } == true
+                    if (!dirty) return@launch
+                }
+                if (credentialStore.get()?.username == username && AccountRepository(db).get()?.accountGeneration == generation) {
+                    requestContactsSystemSync(username)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "系统通讯录变更检查失败：${e.javaClass.simpleName}")
+            }
+        }
     }
 
     /** 启动及系统同步状态变化时主动对账账户与开关；基于 AccountManager 持久化 `calw_gen` 判定重建/换绑并递增 `account_generation`（绝不生成远端删除）。 */

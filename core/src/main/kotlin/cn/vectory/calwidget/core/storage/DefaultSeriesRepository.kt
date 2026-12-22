@@ -27,8 +27,14 @@ class DefaultSeriesRepository(private val db: SqlDatabase) : SeriesRepository {
     private val expander = DefaultSeriesExpander()
     private val mutations = SeriesMutations(db, assembler, expander)
 
-    override fun query(window: QueryWindow, zone: ZoneId, budget: ExpansionBudget): AgendaRead {
-        val snapshot = read()
+    override fun query(window: QueryWindow, zone: ZoneId, budget: ExpansionBudget) =
+        queryAgenda(window, zone, budget, includeFired = true)
+
+    override fun queryDisplay(window: QueryWindow, zone: ZoneId, budget: ExpansionBudget) =
+        queryAgenda(window, zone, budget, includeFired = false)
+
+    private fun queryAgenda(window: QueryWindow, zone: ZoneId, budget: ExpansionBudget, includeFired: Boolean): AgendaRead {
+        val snapshot = read(includeFired = includeFired)
         val assemblies = assembler.assemble(snapshot.rows, zone)
         val guard = BudgetGuard(budget)
         val occurrences = ArrayList<ResolvedOccurrence>()
@@ -46,7 +52,7 @@ class DefaultSeriesRepository(private val db: SqlDatabase) : SeriesRepository {
         val completeness = if (reasons.isEmpty()) Completeness.Complete else Completeness.Partial(snapshotSet(reasons))
         return AgendaRead(
             snapshot.calendars, ExpansionResult(snapshotList(occurrences), completeness), snapshot.firedAtMs,
-            verifyLegacyFired(LegacySeriesGroups(assemblies), occurrences, snapshot.firedAtMs, expander, guard),
+            if (includeFired) verifyLegacyFired(LegacySeriesGroups(assemblies), occurrences, snapshot.firedAtMs, expander, guard) else emptySet(),
         )
     }
 
@@ -157,7 +163,7 @@ class DefaultSeriesRepository(private val db: SqlDatabase) : SeriesRepository {
         )
     }
 
-    private fun read(calendarId: String? = null, eventId: String? = null): ReadSnapshot = db.transaction { tx ->
+    private fun read(calendarId: String? = null, eventId: String? = null, includeFired: Boolean = true): ReadSnapshot = db.transaction { tx ->
         val legacyRow = eventId?.let {
             tx.selectEvent("id = ? AND $LIVE_EVENT", it) ?: return@transaction ReadSnapshot()
         }
@@ -174,7 +180,7 @@ class DefaultSeriesRepository(private val db: SqlDatabase) : SeriesRepository {
         } else {
             tx.selectEvents("$LIVE_EVENT AND calendar_id = ?", arrayOf(requestedCalendar), orderBy = "id")
         }
-        val fired = tx.query("SELECT reminder_key, fired_at_ms FROM fired_reminders") { it.string(0) to it.long(1) }.toMap()
+        val fired = if (!includeFired) emptyMap() else tx.query("SELECT reminder_key, fired_at_ms FROM fired_reminders") { it.string(0) to it.long(1) }.toMap()
         ReadSnapshot(snapshotMap(calendars.associateBy { it.id }), snapshotList(rows), snapshotMap(fired))
     }
 

@@ -23,4 +23,5 @@
     <string name="fusion_widget_desc">逾期待办、未来 7 天日程与待办混排及无截止日期待办</string>
     <string name="todo_widget_empty">暂无未完成待办</string>
     <string name="fusion_widget_empty">暂无日程与待办</string>
+    <string name="widget_conflict_description">存在同步冲突</string>
 </resources>

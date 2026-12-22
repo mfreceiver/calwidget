@@ -41,6 +41,9 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -76,6 +79,7 @@ fun TodoDetailSheet(
     checklistSaving: Boolean,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
+    onCompare: () -> Unit = {},
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val todo = item.todo
@@ -83,8 +87,8 @@ fun TodoDetailSheet(
     val isReadonly = calendar?.isReadonly == true
     val isQuarantined = todo.isQuarantined
     val isCompleted = todo.isCompletedOrCancelled()
-    val canMutate = !isReadonly && !isQuarantined && !checklistSaving
-    val canDelete = !isReadonly && !item.hasActiveRecurrenceOp && !checklistSaving
+    val canMutate = todo.syncStatus != ResourceSyncStatus.CONFLICT && !isReadonly && !isQuarantined && !checklistSaving
+    val canDelete = todo.syncStatus != ResourceSyncStatus.CONFLICT && !isReadonly && !item.hasActiveRecurrenceOp && !checklistSaving
     val accent = CalendarColors.parse(calendar?.effectiveColor)
     val priority = TodoPriorityLevel.fromRfc(todo.priority)
     val syncBadge = formatTodoSyncBadge(todo)
@@ -148,11 +152,12 @@ fun TodoDetailSheet(
                 WarningBanner(formatQuarantineReason(todo.quarantineReason.orEmpty()))
             } else if (todo.syncStatus == ResourceSyncStatus.CONFLICT) {
                 val msg = if (todo.conflictRemoteDeleted) {
-                    "同步冲突：远端已删除该待办，请在同步设置中处理。"
+                    "同步冲突：远端已删除该待办。"
                 } else {
-                    "同步冲突：远端已修改该待办，请在同步设置中处理。"
+                    "同步冲突：远端已修改该待办。"
                 }
                 WarningBanner(msg)
+                TextButton(onClick = onCompare) { Text("比较版本") }
             } else if (todo.syncStatus == ResourceSyncStatus.ERROR) {
                 WarningBanner("同步失败：${safeStoredPushError(todo.lastError)}")
             }
@@ -208,10 +213,16 @@ fun TodoDetailSheet(
                     if (checklistItems.isNotEmpty()) {
                         Text("清单", style = MaterialTheme.typography.labelSmall)
                         checklistItems.forEachIndexed { index, checklistItem ->
-                            Row(verticalAlignment = Alignment.CenterVertically) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().toggleable(
+                                    value = checklistItem.checked, enabled = canMutate, role = Role.Checkbox,
+                                    onValueChange = { onToggleChecklistItem(index) },
+                                ).padding(vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
                                 Checkbox(
                                     checked = checklistItem.checked,
-                                    onCheckedChange = { onToggleChecklistItem(index) },
+                                    onCheckedChange = null,
                                     enabled = canMutate && !checklistSaving,
                                 )
                                 Text(checklistItem.text, style = MaterialTheme.typography.bodyMedium)

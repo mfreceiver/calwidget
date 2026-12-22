@@ -78,6 +78,8 @@ sealed interface MutationResult {
 interface SeriesRepository {
     fun query(window: QueryWindow, zone: ZoneId, budget: ExpansionBudget): AgendaRead
     /** [triggerFrom] 含端点，[triggerTo] 不含端点。按触发时刻选出候选。 */
+    /** 仅用于展示，不加载投递历史。 */
+    fun queryDisplay(window: QueryWindow, zone: ZoneId, budget: ExpansionBudget): AgendaRead = query(window, zone, budget)
     fun queryReminderCandidates(triggerFrom: Instant, triggerTo: Instant, zone: ZoneId, budget: ExpansionBudget): ReminderRead
     fun lookup(id: OccurrenceId, zone: ZoneId, budget: ExpansionBudget): DetailRead
     fun resolveLegacy(ref: LegacyOccurrenceRef, zone: ZoneId, budget: ExpansionBudget): LegacyResolveResult

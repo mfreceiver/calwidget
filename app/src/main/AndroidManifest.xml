@@ -54,6 +54,15 @@
             android:theme="@style/Theme.CalWidget.FloatingCard"
             android:windowSoftInputMode="adjustResize" />
 
+        <activity
+            android:name=".ui.quickcreate.QuickCreateActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:launchMode="singleInstance"
+            android:theme="@style/Theme.CalWidget.FloatingCard"
+            android:windowSoftInputMode="adjustResize" />
+
         <!-- 挂件行 / 通知：只读查看卡片 -->
         <activity
             android:name=".widget.WidgetEventDetailActivity"

@@ -108,6 +108,10 @@ class QuickCreateSessionsTest {
             compose.onNodeWithContentDescription("保存").assertIsDisplayed()
             compose.onNodeWithContentDescription("开始时间 14:30").assertIsDisplayed()
             scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
+            compose.onNodeWithText("继续编辑").performClick()
+            compose.onNodeWithContentDescription("开始时间 14:30").assertIsDisplayed()
+            scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
+            compose.onNodeWithText("放弃修改").performClick()
             compose.onNodeWithContentDescription("保存").assertDoesNotExist()
             compose.onNodeWithText("新建日程").assertDoesNotExist()
         }
@@ -158,6 +162,7 @@ class QuickCreateSessionsTest {
             scenario.recreate()
             assertEditor()
             compose.onNodeWithContentDescription("关闭").performClick()
+            compose.onNodeWithText("放弃修改").performClick()
             compose.onNodeWithContentDescription("完整模式").assertDoesNotExist()
             scenario.onActivity { it.startActivity(DeepLink.intent(context, Routes.editor(Routes.NEW_EVENT_ID))) }
             compose.waitUntil(5_000) { compose.onAllNodesWithContentDescription("日程标题").fetchSemanticsNodes().size == 1 }
@@ -263,6 +268,10 @@ class QuickCreateSessionsTest {
             scenario.recreate()
             title.assertTextContains(pending.title)
             compose.onNodeWithContentDescription("关闭").performClick()
+            compose.onNodeWithText("继续编辑").performClick()
+            title.assertTextContains(pending.title)
+            compose.onNodeWithContentDescription("关闭").performClick()
+            compose.onNodeWithText("放弃修改").performClick()
             title.assertDoesNotExist()
             scenario.onActivity {
                 it.startActivity(DeepLink.intent(context, route).putExtra(DraftHandoff.EXTRA_HANDOFF, "invalid"))

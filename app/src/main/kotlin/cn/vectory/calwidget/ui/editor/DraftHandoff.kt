@@ -7,6 +7,7 @@ import java.time.LocalTime
 
 /** 从快捷创建交给目标编辑器导航项的草稿。 */
 object DraftHandoff {
+    const val EXTRA_TODO = "todoQuickHandoff"
     const val KEY_HANDOFF = "quick_create_handoff"
     const val EXTRA_HANDOFF = "cn.vectory.calwidget.extra.DRAFT_HANDOFF"
 

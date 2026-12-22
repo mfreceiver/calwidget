@@ -115,6 +115,7 @@ fun TodoEditorScreen(
 ) {
     val vm: TodoEditorViewModel = hiltViewModel()
     val state by vm.state.collectAsStateWithLifecycle()
+    val exit = cn.vectory.calwidget.ui.editor.editorExit(vm.isDirty(state), state.saving, onCancelled)
     val snackbarHostState = remember { SnackbarHostState() }
     val lifecycleOwner = LocalLifecycleOwner.current
     var datePickerFor by remember { mutableStateOf<String?>(null) }
@@ -207,7 +208,7 @@ fun TodoEditorScreen(
             TopAppBar(
                 title = { Text(if (state.isNew) "新建待办" else "编辑待办") },
                 navigationIcon = {
-                    IconButton(onClick = onCancelled) {
+                    IconButton(onClick = exit) {
                         Icon(Icons.Outlined.Close, contentDescription = "关闭")
                     }
                 },

@@ -272,10 +272,12 @@ class TodoRepository(
         targetHref: String? = null,
         rruleChanged: Boolean = false,
         expectedIcalendarData: String? = null,
+        expectedCalendarId: String? = null,
     ): TodoRecord {
         val now = clock()
         return db.transaction { tx ->
             val existing = tx.selectTodoById(id) ?: throw NoSuchElementException("待办不存在：$id")
+            check(expectedCalendarId == null || existing.calendarId == expectedCalendarId) { "所属清单已变化，请重新打开" }
             check(expectedIcalendarData == null || existing.icalendarData == expectedIcalendarData) { "待办已发生变化，请刷新后重试" }
             check(!existing.isQuarantined) { "隔离待办只读，禁止修改：${existing.quarantineReason}" }
             check(!existing.isDeleted) { "已删除待办禁止修改：$id" }
@@ -377,11 +379,12 @@ class TodoRepository(
      * 主任务存在活跃 `todo_recurrence_ops` 时禁止删除并抛出 `IllegalStateException`。
      * 若与尚未上云的 `CREATE` 抵消且无未拒 PUT 尝试，则物理删除 outbox 与待办行并返回 `null`。
      */
-    fun markDeletedLocal(id: String): TodoRecord? {
+    fun markDeletedLocal(id: String, expected: TodoRecord? = null): TodoRecord? {
         val now = clock()
         return db.transaction { tx ->
             val existing = tx.selectTodoById(id) ?: return@transaction null
             tx.requireUserTodoWritable(existing.calendarId)
+            check(expected == null || existing == expected) { "待办已变化，请重新打开" }
             check(!tx.hasActiveRecurrenceOp(existing.id)) { "主任务存在活跃重复推进操作，禁止删除：$id" }
             val merged = outbox.enqueueInTx(
                 tx = tx,
@@ -697,9 +700,15 @@ class TodoRepository(
         id: String,
         newTargetHrefForRecreate: String? = null,
         approvedRemoteContentFp: String? = null,
+        expected: TodoRecord? = null,
     ): TodoRecord {
         val now = clock()
         return db.transaction { tx ->
+            if (expected != null) {
+                check(tx.selectTodoById(id) == expected && !tx.hasActiveRecurrenceOp(id)) {
+                    "版本或重复推进状态已变化，请重新比较"
+                }
+            }
             val existing = tx.selectTodoById(id) ?: throw NoSuchElementException("待办不存在：$id")
             check(existing.syncStatus == ResourceSyncStatus.CONFLICT || existing.syncStatus == ResourceSyncStatus.ERROR) {
                 "待办当前不是冲突/错误状态：${existing.syncStatus}"
@@ -778,9 +787,15 @@ class TodoRepository(
         id: String,
         fields: TodoFields = TodoFields(),
         contentFp: String? = null,
+        expected: TodoRecord? = null,
     ): TodoRecord? {
         val now = clock()
         return db.transaction { tx ->
+            if (expected != null) {
+                check(tx.selectTodoById(id) == expected && !tx.hasActiveRecurrenceOp(id)) {
+                    "版本或重复推进状态已变化，请重新比较"
+                }
+            }
             tx.applyKeepRemote(id, fields, contentFp, now)
         }
     }
@@ -795,11 +810,17 @@ class TodoRepository(
         remoteFields: TodoFields = TodoFields(),
         remoteContentFp: String? = null,
         copyId: String = ids(),
+        expected: TodoRecord? = null,
     ): TodoCopyResult {
         require(newUid.isNotBlank()) { "副本 UID 不能为空" }
         require(newTargetHref.isNotBlank()) { "副本 targetHref 不能为空" }
         val now = clock()
         return db.transaction { tx ->
+            if (expected != null) {
+                check(tx.selectTodoById(id) == expected && !tx.hasActiveRecurrenceOp(id)) {
+                    "版本或重复推进状态已变化，请重新比较"
+                }
+            }
             val existing = tx.selectTodoById(id) ?: throw NoSuchElementException("待办不存在：$id")
             tx.requireUserTodoWritable(existing.calendarId, newTask = true)
             val resolved = tx.applyKeepRemote(id, remoteFields, remoteContentFp, now)
@@ -1038,10 +1059,12 @@ class TodoRepository(
         expectedNextRrule: String?,
         archiveId: String = ids(),
         expectedMasterIcalendarData: String? = null,
+        expectedCalendarId: String? = null,
     ): Triple<TodoRecord, TodoRecord, TodoRecurrenceOpRecord> {
         val now = clock()
         return db.transaction { tx ->
             val master = tx.selectTodoById(masterId) ?: throw NoSuchElementException("待办不存在：$masterId")
+            check(expectedCalendarId == null || master.calendarId == expectedCalendarId) { "所属清单已变化，请重新打开" }
             check(expectedMasterIcalendarData == null || master.icalendarData == expectedMasterIcalendarData) { "待办已发生变化，请刷新后重试" }
             check(!master.isQuarantined) { "隔离待办只读，禁止完成推进：${master.quarantineReason}" }
             check(!master.isDeleted) { "已删除待办禁止完成推进：$masterId" }

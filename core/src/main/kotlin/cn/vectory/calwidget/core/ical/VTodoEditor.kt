@@ -1,6 +1,5 @@
 package cn.vectory.calwidget.core.ical
 
-import cn.vectory.calwidget.core.domain.TodoChecklist
 import java.security.MessageDigest
 import java.util.Collections
 import java.time.DateTimeException
@@ -353,6 +352,16 @@ class VTodoEditor(
         lines += IcsContentLine.end("VTODO")
         lines += IcsContentLine.end("VCALENDAR")
         return IcsDocument(lines).serialize()
+    }
+
+    /** 冲突另存副本，只替换主任务的 UID，保留扩展属性与提醒。 */
+    fun copyWithUid(ics: String, uid: String?, newUid: String, now: Instant, zone: ZoneId): String {
+        require(newUid.isNotBlank())
+        val ctx = locateEditable(ics, uid, zone)
+        val editor = TodoComponentEditor(ctx.node.bodyLines.toMutableList())
+        editor.setTextProp("UID", newUid)
+        bumpRevision(editor, now)
+        return rebuild(ctx.doc, ctx.node, editor.body).serialize(preserveFolding = true)
     }
 
     /** 只修改备注并更新修订信息，保留其他属性和提醒。 */
@@ -1094,6 +1103,7 @@ object VTodoRecurrenceMath {
         uid: String,
         completedAt: Instant,
         systemZone: ZoneId = ZoneId.systemDefault(),
+        nextDescription: (String) -> String = { it },
     ): VTodoRecurrenceNext {
         val inspection = editor.inspectDocument(ics)
         if (inspection.quarantineReason != null) {
@@ -1202,7 +1212,7 @@ object VTodoRecurrenceMath {
         }
         masterEditor.prop("DESCRIPTION")?.let { description ->
             val original = IcsText.unescape(description.value)
-            val reset = TodoChecklist.reset(original)
+            val reset = nextDescription(original)
             if (reset != original) masterEditor.setTextProp("DESCRIPTION", reset)
         }
         markActive(masterEditor)

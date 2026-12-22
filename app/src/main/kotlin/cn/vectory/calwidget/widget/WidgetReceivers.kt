@@ -78,7 +78,23 @@ object WidgetUpdater {
     private val fusionReceivers = listOf(FusionWidget4x2Receiver::class.java)
 
     /** 异步入口（应用内：打开应用 / 增删改 / 日历显隐 / 同步结束）。各规格互不影响，失败只记日志。 */
-    fun update(context: Context) = scope.launch {
+    private val requested = java.util.concurrent.atomic.AtomicLong()
+    private val asyncMutex = Mutex()
+    private var rendered = 0L
+
+    fun update(context: Context): kotlinx.coroutines.Job {
+        val ticket = requested.incrementAndGet()
+        return scope.launch {
+            asyncMutex.withLock {
+                if (ticket <= rendered) return@withLock
+                val through = requested.get()
+                updateOnce(context.applicationContext)
+                rendered = through
+            }
+        }
+    }
+
+    private suspend fun updateOnce(context: Context) {
         try {
             refreshAll(context)
         } catch (e: CancellationException) {
@@ -130,19 +146,20 @@ object WidgetUpdater {
     ) {
         if (agendaTargets.isEmpty() && todoTargets.isEmpty() && fusionTargets.isEmpty()) return
         mutex.withLock {
-            val currentZone = ZoneId.systemDefault()
+            val round = WidgetTodoLoader.Round()
+            val currentZone = round.zone
             val agendaLoaded = if (agendaTargets.isNotEmpty()) {
-                WidgetAgendaLoader.load(ctx)?.takeIf { it.zone == currentZone }
+                WidgetAgendaLoader.load(ctx, round)?.takeIf { it.zone == currentZone }
             } else {
                 null
             }
             val todoLoaded = if (todoTargets.isNotEmpty()) {
-                WidgetTodoLoader.loadTodo(ctx)?.takeIf { it.zone == currentZone }
+                WidgetTodoLoader.loadTodo(ctx, round)?.takeIf { it.zone == currentZone }
             } else {
                 null
             }
             val fusionLoaded = if (fusionTargets.isNotEmpty()) {
-                WidgetTodoLoader.loadFusion(ctx)?.takeIf { it.zone == currentZone }
+                WidgetTodoLoader.loadFusion(ctx, round)?.takeIf { it.zone == currentZone }
             } else {
                 null
             }

@@ -185,6 +185,18 @@ class EventRepositoryTest {
     // ----------------------------------------------------------------------------------------- update
 
     @Test
+    fun staleEditorCannotOverwriteNewContentOrRequeueAnOldMove() {
+        val shown = t.events.create(CAL_A, draft("初始"))
+        val latest = t.events.update(shown.id, draft("另一端修改"))
+        val pending = t.outboxOf(shown.id)
+        org.junit.Assert.assertThrows(IllegalStateException::class.java) {
+            t.events.update(shown.id, draft("旧表单"), targetCalendarId = CAL_B, expected = shown)
+        }
+        assertEquals(latest, t.events.get(shown.id))
+        assertEquals(pending, t.outboxOf(shown.id))
+    }
+
+    @Test
     fun updateKeepsNewLocalAndOutboxCreateRegeneratesIcs() {
         val created = t.events.create(CAL_A, draft("a"))
         val oldIcs = created.icalendarData

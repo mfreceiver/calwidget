@@ -21,6 +21,9 @@ import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.semantics
 import cn.vectory.calwidget.core.domain.TodoChecklist
 
 @Composable
@@ -57,21 +60,32 @@ internal fun TodoBodyEditor(value: String, onValueChange: (String) -> Unit, modi
         if (!checklist) {
             OutlinedTextField(value = value, onValueChange = ::write, label = { Text("备注") }, minLines = 3, maxLines = 6, modifier = Modifier.fillMaxWidth())
         } else {
-            val items = TodoChecklist.items(value)
+            val items = remember(value) { TodoChecklist.items(value) }
+            val heights = remember { mutableMapOf<Int, Int>() }
+            val latestCount by rememberUpdatedState(items.size)
             val latestValue by rememberUpdatedState(value)
             val latestWrite by rememberUpdatedState<(String) -> Unit>(::write)
             items.forEachIndexed { index, entry ->
                 val requester = remember(index) { FocusRequester() }
-                var rowHeight by remember(index) { mutableIntStateOf(1) }
                 LaunchedEffect(pendingFocus, items.size) {
                     if (pendingFocus == index) {
                         requester.requestFocus()
                         pendingFocus = -1
                     }
                 }
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.onSizeChanged { rowHeight = it.height.coerceAtLeast(1) }) {
-                    val currentHeight by rememberUpdatedState(rowHeight)
-                    Icon(Icons.Outlined.DragHandle, contentDescription = "长按拖动排序", modifier = Modifier.size(36.dp).pointerInput(Unit) {
+                fun moveTo(target: Int): Boolean {
+                    if (target !in items.indices) return false
+                    pendingFocus = target
+                    write(TodoChecklist.move(value, index, target))
+                    return true
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.onSizeChanged { heights[index] = it.height }) {
+                    Icon(Icons.Outlined.DragHandle, contentDescription = "长按拖动排序", modifier = Modifier.size(36.dp).semantics {
+                        customActions = buildList {
+                            if (index > 0) add(CustomAccessibilityAction("上移") { moveTo(index - 1) })
+                            if (index < items.lastIndex) add(CustomAccessibilityAction("下移") { moveTo(index + 1) })
+                        }
+                    }.pointerInput(items.size) {
                         var drag = 0f
                         var position = index
                         var working = ""
@@ -82,10 +96,12 @@ internal fun TodoBodyEditor(value: String, onValueChange: (String) -> Unit, modi
                         ) { change, amount ->
                             change.consume()
                             drag += amount.y
-                            while (kotlin.math.abs(drag) >= currentHeight && TodoChecklist.items(working).isNotEmpty()) {
+                            while (drag != 0f) {
                                 val direction = if (drag > 0) 1 else -1
-                                val target = (position + direction).coerceIn(0, TodoChecklist.items(working).lastIndex)
+                                val target = (position + direction).coerceIn(0, latestCount - 1)
                                 if (target == position) { drag = 0f; break }
+                                val currentHeight = ((heights[position] ?: break) + (heights[target] ?: break)) / 2f
+                                if (currentHeight <= 0 || kotlin.math.abs(drag) < currentHeight) break
                                 working = TodoChecklist.move(working, position, target)
                                 position = target
                                 drag -= direction * currentHeight
@@ -112,7 +128,11 @@ internal fun TodoBodyEditor(value: String, onValueChange: (String) -> Unit, modi
                                 write(TodoChecklist.edit(value, index, edited))
                             },
                             modifier = Modifier.weight(1f).focusRequester(requester).onPreviewKeyEvent { event ->
-                                if (event.type == KeyEventType.KeyDown && event.key == Key.Backspace && entry.text.isEmpty()) {
+                                if (event.type == KeyEventType.KeyDown && event.isAltPressed && event.key == Key.DirectionUp) {
+                                    moveTo(index - 1)
+                                } else if (event.type == KeyEventType.KeyDown && event.isAltPressed && event.key == Key.DirectionDown) {
+                                    moveTo(index + 1)
+                                } else if (event.type == KeyEventType.KeyDown && event.key == Key.Backspace && entry.text.isEmpty()) {
                                     removeRow()
                                     true
                                 } else false
@@ -121,7 +141,7 @@ internal fun TodoBodyEditor(value: String, onValueChange: (String) -> Unit, modi
                         )
                     }
                     IconButton(onClick = ::removeRow) {
-                        Icon(Icons.Outlined.Delete, contentDescription = "删除清单项")
+                        Icon(Icons.Outlined.Delete, contentDescription = "删除清单项 ${entry.text.ifBlank { (index + 1).toString() }}")
                     }
                 }
             }

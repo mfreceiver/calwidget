@@ -1,9 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 挂件表头：标题 | 冲突提示点 | 「+」（26dp 点击区）；标题栏点击 → 主应用，加号 → 快捷创建 -->
+<!-- 挂件表头：标题 | 冲突提示点 | 「+」（34dp 宽点击区）；标题栏点击 → 主应用，加号 → 快捷创建 -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/widget_header"
     android:layout_width="match_parent"
-    android:layout_height="@dimen/widget_header_height"
+    android:layout_height="wrap_content"
+    android:minHeight="@dimen/widget_header_height"
     android:gravity="center_vertical"
     android:orientation="horizontal">
 
@@ -42,13 +43,13 @@
         android:layout_width="8dp"
         android:layout_height="8dp"
         android:layout_marginEnd="8dp"
-        android:contentDescription="@null"
+        android:contentDescription="@string/widget_conflict_description"
         android:src="@drawable/widget_conflict_dot"
         android:visibility="gone" />
 
     <FrameLayout
         android:id="@+id/widget_add"
-        android:layout_width="26dp"
+        android:layout_width="34dp"
         android:layout_height="@dimen/widget_header_height"
         android:contentDescription="@string/widget_add_description">
 

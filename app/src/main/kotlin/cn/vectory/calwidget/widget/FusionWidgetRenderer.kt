@@ -13,7 +13,6 @@ import android.widget.RemoteViews
 import cn.vectory.calwidget.R
 import cn.vectory.calwidget.core.domain.WidgetAgendaProjector
 import cn.vectory.calwidget.core.series.DefaultOccurrenceIdCodec
-import cn.vectory.calwidget.core.storage.TodoRepository
 import dagger.hilt.android.EntryPointAccessors
 
 /**
@@ -129,7 +128,7 @@ class WidgetItemRouterActivity : Activity() {
             todoExists = { id ->
                 try {
                     val ep = EntryPointAccessors.fromApplication(applicationContext, WidgetSuiteEntryPoint::class.java)
-                    TodoRepository(ep.db()).get(id) != null
+                    ep.todos().get(id) != null
                 } catch (e: RuntimeException) {
                     Log.w(TAG, "校验融合待办路由身份失败: $id", e)
                     false

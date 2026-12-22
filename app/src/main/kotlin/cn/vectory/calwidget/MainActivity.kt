@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color as AndroidColor
 import android.os.Bundle
+import kotlinx.coroutines.flow.first
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -31,7 +32,6 @@ import cn.vectory.calwidget.data.credential.CredentialStore
 import cn.vectory.calwidget.data.settings.SettingsRepository
 import cn.vectory.calwidget.di.AppGraph
 import cn.vectory.calwidget.syncadapter.SyncToggleCoordinator
-import cn.vectory.calwidget.ui.todos.KEY_TODO_QUICK_HANDOFF
 import cn.vectory.calwidget.ui.editor.DraftHandoff
 import cn.vectory.calwidget.ui.navigation.CalWidgetSuiteRoot
 import cn.vectory.calwidget.ui.navigation.DeepLink
@@ -112,6 +112,7 @@ class MainActivity : AppCompatActivity() {
             val request = pendingRequest
             LaunchedEffect(request) {
                 if (request != null) {
+                    navController.currentBackStackEntryFlow.first()
                     if (request.route == Routes.CALENDAR) {
                         navController.popBackStack(route = Routes.CALENDAR, inclusive = false)
                     } else {
@@ -119,7 +120,7 @@ class MainActivity : AppCompatActivity() {
                             navController.navigateWithHandoff(request.route, request.handoff)
                             request.todoHandoff?.let { bundle ->
                                 navController.currentBackStackEntry?.savedStateHandle?.set(
-                                    KEY_TODO_QUICK_HANDOFF, bundle,
+                                    DraftHandoff.EXTRA_TODO, bundle,
                                 )
                             }
                         } catch (e: IllegalArgumentException) {
@@ -218,14 +219,14 @@ class MainActivity : AppCompatActivity() {
         super.onSaveInstanceState(outState)
         outState.putString(DeepLink.EXTRA_ROUTE, pendingRequest?.route)
         outState.putBundle(DraftHandoff.EXTRA_HANDOFF, pendingRequest?.handoff?.toBundle())
-        outState.putBundle(KEY_TODO_QUICK_HANDOFF, pendingRequest?.todoHandoff)
+        outState.putBundle(DraftHandoff.EXTRA_TODO, pendingRequest?.todoHandoff)
     }
 
     private fun consumeDeepLink(intent: Intent?): NavigationRequest? {
         val request = intent?.extras?.toNavigationRequest()
         intent?.removeExtra(DeepLink.EXTRA_ROUTE)
         intent?.removeExtra(DraftHandoff.EXTRA_HANDOFF)
-        intent?.removeExtra(KEY_TODO_QUICK_HANDOFF)
+        intent?.removeExtra(DraftHandoff.EXTRA_TODO)
         return request
     }
 
@@ -234,7 +235,7 @@ class MainActivity : AppCompatActivity() {
         val handoff = if (route == Routes.editor(Routes.NEW_EVENT_ID)) {
             runCatching { getBundle(DraftHandoff.EXTRA_HANDOFF)?.let(DraftHandoff::fromBundle) }.getOrNull()
         } else null
-        return NavigationRequest(route, handoff, if (route == Routes.todoEditor()) getBundle(KEY_TODO_QUICK_HANDOFF) else null)
+        return NavigationRequest(route, handoff, if (route == Routes.todoEditor()) getBundle(DraftHandoff.EXTRA_TODO) else null)
     }
 
     private data class NavigationRequest(val route: String, val handoff: DraftHandoff.Pending?, val todoHandoff: Bundle?)

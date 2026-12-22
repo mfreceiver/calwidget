@@ -16,6 +16,8 @@ import cn.vectory.calwidget.core.series.DefaultOccurrenceIdCodec
 object Routes {
     const val CALENDAR = "calendar"
     const val TODOS = "todos"
+    const val TODO_OPEN = "todo-open/{todoId}"
+    const val TODO_CONFLICTS = "todo-open/conflicts"
     const val CONTACTS = "contacts"
 
     const val ARG_TODO_ID = "todoId"

@@ -77,7 +77,7 @@
     {
       "from": "app.widget",
       "to": "app.ui",
-      "count": 13
+      "count": 7
     },
     {
       "from": "core.caldav",
@@ -181,7 +181,6 @@
       "app/src/main/kotlin/cn/vectory/calwidget/reminder/ReminderScheduler.kt": 5,
       "app/src/main/kotlin/cn/vectory/calwidget/ui/calendar/CalendarViewModel.kt": 2,
       "app/src/main/kotlin/cn/vectory/calwidget/ui/detail/EventDetailViewModel.kt": 3,
-      "app/src/main/kotlin/cn/vectory/calwidget/ui/editor/FullEditorViewModel.kt": 4,
       "app/src/main/kotlin/cn/vectory/calwidget/ui/quickcreate/QuickCreateHost.kt": 3,
       "app/src/main/kotlin/cn/vectory/calwidget/ui/quickcreate/QuickCreateViewModel.kt": 2,
       "app/src/main/kotlin/cn/vectory/calwidget/ui/settings/AccountSettingsViewModel.kt": 3,

@@ -1,5 +1,7 @@
 package cn.vectory.calwidget.widget
 
+import cn.vectory.calwidget.ui.quickcreate.*
+
 import cn.vectory.calwidget.core.ical.VTodoReminder
 import cn.vectory.calwidget.core.model.Account
 import cn.vectory.calwidget.core.model.AppSettings
@@ -20,6 +22,18 @@ import java.time.ZoneId
 import java.time.ZonedDateTime
 
 class WidgetSuiteTest {
+
+    @Test
+    fun widgetRefreshSharesInputsOnlyWithinOneRound() {
+        var reads = 0
+        val round = WidgetTodoLoader.Round()
+        repeat(5) {
+            round.todos { reads++; emptyList<cn.vectory.calwidget.core.domain.WidgetTodoInput>() to false }
+        }
+        assertEquals(1, reads)
+        WidgetTodoLoader.Round().todos { reads++; emptyList<cn.vectory.calwidget.core.domain.WidgetTodoInput>() to false }
+        assertEquals(2, reads)
+    }
 
     @Test
     fun checklistProgressPrecedesLongWidgetTitle() {

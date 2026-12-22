@@ -439,8 +439,9 @@ internal fun SyncStatusCard(
         }
         if (state.todoConflictCount > 0) {
             ConflictSummaryRow(
-                label = "待办冲突 ${state.todoConflictCount} 项",
-                actionLabel = if (state.settings.todosServerSyncEnabled) "前往待办" else null,
+                label = "待办冲突 ${state.todoConflictCount} 项" +
+                    if (state.settings.todosServerSyncEnabled) "" else "，请先在本页开启待办同步",
+                actionLabel = if (state.settings.todosServerSyncEnabled) "处理待办冲突" else null,
                 onAction = onOpenTodos,
             )
         }

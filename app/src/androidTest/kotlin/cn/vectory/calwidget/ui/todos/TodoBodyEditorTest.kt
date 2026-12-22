@@ -37,7 +37,7 @@ class TodoBodyEditorTest {
         compose.runOnIdle { assertEquals("- [X] 土豆\n- [ ] 鸡蛋", body.value) }
         compose.onNodeWithText("添加清单项").performClick()
         compose.onAllNodes(hasSetTextAction())[2].assertIsFocused()
-        compose.onAllNodesWithContentDescription("删除清单项")[2].performClick()
+        compose.onNodeWithContentDescription("删除清单项 3").performClick()
         compose.onAllNodes(hasSetTextAction())[1].assertIsFocused()
     }
 }

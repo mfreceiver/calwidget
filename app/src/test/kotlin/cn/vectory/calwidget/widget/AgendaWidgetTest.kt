@@ -307,7 +307,14 @@ class WidgetDimensTest {
             assertEquals(22, minWidth - reserved)
         }
         assertEquals("@dimen/widget_row_height", xml("layout/widget_agenda_item_loading.xml").attr("layout_height"))
-        assertEquals("@dimen/widget_header_height", xml("layout/widget_agenda_header.xml").attr("layout_height"))
+        val header = xml("layout/widget_agenda_header.xml")
+        assertEquals("wrap_content", header.attr("layout_height"))
+        assertEquals("@dimen/widget_header_height", header.attr("minHeight"))
+        for (name in listOf("todo", "fusion")) {
+            val item = xml("layout/widget_${name}_item.xml")
+            assertEquals("wrap_content", item.attr("layout_height"))
+            assertEquals("@dimen/widget_row_height", item.attr("minHeight"))
+        }
     }
 
     @Test
@@ -364,7 +371,8 @@ class WidgetDimensTest {
     private fun verifyRow(row: Element, variant: String) {
         assertEquals("LinearLayout", row.tagName)
         assertEquals("horizontal", row.attr("orientation"))
-        assertEquals("@dimen/widget_row_height", row.attr("layout_height"))
+        assertEquals("wrap_content", row.attr("layout_height"))
+        assertEquals("@dimen/widget_row_height", row.attr("minHeight"))
         assertEquals(listOf("ImageView", "TextView", "FrameLayout", "FrameLayout"), row.children.map { it.tagName })
         val (dot, title, date, time) = row.children
         assertEquals("@dimen/widget_dot_size", dot.attr("layout_width"))

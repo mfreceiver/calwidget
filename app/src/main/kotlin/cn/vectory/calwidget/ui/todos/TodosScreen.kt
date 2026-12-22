@@ -53,6 +53,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -92,11 +95,50 @@ fun TodosScreen(
     modifier: Modifier = Modifier,
     onOpenTodoLists: () -> Unit = {},
     onOpenTodoSync: () -> Unit = {},
+    initialTodoId: String? = null,
+    onFinishRequest: () -> Unit = {},
 ) {
     val vm: TodosViewModel = hiltViewModel()
     val state by vm.state.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val lifecycleOwner = LocalLifecycleOwner.current
+    var pending by rememberSaveable { mutableStateOf(initialTodoId) }
+    var comparing by rememberSaveable { mutableStateOf<String?>(null) }
+    LaunchedEffect(state.loading, pending) {
+        val id = pending ?: return@LaunchedEffect
+        if (!state.loading && id != "conflicts") {
+            vm.openDetail(id)
+            pending = null
+        }
+    }
+    if (!state.loading && pending == "conflicts" && comparing == null) {
+        AlertDialog(
+            onDismissRequest = onFinishRequest,
+            title = { Text("待办冲突") },
+            text = {
+                androidx.compose.foundation.lazy.LazyColumn {
+                    if (state.conflicts.isEmpty()) item { Text("没有可见的冲突，请检查清单是否已隐藏。") }
+                    items(state.conflicts.size) { i ->
+                        val todo = state.conflicts[i]
+                        TextButton(onClick = { comparing = todo.id }) { Text(todo.summary.ifBlank { "无标题" }) }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = onFinishRequest) { Text("返回") } },
+        )
+    }
+    comparing?.let { id ->
+        val todo = state.conflicts.firstOrNull { it.id == id }
+        if (todo == null) LaunchedEffect(id) { comparing = null }
+        else TodoConflictDialog(todo, state.allCalendars.firstOrNull { it.id == todo.calendarId },
+            activeRecurrence = id in state.activeRecurrences,
+            onDismiss = { comparing = null },
+            onResolve = { choice ->
+                comparing = null
+                pending = null
+                vm.resolveConflict(todo, choice) { if (initialTodoId != null) onFinishRequest() }
+            })
+    }
 
     // 返回此页（如编辑保存后或修改清单设置后）自动刷新本地投影
     DisposableEffect(lifecycleOwner) {
@@ -140,11 +182,11 @@ fun TodosScreen(
                     }
                 },
                 actions = {
-                    IconButton(onClick = vm::refresh) {
+                    IconButton(enabled = !state.isSyncing, onClick = vm::manualSync) {
                         if (state.isSyncing) {
                             CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                         } else {
-                            Icon(Icons.Outlined.Sync, contentDescription = "刷新待办")
+                            Icon(Icons.Outlined.Sync, contentDescription = "同步待办")
                         }
                     }
                     IconButton(onClick = onOpenSettings) {
@@ -274,7 +316,11 @@ fun TodosScreen(
             parentTodo = parentTodo,
             childCount = childCount,
             zone = state.zone,
-            onDismiss = vm::closeDetail,
+            onDismiss = {
+                vm.closeDetail()
+                if (initialTodoId != null) onFinishRequest()
+            },
+            onCompare = { comparing = item.todo.id },
             onToggleComplete = { vm.toggleComplete(item.todo) },
             onToggleChecklistItem = { vm.toggleChecklistItem(item.todo, it) },
             checklistSaving = state.checklistSaving,

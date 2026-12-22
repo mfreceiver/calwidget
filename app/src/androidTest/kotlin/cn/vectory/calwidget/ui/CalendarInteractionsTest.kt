@@ -187,6 +187,8 @@ class CalendarInteractionsTest {
             val calendarId = ids.single()
             // 本月每一天都有 5 条日程：仍然一屏放完，放不下的日程折算成「+N」，网格没有纵向滚动。
             val first = today.withDayOfMonth(1)
+            // 高屏设备五条仍可能全部放下，首日额外填入十条保证溢出。
+            repeat(10) { timed(calendarId, "额外排期$it", first, 13 + it, 0) }
             (0 until 150).forEach { index -> timed(calendarId, "排期$index", first.plusDays((index / 5).toLong()), 8 + index % 5, 0) }
             ActivityScenario.launch(MainActivity::class.java).use {
                 monthPage(today).assertIsDisplayed()

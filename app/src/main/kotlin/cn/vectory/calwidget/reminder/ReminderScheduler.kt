@@ -150,11 +150,11 @@ object ReminderScheduler {
         }
         val eventPlan = ReminderPlanner.plan(now, zone, read)
         val todoPlan = if (deps.todos != null && deps.todoEditor != null) {
-            safely { readTodoPlan(deps.todos, deps.todoEditor, deps.calendars, deps.fired::isFired, now, zone) }.orEmpty()
+            safely { readTodoPlan(deps.todos, deps.todoEditor, deps.calendars, read.firedAtMs::containsKey, now, zone) }
         } else {
             emptyList()
         }
-        val merged = (eventPlan.map(ScheduledChainItem::Event) + todoPlan.map(ScheduledChainItem::Todo))
+        val merged = (eventPlan.map(ScheduledChainItem::Event) + todoPlan.orEmpty().map(ScheduledChainItem::Todo))
             .sortedWith(compareBy({ it.triggerAt }, { it.appointment.alarmKey }))
         val attempted = HashSet<UnifiedAlarmAppointment>()
         var failed = firedAppointment?.takeIf { retryDelivery }
@@ -185,7 +185,8 @@ object ReminderScheduler {
             now = now,
             read = read,
             next = next?.let { it.appointment to it.triggerAt },
-            hasTodoCandidates = todoPlan.isNotEmpty(),
+            hasTodoCandidates = !todoPlan.isNullOrEmpty(),
+            readFailed = todoPlan == null,
             retryDelivery = retryDelivery,
             failed = failed,
             scheduleHead = { at, appointment -> scheduleHead(context, at, appointment) },
@@ -284,6 +285,7 @@ internal fun rescheduleUnifiedChainHead(
     read: ReminderRead,
     next: Pair<UnifiedAlarmAppointment, Instant>?,
     hasTodoCandidates: Boolean,
+    readFailed: Boolean = false,
     retryDelivery: Boolean,
     failed: UnifiedAlarmAppointment?,
     scheduleHead: (Instant, UnifiedAlarmAppointment?) -> Unit,
@@ -292,7 +294,7 @@ internal fun rescheduleUnifiedChainHead(
     val partial = read.candidates.completeness as? Completeness.Partial
     val deliveryRetry = retryDelivery || failed != null
     val nextTriggerAt = next?.second
-    val retry = now.plusSeconds(OCCURRENCE_RETRY_SECONDS).takeIf { deliveryRetry || partial?.retryable == true }
+    val retry = now.plusSeconds(OCCURRENCE_RETRY_SECONDS).takeIf { readFailed || deliveryRetry || partial?.retryable == true }
     val refresh = when {
         // 投递失败且队列里还有已到期提醒时，也按统一退避重试，避免两者在 now+1ms 乒乓。
         retry != null && (nextTriggerAt == null || nextTriggerAt >= retry || (deliveryRetry && nextTriggerAt <= now)) -> retry

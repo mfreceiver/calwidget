@@ -21,6 +21,9 @@ import cn.vectory.calwidget.core.storage.SqlDatabase
 import cn.vectory.calwidget.core.storage.TodoOutboxRepository
 import cn.vectory.calwidget.core.storage.TodoRecurrenceOpRepository
 import cn.vectory.calwidget.core.storage.TodoRepository
+import cn.vectory.calwidget.core.ical.VTodoEditor
+import cn.vectory.calwidget.core.sync.TodoActions
+import cn.vectory.calwidget.core.sync.VTodoRecurrenceAdvancer
 import cn.vectory.calwidget.core.caldav.CalendarCollectionClient
 import cn.vectory.calwidget.core.sync.DefaultTodoListManager
 import cn.vectory.calwidget.core.sync.SyncCategory
@@ -170,6 +173,17 @@ object AppModule {
 
     @Provides
     @Singleton
+    fun provideTodoEditor() = VTodoEditor()
+
+    @Provides
+    @Singleton
+    fun provideTodoActions(
+        db: SqlDatabase, calendars: CalendarRepository, todos: TodoRepository,
+        outbox: TodoOutboxRepository, ops: TodoRecurrenceOpRepository, editor: VTodoEditor,
+    ) = TodoActions(todos, editor, VTodoRecurrenceAdvancer(db, calendars, todos, outbox, ops, editor))
+
+    @Provides
+    @Singleton
     fun provideTodoOutboxRepository(db: SqlDatabase): TodoOutboxRepository = TodoOutboxRepository(db)
 
     @Provides
@@ -248,6 +262,7 @@ object AppModule {
  * 因此这里同时请求一次 `LOCAL_CHANGE` 同步，否则本地变更会滞留到下一次小时级周期同步。
  * 使用应用级作用域：调用方（挂件 Activity）往往随即 `finish()`，不能依赖会被取消的 `lifecycleScope`。
  */
+@Singleton
 class SuiteMutationDispatcher @Inject constructor(
     private val credentialStore: CredentialStore,
     private val syncCoordinator: SyncCoordinator,
@@ -255,6 +270,18 @@ class SuiteMutationDispatcher @Inject constructor(
 ) {
     @Volatile
     var onMutated: (() -> Unit)? = null
+
+    suspend fun syncTodos(): String {
+        val credentials = credentialStore.get()?.toCalDav() ?: return "请先配置同步账户"
+        val report = syncCoordinator.syncNow(credentials, source = SyncSource.MANUAL, categories = setOf(SyncCategory.TODOS))
+        val result = report.categoryResults[SyncCategory.TODOS]
+        return when {
+            report.hasConflicts -> "待办有同步冲突，请比较版本"
+            report.hasProblems || !result?.issues.isNullOrEmpty() -> "同步未完成，请检查网络或查看同步设置"
+            result == null || result.skipped || !result.attempted -> "未执行待办同步，请检查同步设置"
+            else -> "待办同步完成"
+        }
+    }
 
     fun notifyChanged() {
         onMutated?.invoke()

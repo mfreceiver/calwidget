@@ -8,7 +8,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import cn.vectory.calwidget.ui.settings.NoTodoListEmptyState
-import cn.vectory.calwidget.widget.TodoQuickReminderSummary
+import cn.vectory.calwidget.ui.quickcreate.TodoQuickReminderSummary
 import cn.vectory.calwidget.ui.settings.TodoTargetWarning
 import cn.vectory.calwidget.ui.theme.CalWidgetTheme
 import java.util.concurrent.atomic.AtomicInteger

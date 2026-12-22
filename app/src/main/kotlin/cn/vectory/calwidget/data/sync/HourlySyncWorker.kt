@@ -10,7 +10,6 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import cn.vectory.calwidget.di.AppGraph
-import cn.vectory.calwidget.core.sync.SyncSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -30,8 +29,8 @@ class HourlySyncWorker(context: Context, params: WorkerParameters) : CoroutineWo
         } catch (_: Exception) {
             return Result.failure()
         } ?: return Result.success()
-        // 结果记录与挂件/提醒刷新统一由 SyncCoordinator 的 onReport 回调（AppGraph.onSyncReport）完成
-        val report = AppGraph.syncCoordinator.syncNow(credentials, source = SyncSource.HOURLY)
+        // 结果写入后在同步锁外等待挂件和提醒刷新
+        val report = AppGraph.syncHourly(credentials)
         return if (report.hasRetryableFailures) Result.retry() else Result.success()
     }
 

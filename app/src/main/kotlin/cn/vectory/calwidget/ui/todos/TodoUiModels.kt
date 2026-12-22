@@ -504,3 +504,12 @@ fun formatTodoSyncBadge(todo: TodoRecord): String? = when (todo.syncStatus) {
     ResourceSyncStatus.CONFLICT -> if (todo.conflictRemoteDeleted) "冲突 · 远端已删" else "冲突 · 远端已改"
     ResourceSyncStatus.ERROR -> "同步失败"
 }
+
+/** 仅正文变化时保留原分组、层级与排序。 */
+internal fun TodoListProjection.replaceTodo(saved: TodoRecord): TodoListProjection {
+    fun replace(item: TodoTreeItem) = if (item.todo.id == saved.id) item.copy(todo = saved) else item
+    return copy(
+        sections = sections.map { section -> section.copy(items = section.items.map(::replace)) },
+        completed = completed.map(::replace),
+    )
+}
