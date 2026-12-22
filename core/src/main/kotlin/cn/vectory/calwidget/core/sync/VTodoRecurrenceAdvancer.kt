@@ -66,9 +66,13 @@ class VTodoRecurrenceAdvancer(
         masterTodoId: String,
         completedAt: Instant = Instant.now(),
         systemZone: ZoneId = ZoneId.systemDefault(),
+        expectedIcalendarData: String? = null,
     ): CompleteRecurringResult {
         val master = todos.get(masterTodoId)
             ?: return CompleteRecurringResult.Rejected("NOT_FOUND", "待办不存在")
+        if (expectedIcalendarData != null && master.icalendarData != expectedIcalendarData) {
+            return CompleteRecurringResult.Rejected("STALE", "待办已发生变化，请刷新后重试")
+        }
         if (master.isQuarantined) {
             return CompleteRecurringResult.Rejected(master.quarantineReason ?: "READ_ONLY", "待办只读，禁止完成推进")
         }
@@ -91,6 +95,7 @@ class VTodoRecurrenceAdvancer(
                     icalendarData = result.masterIcs,
                     fields = index.toTodoFields(),
                     rruleChanged = false,
+                    expectedIcalendarData = master.icalendarData,
                 )
                 CompleteRecurringResult.Finalized(updated)
             }
@@ -118,6 +123,7 @@ class VTodoRecurrenceAdvancer(
                     originRrule = originRrule,
                     expectedNextDue = result.expectedNextDue,
                     expectedNextRrule = result.expectedNextRrule,
+                    expectedMasterIcalendarData = master.icalendarData,
                 )
                 CompleteRecurringResult.Advanced(
                     op = op,

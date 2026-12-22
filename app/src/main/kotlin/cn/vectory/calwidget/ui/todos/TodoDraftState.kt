@@ -10,6 +10,8 @@ import java.time.format.DateTimeParseException
  * 全屏待办编辑器的可持久化草稿（SavedStateHandle）编解码（第 3 轮契约 §5.2）。
  * 纯 JVM 可测：不存凭据、原 ICS 或 ListTarget；值均为字符串，恢复时严格校验并安全回落。
  */
+internal const val KEY_TODO_QUICK_HANDOFF = "todoQuickHandoff"
+
 internal const val KEY_TODO_EDITOR_STATE_PREFIX = "todoEditorDraft."
 
 internal val TODO_EDITOR_DRAFT_KEYS: List<String> = listOf(

@@ -271,10 +271,12 @@ class TodoRepository(
         targetCalendarId: String? = null,
         targetHref: String? = null,
         rruleChanged: Boolean = false,
+        expectedIcalendarData: String? = null,
     ): TodoRecord {
         val now = clock()
         return db.transaction { tx ->
             val existing = tx.selectTodoById(id) ?: throw NoSuchElementException("待办不存在：$id")
+            check(expectedIcalendarData == null || existing.icalendarData == expectedIcalendarData) { "待办已发生变化，请刷新后重试" }
             check(!existing.isQuarantined) { "隔离待办只读，禁止修改：${existing.quarantineReason}" }
             check(!existing.isDeleted) { "已删除待办禁止修改：$id" }
             val nextCalendarId = targetCalendarId ?: existing.calendarId
@@ -1035,10 +1037,12 @@ class TodoRepository(
         expectedNextDue: String?,
         expectedNextRrule: String?,
         archiveId: String = ids(),
+        expectedMasterIcalendarData: String? = null,
     ): Triple<TodoRecord, TodoRecord, TodoRecurrenceOpRecord> {
         val now = clock()
         return db.transaction { tx ->
             val master = tx.selectTodoById(masterId) ?: throw NoSuchElementException("待办不存在：$masterId")
+            check(expectedMasterIcalendarData == null || master.icalendarData == expectedMasterIcalendarData) { "待办已发生变化，请刷新后重试" }
             check(!master.isQuarantined) { "隔离待办只读，禁止完成推进：${master.quarantineReason}" }
             check(!master.isDeleted) { "已删除待办禁止完成推进：$masterId" }
             check(!tx.hasActiveRecurrenceOp(masterId)) { "主任务存在活跃重复推进操作，禁止再次完成：$masterId" }

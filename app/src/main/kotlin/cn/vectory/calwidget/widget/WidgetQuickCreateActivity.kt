@@ -10,9 +10,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.appcompat.app.AppCompatActivity
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,17 +18,12 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ArrowDropDown
@@ -48,7 +41,11 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
-import androidx.compose.material3.Surface
+import androidx.compose.material3.SheetValue
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -66,6 +63,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import cn.vectory.calwidget.ui.todos.KEY_TODO_QUICK_HANDOFF
+import cn.vectory.calwidget.ui.todos.TodoBodyEditor
+import cn.vectory.calwidget.ui.todos.TodoEditorDraftSnapshot
+import cn.vectory.calwidget.ui.todos.TodoDueMode
+import cn.vectory.calwidget.ui.todos.TodoPriorityLevel
+import cn.vectory.calwidget.ui.todos.TodoReminderOption
+import cn.vectory.calwidget.ui.todos.toPersistMap
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -272,7 +278,7 @@ class WidgetQuickCreateActivity : AppCompatActivity() {
                     val todoDraft = currentDraft.todoDraft
                     val selected = todoLists.firstOrNull { it.id == todoDraft.calendarId }
                     val noCandidates = todoListsLoaded && todoLists.isEmpty()
-                    TodoQuickCreateCard(
+                    TodoQuickCreateSheet(
                         draft = currentDraft,
                         todoLists = todoLists,
                         listsLoaded = todoListsLoaded,
@@ -284,6 +290,9 @@ class WidgetQuickCreateActivity : AppCompatActivity() {
                         onTitleChange = { title ->
                             todoError = null
                             switchableDraft = switchableDraft.updateTitle(title)
+                        },
+                        onDescriptionChange = { value ->
+                            if (!todoSaving) switchableDraft = switchableDraft.updateTodoDraft { it.copy(description = value) }
                         },
                         onSwitchToEvent = {
                             if (currentDraft.isSwitchable) {
@@ -313,10 +322,10 @@ class WidgetQuickCreateActivity : AppCompatActivity() {
                             todoError = null
                             switchableDraft = switchableDraft.updateTodoDraft { it.copy(priority = priority) }
                         },
-                        onReminderCancel = {
+                        onReminderChange = { active ->
                             todoError = null
                             switchableDraft = switchableDraft.updateTodoDraft {
-                                it.copy(reminderCancelled = true)
+                                it.copy(reminderPreset = TodoDefaultReminder.AT_DUE, reminderCancelled = !active)
                             }
                         },
                         onCalendarChange = { calendarId ->
@@ -329,21 +338,37 @@ class WidgetQuickCreateActivity : AppCompatActivity() {
                                 )
                             }
                         },
+                        onFullEditor = {
+                            val td = switchableDraft.todoDraft
+                            val due = td.resolveDueDate(LocalDate.now())
+                            val snapshot = TodoEditorDraftSnapshot(
+                                initialized = true, accountGeneration = td.accountGeneration, calendarId = td.calendarId,
+                                title = switchableDraft.sharedTitle, description = td.description,
+                                dueMode = if (due == null) TodoDueMode.NONE else TodoDueMode.ALL_DAY, dueDate = due,
+                                priority = TodoPriorityLevel.fromRfc(td.priority.rfcValue),
+                                priorityModified = true, dueModified = true,
+                                reminder = if (td.reminders().isNotEmpty()) TodoReminderOption.AT_TIME else TodoReminderOption.NONE,
+                                reminderPreset = td.reminderPreset, reminderOverridden = td.reminderCancelled,
+                            )
+                            val bundle = Bundle().apply { snapshot.toPersistMap().forEach { (key, value) -> putString(key, value) } }
+                            startActivity(DeepLink.intent(this@WidgetQuickCreateActivity, Routes.todoEditor()).putExtra(KEY_TODO_QUICK_HANDOFF, bundle))
+                            finish()
+                        },
                         onSave = {
-                            if (todoSaving) return@TodoQuickCreateCard
+                            if (todoSaving) return@TodoQuickCreateSheet
                             val title = switchableDraft.sharedTitle.trim()
                             val snapshot = switchableDraft.todoDraft
                             if (title.isEmpty()) {
                                 todoError = "请输入待办标题"
-                                return@TodoQuickCreateCard
+                                return@TodoQuickCreateSheet
                             }
                             if (!snapshot.initialized) {
                                 todoError = "当前没有可用的待办清单"
-                                return@TodoQuickCreateCard
+                                return@TodoQuickCreateSheet
                             }
                             if (selected == null) {
                                 todoError = "所选清单已不可用，请重新选择"
-                                return@TodoQuickCreateCard
+                                return@TodoQuickCreateSheet
                             }
                             val activeSessionId = quickCreate.request.value?.sessionId
                             todoSaving = true
@@ -355,7 +380,6 @@ class WidgetQuickCreateActivity : AppCompatActivity() {
                                 }
                                 todoSaving = false
                                 if (outcome.saved) {
-                                    mutationDispatcher.notifyChanged()
                                     request?.let { quickCreate.close(it.sessionId, saved = true) }
                                     finish()
                                 } else {
@@ -589,6 +613,7 @@ class WidgetQuickCreateActivity : AppCompatActivity() {
                     }
                 val vtodoDraft = VTodoDraft(
                     summary = title,
+                    description = effectiveDraft.description.takeIf { it.isNotEmpty() },
                     status = "NEEDS-ACTION",
                     priority = effectiveDraft.priority.rfcValue,
                     due = dueDate?.let { VTodoTime.AllDay(it) },
@@ -603,6 +628,8 @@ class WidgetQuickCreateActivity : AppCompatActivity() {
                     icalendarData = ics,
                     fields = index.toTodoFields(),
                 )
+                // 提交后立即派发，界面销毁或切换会话不会跳过同步和提醒刷新。
+                mutationDispatcher.notifyChanged()
                 outcome = TodoSaveOutcome(saved = true)
             }
             outcome ?: TodoSaveOutcome(saved = false, message = "保存待办失败，请重试")
@@ -643,9 +670,9 @@ private fun QuickCreateModeSwitcher(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
-private fun TodoQuickCreateCard(
+private fun TodoQuickCreateSheet(
     draft: SwitchableQuickCreateDraft,
     todoLists: List<Calendar>,
     listsLoaded: Boolean,
@@ -655,13 +682,15 @@ private fun TodoQuickCreateCard(
     error: String?,
     fallbackMessage: String?,
     onTitleChange: (String) -> Unit,
+    onDescriptionChange: (String) -> Unit,
     onSwitchToEvent: () -> Unit,
     onDuePresetChange: (TodoDuePreset) -> Unit,
     onCustomDateChange: (LocalDate) -> Unit,
     onPriorityChange: (TodoQuickPriority) -> Unit,
-    onReminderCancel: () -> Unit,
+    onReminderChange: (Boolean) -> Unit,
     onCalendarChange: (String) -> Unit,
     onSave: () -> Unit,
+    onFullEditor: () -> Unit,
     onOpenTodoLists: () -> Unit,
     onOpenTodoSync: () -> Unit,
     onCancel: () -> Unit,
@@ -671,6 +700,13 @@ private fun TodoQuickCreateCard(
     val todoDraft = draft.todoDraft
     val anchor = todoDraft.anchorDate ?: today
     var menuExpanded by remember { mutableStateOf(false) }
+    var bodyExpanded by remember { mutableStateOf(todoDraft.description.isNotEmpty()) }
+    val titleFocus = remember { FocusRequester() }
+    val savingNow by rememberUpdatedState(saving)
+    val sheetState = rememberModalBottomSheetState(
+        skipPartiallyExpanded = true,
+        confirmValueChange = { it != SheetValue.Hidden || !savingNow },
+    )
     val dateFmt = remember { DateTimeFormatter.ofPattern("M月d日") }
     val customSeed = todoDraft.customDate ?: today
     val currentDueDate = todoDraft.resolveDueDate(today)
@@ -679,34 +715,17 @@ private fun TodoQuickCreateCard(
     val invalidSelection = listsLoaded && !noCandidates &&
         todoDraft.calendarId != null && selectedList == null
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.28f))
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onCancel,
-            ),
-        contentAlignment = Alignment.Center,
+    ModalBottomSheet(
+        onDismissRequest = { if (!savingNow) onCancel() },
+        sheetState = sheetState,
     ) {
-        Surface(
-            modifier = Modifier
-                .safeDrawingPadding()
-                .padding(horizontal = 20.dp, vertical = 16.dp)
-                .fillMaxWidth()
-                .widthIn(max = 420.dp)
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = {},
-                ),
-            shape = RoundedCornerShape(24.dp),
-            tonalElevation = 6.dp,
-            shadowElevation = 8.dp,
-        ) {
+        LaunchedEffect(sheetState.isVisible) {
+            if (sheetState.isVisible) titleFocus.requestFocus()
+        }
+        Column(modifier = Modifier.fillMaxWidth()) {
             Column(
                 modifier = Modifier
+                    .weight(1f, fill = false)
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = 18.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -721,7 +740,7 @@ private fun TodoQuickCreateCard(
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier.weight(1f),
                     )
-                    IconButton(onClick = onCancel) {
+                    IconButton(onClick = onCancel, enabled = !saving) {
                         Icon(Icons.Outlined.Close, contentDescription = "关闭")
                     }
                 }
@@ -730,7 +749,7 @@ private fun TodoQuickCreateCard(
                     QuickCreateModeSwitcher(
                         activeMode = QuickCreateMode.TODO,
                         onSelect = { mode ->
-                            if (mode == QuickCreateMode.EVENT) onSwitchToEvent()
+                            if (!saving && mode == QuickCreateMode.EVENT) onSwitchToEvent()
                         },
                     )
                 }
@@ -740,9 +759,11 @@ private fun TodoQuickCreateCard(
                     onValueChange = onTitleChange,
                     label = { Text("待办标题") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().focusRequester(titleFocus),
                     enabled = !saving,
                 )
+                TextButton(onClick = { bodyExpanded = !bodyExpanded }) { Text(if (bodyExpanded) "收起正文" else "添加正文") }
+                if (bodyExpanded) { TodoBodyEditor(value = todoDraft.description, onValueChange = onDescriptionChange, modifier = Modifier.fillMaxWidth()) }
 
                 if (fallbackMessage != null) {
                     Text(
@@ -815,8 +836,12 @@ private fun TodoQuickCreateCard(
                         if (reminderActive) {
                             TodoQuickReminderSummary(
                                 text = reminderText,
-                                onCancel = { if (!saving) onReminderCancel() },
+                                onCancel = { if (!saving) onReminderChange(false) },
                             )
+                        } else if (currentDueDate != null) {
+                            TextButton(onClick = { onReminderChange(true) }, enabled = !saving) {
+                                Text("开启当天 09:00 提醒")
+                            }
                         } else {
                             Text(
                                 text = reminderText,
@@ -943,30 +968,30 @@ private fun TodoQuickCreateCard(
                     )
                 }
 
-                Spacer(Modifier.height(2.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End,
-                    verticalAlignment = Alignment.CenterVertically,
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextButton(onClick = onFullEditor, enabled = !saving && todoDraft.initialized) { Text("完整编辑") }
+                TextButton(onClick = onCancel, enabled = !saving) {
+                    Text("取消")
+                }
+                Spacer(Modifier.width(8.dp))
+                Button(
+                    onClick = onSave,
+                    enabled = !saving && selectedList != null && !noCandidates,
                 ) {
-                    TextButton(onClick = onCancel, enabled = !saving) {
-                        Text("取消")
+                    if (saving) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                        )
+                        Spacer(Modifier.width(6.dp))
                     }
-                    Spacer(Modifier.width(8.dp))
-                    Button(
-                        onClick = onSave,
-                        enabled = !saving && selectedList != null && !noCandidates,
-                    ) {
-                        if (saving) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp,
-                                color = MaterialTheme.colorScheme.onPrimary,
-                            )
-                            Spacer(Modifier.width(6.dp))
-                        }
-                        Text("保存待办")
-                    }
+                    Text("保存待办")
                 }
             }
         }

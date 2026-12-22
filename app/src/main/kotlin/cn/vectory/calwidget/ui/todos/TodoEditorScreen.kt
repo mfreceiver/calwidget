@@ -24,7 +24,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.Notes
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.outlined.AccountTree
 import androidx.compose.material.icons.outlined.Check
@@ -107,6 +106,7 @@ import java.time.ZoneOffset
 @Composable
 fun TodoEditorScreen(
     todoId: String?,
+    handoff: Map<String, String>? = null,
     onSaved: () -> Unit,
     onCancelled: () -> Unit,
     modifier: Modifier = Modifier,
@@ -121,7 +121,7 @@ fun TodoEditorScreen(
     var showTimePicker by remember { mutableStateOf(false) }
 
     LaunchedEffect(todoId) {
-        vm.initialize(todoId)
+        vm.initialize(todoId, handoff)
     }
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -283,7 +283,7 @@ fun TodoEditorScreen(
                             style = MaterialTheme.typography.bodyLarge,
                             color = MaterialTheme.colorScheme.error,
                         )
-                        Button(onClick = { vm.initialize(todoId) }) {
+                        Button(onClick = { vm.initialize(todoId, handoff) }) {
                             Text("重试")
                         }
                     }
@@ -318,15 +318,9 @@ fun TodoEditorScreen(
                                 isError = state.title.isBlank() && state.error != null,
                                 modifier = Modifier.fillMaxWidth(),
                             )
-                            OutlinedTextField(
+                            TodoBodyEditor(
                                 value = state.description,
                                 onValueChange = vm::onDescriptionChange,
-                                label = { Text("备注") },
-                                leadingIcon = {
-                                    Icon(Icons.AutoMirrored.Outlined.Notes, contentDescription = null)
-                                },
-                                minLines = 3,
-                                maxLines = 6,
                                 modifier = Modifier.fillMaxWidth(),
                             )
                         }

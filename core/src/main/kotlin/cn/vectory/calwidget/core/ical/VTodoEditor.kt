@@ -1,5 +1,6 @@
 package cn.vectory.calwidget.core.ical
 
+import cn.vectory.calwidget.core.domain.TodoChecklist
 import java.security.MessageDigest
 import java.util.Collections
 import java.time.DateTimeException
@@ -326,7 +327,7 @@ class VTodoEditor(
         draft.duration?.let { lines += IcsContentLine.of("DURATION", it.trim().uppercase()) }
 
         lines += IcsContentLine.of("SUMMARY", IcsText.escape(draft.summary))
-        draft.description?.takeIf { it.isNotBlank() }?.let {
+        draft.description?.takeIf { it.isNotEmpty() }?.let {
             lines += IcsContentLine.of("DESCRIPTION", IcsText.escape(it))
         }
         lines += IcsContentLine.of("STATUS", (draft.status?.trim()?.uppercase()).takeUnless { it.isNullOrBlank() } ?: STATUS_NEEDS_ACTION)
@@ -352,6 +353,15 @@ class VTodoEditor(
         lines += IcsContentLine.end("VTODO")
         lines += IcsContentLine.end("VCALENDAR")
         return IcsDocument(lines).serialize()
+    }
+
+    /** 只修改备注并更新修订信息，保留其他属性和提醒。 */
+    fun updateDescription(ics: String, uid: String?, description: String, now: Instant, systemZone: ZoneId = ZoneId.systemDefault()): String {
+        val ctx = locateEditable(ics, uid, systemZone)
+        val editor = TodoComponentEditor(ctx.node.bodyLines.toMutableList())
+        editor.setOptionalText("DESCRIPTION", description)
+        bumpRevision(editor, now)
+        return rebuild(ctx.doc, ctx.node, editor.body).serialize(preserveFolding = true)
     }
 
     /** 外科编辑主 `VTODO`：未改行与非 `DISPLAY` `VALARM` 原文逐字保留；写 `DUE` 必删 `DURATION`，写 `DURATION` 必删 `DUE`。 */
@@ -557,7 +567,7 @@ class VTodoEditor(
         return ParsedVTodo(
             uid = uidOf(node) ?: "",
             summary = node.prop("SUMMARY")?.value?.let(IcsText::unescape) ?: "",
-            description = node.prop("DESCRIPTION")?.value?.takeIf { it.isNotBlank() }?.let(IcsText::unescape),
+            description = node.prop("DESCRIPTION")?.value?.let(IcsText::unescape),
             status = node.prop("STATUS")?.value?.trim()?.takeIf { it.isNotEmpty() }?.uppercase(),
             percentComplete = node.prop("PERCENT-COMPLETE")?.value?.trim()?.toIntOrNull(),
             priority = node.prop("PRIORITY")?.value?.trim()?.toIntOrNull(),
@@ -1190,6 +1200,11 @@ object VTodoRecurrenceMath {
         if (rruleLine != null && nextRrule != rruleLine.value.trim()) {
             masterEditor.replace(rruleLine, rruleLine.withValue(nextRrule))
         }
+        masterEditor.prop("DESCRIPTION")?.let { description ->
+            val original = IcsText.unescape(description.value)
+            val reset = TodoChecklist.reset(original)
+            if (reset != original) masterEditor.setTextProp("DESCRIPTION", reset)
+        }
         markActive(masterEditor)
         bumpRevision(masterEditor, completedAt)
         val masterIcs = rebuild(inspection.doc, master, masterEditor.body).serialize(preserveFolding = true)
@@ -1609,7 +1624,7 @@ private class TodoComponentEditor(val body: MutableList<IcsContentLine>) {
     }
 
     fun setOptionalText(name: String, value: String?) {
-        if (value.isNullOrBlank()) {
+        if (value.isNullOrEmpty()) {
             prop(name)?.let { remove(it) }
             return
         }

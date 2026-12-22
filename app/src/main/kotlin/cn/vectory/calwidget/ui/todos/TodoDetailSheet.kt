@@ -31,6 +31,7 @@ import androidx.compose.material.icons.outlined.Repeat
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.TaskAlt
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
@@ -50,6 +51,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import cn.vectory.calwidget.core.storage.ResourceSyncStatus
+import cn.vectory.calwidget.core.domain.TodoChecklist
 import cn.vectory.calwidget.core.storage.TodoRecord
 import cn.vectory.calwidget.core.sync.safeStoredPushError
 import cn.vectory.calwidget.ui.common.CalendarColors
@@ -70,6 +72,8 @@ fun TodoDetailSheet(
     zone: ZoneId,
     onDismiss: () -> Unit,
     onToggleComplete: () -> Unit,
+    onToggleChecklistItem: (Int) -> Unit,
+    checklistSaving: Boolean,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -79,8 +83,8 @@ fun TodoDetailSheet(
     val isReadonly = calendar?.isReadonly == true
     val isQuarantined = todo.isQuarantined
     val isCompleted = todo.isCompletedOrCancelled()
-    val canMutate = !isReadonly && !isQuarantined
-    val canDelete = !isReadonly && !item.hasActiveRecurrenceOp
+    val canMutate = !isReadonly && !isQuarantined && !checklistSaving
+    val canDelete = !isReadonly && !item.hasActiveRecurrenceOp && !checklistSaving
     val accent = CalendarColors.parse(calendar?.effectiveColor)
     val priority = TodoPriorityLevel.fromRfc(todo.priority)
     val syncBadge = formatTodoSyncBadge(todo)
@@ -200,7 +204,20 @@ fun TodoDetailSheet(
                             value = relationText,
                         )
                     }
-                    if (!todo.description.isNullOrBlank()) {
+                    val checklistItems = todo.description?.let(TodoChecklist::items).orEmpty()
+                    if (checklistItems.isNotEmpty()) {
+                        Text("清单", style = MaterialTheme.typography.labelSmall)
+                        checklistItems.forEachIndexed { index, checklistItem ->
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(
+                                    checked = checklistItem.checked,
+                                    onCheckedChange = { onToggleChecklistItem(index) },
+                                    enabled = canMutate && !checklistSaving,
+                                )
+                                Text(checklistItem.text, style = MaterialTheme.typography.bodyMedium)
+                            }
+                        }
+                    } else if (!todo.description.isNullOrBlank()) {
                         DetailRow(
                             icon = Icons.AutoMirrored.Outlined.Notes,
                             label = "备注",

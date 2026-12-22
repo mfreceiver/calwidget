@@ -38,7 +38,25 @@ class VTodoEditorTest {
             "END:VTODO\r\n",
     )
 
+    @Test
+    fun whitespaceDescriptionSurvivesParsingAndTitleEdit() {
+        val original = vtodo(extra = "DESCRIPTION:  \t \r\n")
+        assertEquals("  \t ", editor.parse(original, "todo-1", shanghai)!!.description)
+        val edited = editor.update(original, "todo-1", VTodoDraft(summary = "新标题", description = "  \t "), now, shanghai)
+        assertEquals("  \t ", editor.parse(edited, "todo-1", shanghai)!!.description)
+        assertTrue(edited.contains("DESCRIPTION:  \t \r\n"))
+    }
+
     // ---------------------------------------------------------------- 时间模型表（6 行）
+
+    @Test
+    fun updateDescriptionPreservesOtherPropertiesAndAlarms() {
+        val original = vtodo(extra = "DESCRIPTION:- [ ] first\\n- [x] second\r\nX-EXTRA:value\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:提醒\r\nTRIGGER:-PT15M\r\nEND:VALARM\r\n")
+        val updated = editor.updateDescription(original, "todo-1", "- [x] first\n- [x] second", now, shanghai)
+        assertEquals("- [x] first\n- [x] second", editor.parse(updated, "todo-1", shanghai)?.description)
+        assertTrue(updated.contains("X-EXTRA:value\r\n"))
+        assertTrue(updated.contains("DESCRIPTION:提醒\r\nTRIGGER:-PT15M"))
+    }
 
     @Test
     fun timeModel_dtStartOnly_hasNullEffectiveDueAndSuppressesValarmReminder() {
@@ -425,6 +443,15 @@ class VTodoEditorTest {
     }
 
     // ---------------------------------------------------------------- VTodoRecurrenceMath
+
+    @Test
+    fun recurrence_keepsChecklistInArchiveAndResetsNextOccurrence() {
+        val input = vtodo(extra = "DESCRIPTION:- [x] first\\n- [ ] second\r\n" +
+            "DUE;VALUE=DATE:20260501\r\nRRULE:FREQ=DAILY;COUNT=2\r\n")
+        val result = VTodoRecurrenceMath.advance(input, "todo-1", now, shanghai) as VTodoRecurrenceNext.Advanced
+        assertTrue(result.archiveIcs.contains("DESCRIPTION:- [x] first\\n- [ ] second"))
+        assertTrue(result.masterIcs.contains("DESCRIPTION:- [ ] first\\n- [ ] second"))
+    }
 
     @Test
     fun recurrence_countZeroOneAndGreaterThanOne() {

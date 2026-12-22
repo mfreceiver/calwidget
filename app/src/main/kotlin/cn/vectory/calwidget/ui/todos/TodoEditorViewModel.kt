@@ -211,13 +211,13 @@ class TodoEditorViewModel @Inject constructor(
     private var currentAccountGeneration: Int? = null
 
     /** 初始化编辑器（仅首次执行，旋转或重组时保留已编辑草稿）。 */
-    fun initialize(todoId: String?) {
+    fun initialize(todoId: String?, handoff: Map<String, String>? = null) {
         val isCreate = todoId.isNullOrBlank() || todoId == "new"
         if (_state.value.initialized || initInProgress) return
         initInProgress = true
         _state.update { it.copy(loading = true, error = null) }
         val requestedTodoId = if (isCreate) null else todoId
-        val restoredSnapshot = readSnapshot()
+        val restoredSnapshot = readSnapshot() ?: if (isCreate) handoff?.let(::todoEditorDraftFromPersistMap) else null
 
         viewModelScope.launch {
             val zone = ZoneId.systemDefault()
@@ -1262,7 +1262,7 @@ internal fun buildTodoSaveDraft(
 
     return VTodoDraft(
         summary = trimmedTitle,
-        description = s.description.trim().takeIf { it.isNotEmpty() },
+        description = s.description.takeIf { it.isNotEmpty() },
         status = if (s.isNew) "NEEDS-ACTION" else s.originalStatus,
         percentComplete = if (s.isNew) null else s.originalPercentComplete,
         priority = if (!s.isNew && !s.priorityModified) s.originalPriorityRaw else s.priority.storedValue,

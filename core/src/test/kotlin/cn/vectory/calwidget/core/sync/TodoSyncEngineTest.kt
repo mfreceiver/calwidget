@@ -203,6 +203,37 @@ class TodoSyncEngineTest {
     }
 
     @Test
+    fun staleSnapshotCannotCompleteOrAdvanceRecurringTodo() {
+        for (count in listOf(1, 3)) {
+            val uid = "stale-$count"
+            val master = seedCleanTodo(uid = uid, ics = recurringTodoIcs(uid = uid, rrule = "FREQ=DAILY;COUNT=$count"))
+            val changedIcs = todoEditor.updateDescription(master.icalendarData, uid, "新内容", Instant.parse("2026-12-01T10:00:00Z"), zone)
+            val changed = todos.updateLocal(master.id, changedIcs, todoEditor.index(changedIcs, uid, zone).toTodoFields())
+            val result = advancer.completeRecurring(master.id, Instant.parse("2026-12-01T10:30:00Z"), zone, master.icalendarData)
+            assertEquals("STALE", (result as CompleteRecurringResult.Rejected).reason)
+            assertEquals(changed.icalendarData, todos.get(master.id)!!.icalendarData)
+            assertTrue(recurrenceOps.listActiveForMaster(master.id).isEmpty())
+            assertThrows(IllegalStateException::class.java) {
+                todos.updateLocal(master.id, master.icalendarData, todoEditor.index(master.icalendarData, uid, zone).toTodoFields(), expectedIcalendarData = master.icalendarData)
+            }
+            assertThrows(IllegalStateException::class.java) {
+                todos.commitRecurringAdvanceAtomically(
+                    masterId = master.id, archiveUid = "archive-$uid", archiveHref = "/archive-$uid.ics",
+                    archiveIcs = master.icalendarData, archiveFields = todoEditor.index(master.icalendarData, uid, zone).toTodoFields(),
+                    archiveFp = null, masterIcs = master.icalendarData,
+                    masterFields = todoEditor.index(master.icalendarData, uid, zone).toTodoFields(),
+                    slotKey = "slot", originCalendarId = master.calendarId, masterUid = uid,
+                    masterHref = master.remoteHref, masterEtag = master.etag, originRrule = master.rrule!!,
+                    expectedNextDue = null, expectedNextRrule = null, expectedMasterIcalendarData = master.icalendarData,
+                )
+            }
+            assertEquals(changed.icalendarData, todos.get(master.id)!!.icalendarData)
+            assertTrue(recurrenceOps.listActiveForMaster(master.id).isEmpty())
+            assertTrue(todos.listByCalendar(cal.id).none { it.uid == "archive-$uid" })
+        }
+    }
+
+    @Test
     fun recurringCount3CreatesArchiveFreezesVersionAndConvergesToDone() = runBlocking {
         val master = seedCleanTodo()
         val doneAt = Instant.parse("2026-12-01T10:30:00Z")

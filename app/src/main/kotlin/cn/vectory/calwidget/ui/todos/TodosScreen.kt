@@ -1,5 +1,7 @@
 package cn.vectory.calwidget.ui.todos
 
+import cn.vectory.calwidget.core.domain.TodoChecklist
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -274,12 +276,23 @@ fun TodosScreen(
             zone = state.zone,
             onDismiss = vm::closeDetail,
             onToggleComplete = { vm.toggleComplete(item.todo) },
+            onToggleChecklistItem = { vm.toggleChecklistItem(item.todo, it) },
+            checklistSaving = state.checklistSaving,
             onEdit = {
                 vm.closeDetail()
                 onOpenEditor(item.todo.id)
             },
             onDelete = { vm.requestDelete(item.todo) },
         )
+        if (state.checklistCompletionPrompt != null) {
+            AlertDialog(
+                onDismissRequest = vm::dismissChecklistCompletionPrompt,
+                title = { Text("清单已全部勾选") },
+                text = { Text("是否完成整个待办？") },
+                confirmButton = { TextButton(onClick = vm::confirmChecklistCompletion) { Text("完成待办") } },
+                dismissButton = { TextButton(onClick = vm::dismissChecklistCompletionPrompt) { Text("暂不") } },
+            )
+        }
     }
 
     // 删除二次确认对话框
@@ -457,6 +470,13 @@ private fun TodoListRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
+                todo.description?.let(TodoChecklist::progress)?.let { progress ->
+                    Text(
+                        text = "${progress.completed}/${progress.total}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 if (item.calendar != null) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,

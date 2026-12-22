@@ -656,6 +656,34 @@ class TodoEditorViewModelTest {
     }
 
     @Test
+    fun `快捷草稿交接恢复字段及自定义提醒，已有快照优先`() {
+        val handoff = TodoEditorDraftSnapshot(
+            initialized = true, accountGeneration = 2, calendarId = "cal-a",
+            title = "快捷标题", description = "  正文\n", dueMode = TodoDueMode.ALL_DAY,
+            dueDate = LocalDate.of(2027, 1, 6), priority = TodoPriorityLevel.LOW,
+            priorityModified = true, dueModified = true, reminder = TodoReminderOption.MIN_30,
+            reminderPreset = TodoDefaultReminder.AT_DUE, reminderOverridden = true,
+        ).toPersistMap()
+        val vm = newVm()
+        vm.initialize(null, handoff)
+        val loaded = awaitState(vm) { it.initialized && !it.loading && it.targetValid }
+        assertEquals("快捷标题", loaded.title)
+        assertEquals("  正文\n", loaded.description)
+        assertEquals(TodoPriorityLevel.LOW, loaded.priority)
+        assertEquals(TodoReminderOption.MIN_30, loaded.reminder)
+        assertTrue(loaded.reminderOverridden)
+        assertEquals(listOf(VTodoReminder.BeforeDue(30)), buildTodoSaveDraft(loaded, loaded.title, null).reminders)
+
+        val saved = loaded.toDraftSnapshot().copy(title = "已恢复的编辑").toPersistMap()
+            .mapKeys { KEY_TODO_EDITOR_STATE_PREFIX + it.key }
+        val restoredVm = newVm(SavedStateHandle(saved))
+        restoredVm.initialize(null, handoff)
+        val restored = awaitState(restoredVm) { it.initialized && !it.loading && it.targetValid }
+        assertEquals("已恢复的编辑", restored.title)
+        assertEquals(TodoReminderOption.MIN_30, restored.reminder)
+    }
+
+    @Test
     fun `默认清单失效时提示一次并可消费`() {
         runBlocking {
             settings.update { it.copy(defaultTodoCalendarId = "missing-cal") }

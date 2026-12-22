@@ -31,6 +31,7 @@ import cn.vectory.calwidget.data.credential.CredentialStore
 import cn.vectory.calwidget.data.settings.SettingsRepository
 import cn.vectory.calwidget.di.AppGraph
 import cn.vectory.calwidget.syncadapter.SyncToggleCoordinator
+import cn.vectory.calwidget.ui.todos.KEY_TODO_QUICK_HANDOFF
 import cn.vectory.calwidget.ui.editor.DraftHandoff
 import cn.vectory.calwidget.ui.navigation.CalWidgetSuiteRoot
 import cn.vectory.calwidget.ui.navigation.DeepLink
@@ -116,6 +117,11 @@ class MainActivity : AppCompatActivity() {
                     } else {
                         try {
                             navController.navigateWithHandoff(request.route, request.handoff)
+                            request.todoHandoff?.let { bundle ->
+                                navController.currentBackStackEntry?.savedStateHandle?.set(
+                                    KEY_TODO_QUICK_HANDOFF, bundle,
+                                )
+                            }
                         } catch (e: IllegalArgumentException) {
                             if (!Routes.isDetailRoute(request.route)) throw e
                             navController.navigate(Routes.EXPIRED_DETAIL)
@@ -212,12 +218,14 @@ class MainActivity : AppCompatActivity() {
         super.onSaveInstanceState(outState)
         outState.putString(DeepLink.EXTRA_ROUTE, pendingRequest?.route)
         outState.putBundle(DraftHandoff.EXTRA_HANDOFF, pendingRequest?.handoff?.toBundle())
+        outState.putBundle(KEY_TODO_QUICK_HANDOFF, pendingRequest?.todoHandoff)
     }
 
     private fun consumeDeepLink(intent: Intent?): NavigationRequest? {
         val request = intent?.extras?.toNavigationRequest()
         intent?.removeExtra(DeepLink.EXTRA_ROUTE)
         intent?.removeExtra(DraftHandoff.EXTRA_HANDOFF)
+        intent?.removeExtra(KEY_TODO_QUICK_HANDOFF)
         return request
     }
 
@@ -226,8 +234,8 @@ class MainActivity : AppCompatActivity() {
         val handoff = if (route == Routes.editor(Routes.NEW_EVENT_ID)) {
             runCatching { getBundle(DraftHandoff.EXTRA_HANDOFF)?.let(DraftHandoff::fromBundle) }.getOrNull()
         } else null
-        return NavigationRequest(route, handoff)
+        return NavigationRequest(route, handoff, if (route == Routes.todoEditor()) getBundle(KEY_TODO_QUICK_HANDOFF) else null)
     }
 
-    private data class NavigationRequest(val route: String, val handoff: DraftHandoff.Pending?)
+    private data class NavigationRequest(val route: String, val handoff: DraftHandoff.Pending?, val todoHandoff: Bundle?)
 }

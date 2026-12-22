@@ -1,5 +1,7 @@
 package cn.vectory.calwidget.widget
 
+import cn.vectory.calwidget.core.domain.TodoChecklist
+
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -41,6 +43,9 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.DateTimeParseException
 import java.time.temporal.ChronoUnit
+
+internal fun widgetTodoTitle(summary: String, description: String?): String =
+    description?.let(TodoChecklist::progress)?.let { "${it.completed}/${it.total}  $summary" } ?: summary
 
 /**
  * 供新挂件数据加载器与列表服务使用的 Hilt EntryPoint。
@@ -318,7 +323,7 @@ internal object WidgetTodoLoader {
                     calendarName = cal.displayName,
                     uid = record.uid,
                     parentUid = record.parentUid,
-                    summary = record.summary,
+                    summary = widgetTodoTitle(record.summary, record.description),
                     status = record.status,
                     priority = record.priority,
                     dueIsAllDay = record.dueIsAllDay,

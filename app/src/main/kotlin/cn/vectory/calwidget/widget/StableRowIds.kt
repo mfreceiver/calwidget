@@ -126,6 +126,7 @@ internal enum class TodoQuickPriority(val label: String, val rfcValue: Int) {
 
 /** 待办模式独立草稿。 */
 internal data class TodoQuickDraft(
+    val description: String = "",
     val duePreset: TodoDuePreset = TodoDuePreset.NONE,
     val customDate: LocalDate? = null,
     val priority: TodoQuickPriority = TodoQuickPriority.NONE,
@@ -265,6 +266,7 @@ internal data class SwitchableQuickCreateDraft(
             "isSwitchable" to isSwitchable.toString(),
             "sharedTitle" to sharedTitle,
             "eventCalendarId" to eventCalendarId.orEmpty(),
+            "todoDescription" to todoDraft.description,
             "todoDuePreset" to todoDraft.duePreset.name,
             "todoCustomDate" to todoDraft.customDate?.toString().orEmpty(),
             "todoPriority" to todoDraft.priority.name,
@@ -318,6 +320,7 @@ internal data class SwitchableQuickCreateDraft(
                 sharedTitle = map["sharedTitle"].orEmpty(),
                 eventCalendarId = map["eventCalendarId"]?.takeIf { it.isNotBlank() },
                 todoDraft = TodoQuickDraft(
+                    description = map["todoDescription"].orEmpty(),
                     duePreset = duePreset,
                     customDate = customDate,
                     priority = priority,

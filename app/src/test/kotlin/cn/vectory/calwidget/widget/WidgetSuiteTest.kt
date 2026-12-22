@@ -22,6 +22,13 @@ import java.time.ZonedDateTime
 class WidgetSuiteTest {
 
     @Test
+    fun checklistProgressPrecedesLongWidgetTitle() {
+        val title = "很长的待办标题".repeat(20)
+        assertEquals("1/2  $title", widgetTodoTitle(title, "- [x] 完成\n- [ ] 未完成"))
+        assertEquals(title, widgetTodoTitle(title, "普通正文"))
+    }
+
+    @Test
     fun stableRowIds_isDeterministicAndResolvesCollisions() {
         val ids = StableRowIds()
         val keys = listOf("hdr:overdue", "ev:123", "td:123", "td:456")
@@ -246,6 +253,7 @@ class WidgetSuiteTest {
             sharedTitle = "买牛奶",
             eventCalendarId = "cal-events",
             todoDraft = TodoQuickDraft(
+                description = "  正文\n- [ ] 第一项\n",
                 duePreset = TodoDuePreset.CUSTOM,
                 customDate = LocalDate.of(2026, 7, 1),
                 priority = TodoQuickPriority.MEDIUM,

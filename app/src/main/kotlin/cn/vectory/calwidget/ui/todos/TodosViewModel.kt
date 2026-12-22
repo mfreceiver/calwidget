@@ -7,6 +7,7 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import cn.vectory.calwidget.core.ical.VTodoEditor
+import cn.vectory.calwidget.core.domain.TodoChecklist
 import cn.vectory.calwidget.core.model.AppSettings
 import cn.vectory.calwidget.core.model.Calendar
 import cn.vectory.calwidget.core.model.TodoListPolicy
@@ -49,6 +50,8 @@ data class TodosUiState(
     val completedExpanded: Boolean = false,
     val collapsedGroups: Set<TodoDueGroup> = emptySet(),
     val selectedTodoId: String? = null,
+    val checklistSaving: Boolean = false,
+    val checklistCompletionPrompt: TodoRecord? = null,
     val pendingDeleteTodo: TodoRecord? = null,
     val isSyncing: Boolean = false,
     val message: String? = null,
@@ -286,10 +289,57 @@ class TodosViewModel @Inject constructor(
     }
 
     fun closeDetail() {
-        _state.update { it.copy(selectedTodoId = null) }
+        _state.update { it.copy(selectedTodoId = null, checklistCompletionPrompt = null) }
+    }
+
+    fun dismissChecklistCompletionPrompt() {
+        _state.update { it.copy(checklistCompletionPrompt = null) }
+    }
+
+    fun confirmChecklistCompletion() {
+        val snapshot = _state.value.checklistCompletionPrompt ?: return
+        dismissChecklistCompletionPrompt()
+        if (!snapshot.isCompletedOrCancelled()) toggleComplete(snapshot)
+    }
+
+    fun toggleChecklistItem(todo: TodoRecord, index: Int) {
+        if (_state.value.checklistSaving) return
+        if (lastCalendars.firstOrNull { it.id == todo.calendarId }?.isReadonly != false || todo.isQuarantined) return
+        val original = todo.description ?: return
+        val updated = TodoChecklist.toggle(original, index)
+        if (updated == original) return
+        _state.update { it.copy(checklistSaving = true) }
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                try {
+                    val zone = ZoneId.systemDefault()
+                    val ics = editor.updateDescription(todo.icalendarData, todo.uid, updated, Instant.now(), zone)
+                    todos.updateLocal(todo.id, ics, editor.index(ics, todo.uid, zone).toTodoFields(), expectedIcalendarData = todo.icalendarData) to null
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: IllegalStateException) {
+                    null to (e.message ?: "无法修改清单")
+                } catch (e: IllegalArgumentException) {
+                    null to (e.message ?: "待办数据异常")
+                } catch (e: NoSuchElementException) {
+                    null to "待办已不存在"
+                }
+            }
+            val (saved, error) = result
+            if (saved != null) {
+                mutationDispatcher.notifyChanged()
+                lastRawTodos = lastRawTodos.map { if (it.id == saved.id) saved else it }
+            }
+            val progress = TodoChecklist.progress(updated)
+            _state.update { current -> current.copy(checklistSaving = false, message = error,
+                projection = if (saved == null) current.projection else buildTodoListProjection(lastRawTodos, lastCalendars, current.collapsedIds, lastActiveRecurrenceIds, current.nowMs, current.zone, current.sort),
+                checklistCompletionPrompt = saved?.takeIf { current.selectedTodoId == it.id && !it.isCompletedOrCancelled() && progress != null && progress.completed == progress.total }) }
+            refresh()
+        }
     }
 
     fun requestDelete(todo: TodoRecord) {
+        if (_state.value.checklistSaving) return
         _state.update { it.copy(pendingDeleteTodo = todo) }
     }
 
@@ -307,6 +357,7 @@ class TodosViewModel @Inject constructor(
      * - 普通待办或重新打开已完成待办走 [VTodoEditor] + [TodoRepository.updateLocal]。
      */
     fun toggleComplete(todo: TodoRecord) {
+        if (_state.value.checklistSaving) return
         val calendar = lastCalendars.firstOrNull { it.id == todo.calendarId }
         if (calendar?.isReadonly == true) {
             _state.update { it.copy(message = "所属清单为只读，无法修改状态") }
@@ -320,10 +371,10 @@ class TodosViewModel @Inject constructor(
             val feedback = withContext(Dispatchers.IO) {
                 val now = Instant.now()
                 val zone = ZoneId.systemDefault()
-                val currentlyCompleted = todo.isCompletedOrCancelled()
                 try {
+                    val currentlyCompleted = todo.isCompletedOrCancelled()
                     if (!currentlyCompleted && !todo.rrule.isNullOrBlank()) {
-                        when (val result = advancer.completeRecurring(todo.id, now, zone)) {
+                        when (val result = advancer.completeRecurring(todo.id, now, zone, expectedIcalendarData = todo.icalendarData)) {
                             is CompleteRecurringResult.Advanced -> "已完成本期并推进至下一期" to true
                             is CompleteRecurringResult.Finalized -> "已完成最后一期" to true
                             is CompleteRecurringResult.Rejected -> result.message to false
@@ -339,6 +390,7 @@ class TodosViewModel @Inject constructor(
                             id = todo.id,
                             icalendarData = updatedIcs,
                             fields = index.toTodoFields(),
+                            expectedIcalendarData = todo.icalendarData,
                         )
                         val text = if (currentlyCompleted) "已重新打开待办" else "已完成待办"
                         text to true
