@@ -15,7 +15,6 @@ import cn.vectory.calwidget.core.model.TodoSortMode
 import cn.vectory.calwidget.core.storage.AccountRepository
 import cn.vectory.calwidget.core.storage.CalendarRepository
 import cn.vectory.calwidget.core.storage.SqlDatabase
-import cn.vectory.calwidget.core.storage.ResourceSyncStatus
 import cn.vectory.calwidget.core.storage.TodoOutboxRepository
 import cn.vectory.calwidget.core.storage.TodoRecurrenceOpRepository
 import cn.vectory.calwidget.core.storage.TodoRecord
@@ -228,9 +227,10 @@ class TodosViewModel @Inject constructor(
                 val allCalendars = calendars.list()
                 val visibleTodoCals = visibleTodoCalendars(account?.id, allCalendars)
                 val rawTodos = if (!settings.todosServerSyncEnabled) emptyList() else visibleTodoCals.flatMap { todos.listByCalendar(it.id, includeDeleted = false) }
+                val conflicts = if (!settings.todosServerSyncEnabled) emptyList() else visibleTodoCals.flatMap { todos.listConflictsByCalendar(it.id) }
                 val activeOpMasterIds = recurrenceOps.listActive().mapTo(HashSet()) { it.masterTodoId }
                 val canCreate = TodoListPolicy.candidates(settings, account?.id.orEmpty(), allCalendars).isNotEmpty()
-                LoadedTodos(settings, allCalendars, visibleTodoCals.isNotEmpty(), rawTodos, activeOpMasterIds, canCreate)
+                LoadedTodos(settings, allCalendars, visibleTodoCals.isNotEmpty(), rawTodos, conflicts, activeOpMasterIds, canCreate)
             }
             if (sequence != refreshSequence) return@launch
             if (revision != checklistRevision) {
@@ -257,8 +257,7 @@ class TodosViewModel @Inject constructor(
                     loading = false,
                     projection = projection,
                     activeRecurrences = loaded.activeOpMasterIds,
-                    conflicts = loaded.rawTodos.filter { it.syncStatus == ResourceSyncStatus.CONFLICT ||
-                        it.syncStatus == ResourceSyncStatus.ERROR },
+                    conflicts = loaded.conflicts,
                     allCalendars = loaded.allCalendars,
                     hasVisibleTodoList = loaded.hasVisibleTodoList,
                     canCreateTodo = loaded.canCreateTodo,
@@ -275,6 +274,7 @@ class TodosViewModel @Inject constructor(
         val allCalendars: List<Calendar>,
         val hasVisibleTodoList: Boolean,
         val rawTodos: List<TodoRecord>,
+        val conflicts: List<TodoRecord>,
         val activeOpMasterIds: Set<String>,
         val canCreateTodo: Boolean,
     )

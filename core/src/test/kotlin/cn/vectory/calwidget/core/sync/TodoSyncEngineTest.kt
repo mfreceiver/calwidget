@@ -171,10 +171,361 @@ class TodoSyncEngineTest {
         ).todo
 
     @Test
+    fun oldAcceptedCreateInAnotherListIsPulledSeparatelyAndCannotAuthorizeItsOverwrite() = runBlocking {
+        val destination = calendars.upsert(cal.copy(id = "dest-old", remoteUrl = "/dav/dest-old/"))
+        val hrefA = "/dav/tasks/cross.ics"
+        val hrefB = "/dav/dest-old/cross.ics"
+        val old = recurringTodoIcs("cross", "旧稿")
+        val draft = recurringTodoIcs("cross", "新稿")
+        val row = todos.insertLocal(cal.id, "cross", hrefA, old)
+        var putsA = 0
+        var putsB = 0
+        handler = { req -> when {
+            req.method == "PUT" && req.path == hrefA -> { putsA++; MockResponse().setResponseCode(202) }
+            req.method == "PUT" && req.path == hrefB -> { putsB++; MockResponse().setResponseCode(201).addHeader("ETag", "\"b\"") }
+            req.method == "GET" && req.path == hrefA -> MockResponse().setResponseCode(200).addHeader("ETag", "\"a\"").setBody(old)
+            else -> MockResponse().setResponseCode(404)
+        } }
+        todoSync.pushPending(zone)
+        todos.updateLocal(row.id, draft, todoEditor.index(draft, "cross", zone).toTodoFields(), targetCalendarId = destination.id, targetHref = hrefB)
+        calendars.upsert(cal.copy(remoteReadonly = true, todosInitialized = true))
+        db.transaction { it.exec("UPDATE todo_outbox SET next_attempt_at_ms = 0 WHERE todo_id = ?", row.id) }
+        todoSync.pushPending(zone)
+        todoSync.pushPending(zone)
+        val after = todos.get(row.id)!!
+        assertEquals(draft, after.icalendarData)
+        assertEquals(destination.id, after.calendarId)
+        assertNull(after.conflictRemoteHref)
+        assertEquals(1, putsA)
+        assertEquals(1, putsB)
+        assertFalse(calendars.get(cal.id)!!.todosInitialized)
+    }
+
+    @Test
+    fun fullReportReleasesStaleCleanAliasForUpdateAndDeleteThenReplays() = checkAliasReplay(false)
+
+    @Test
+    fun acceptingServerSnapshotRechecksAliasDespiteUnchangedCursor() = checkAliasReplay(true)
+
+    private fun checkAliasReplay(acceptRemote: Boolean) = runBlocking {
+        for (deleting in listOf(false, true)) {
+            val uid = "stale-$deleting"
+            val href = "/dav/tasks/$uid@x.ics"
+            val old = recurringTodoIcs(uid, "确认基线")
+            val row = seedCleanTodo(uid, href, ics = if (acceptRemote) recurringTodoIcs(uid, "分叉前") else old)
+            val changed = recurringTodoIcs(uid, "新稿")
+            if (deleting) todos.markDeletedLocal(row.id) else todos.updateLocal(row.id, changed, todoEditor.index(changed, uid, zone).toTodoFields())
+            val placeholder = seedCleanTodo(uid, "/dav/tasks/temp-$uid.ics", ics = recurringTodoIcs(uid, "落后版本"))
+            db.transaction { it.exec("UPDATE todos SET remote_href = ? WHERE id = ?", "/dav/tasks/$uid%40x.ics", placeholder.id) }
+            var writes = 0
+            handler = { req ->
+                val requestBody = req.body.clone().readUtf8()
+                when {
+                    req.method == "GET" -> MockResponse().setResponseCode(200).addHeader("ETag", "\"base\"").setBody(old)
+                    req.method == "PUT" || req.method == "DELETE" -> { writes++; MockResponse().setResponseCode(204).addHeader("ETag", "\"new\"") }
+                    req.method == "PROPFIND" && req.path.orEmpty().endsWith("/.well-known/caldav") -> MockResponse().setResponseCode(404)
+                    req.method == "PROPFIND" && requestBody.contains("getctag") && !requestBody.contains("resourcetype") -> MockResponse().setResponseCode(207).setBody("""<d:multistatus xmlns:d="DAV:" xmlns:cs="http://calendarserver.org/ns/"><d:response><d:href>/dav/tasks/</d:href><d:propstat><d:prop><cs:getctag>c1</cs:getctag><d:sync-token>tok</d:sync-token></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>""")
+                    req.method == "PROPFIND" -> MockResponse().setResponseCode(207).setBody("""<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/dav/tasks/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/><c:calendar/></d:resourcetype><d:displayname>Tasks</d:displayname><c:supported-calendar-component-set><c:comp name="VEVENT"/><c:comp name="VTODO"/></c:supported-calendar-component-set></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>""")
+                    req.method == "REPORT" -> MockResponse().setResponseCode(207).setBody("""<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>$href</d:href><d:propstat><d:prop><d:getetag>"base"</d:getetag><c:calendar-data><![CDATA[$old]]></c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>""")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+            todoSync.pushPending(zone)
+            assertNotNull(todos.get(placeholder.id))
+            assertEquals(0, writes)
+            if (acceptRemote) {
+                val snapshot = todos.get(row.id)!!
+                assertEquals(ResourceSyncStatus.CONFLICT, snapshot.syncStatus)
+                db.transaction { it.exec("UPDATE calendars SET todos_initialized = 1, events_initialized = 1, ctag = 'c1', sync_token = 'tok' WHERE id = ?", cal.id) }
+                TodoActions(todos, todoEditor, advancer).resolve(snapshot, cal, TodoActions.Resolution.REMOTE, zone)
+                assertFalse(calendars.get(cal.id)!!.todosInitialized)
+                assertNull(todoOutbox.get(row.id))
+            }
+            syncEngine.sync(SyncRequest(creds, categories = setOf(SyncCategory.TODOS)))
+            assertNull(todos.get(placeholder.id))
+            if (acceptRemote) {
+                assertEquals(listOf(row.id), todos.listByCalendar(cal.id).filter { it.uid == uid }.map { it.id })
+                assertEquals(0, writes)
+                continue
+            }
+            assertNotNull(todoOutbox.get(row.id))
+            todoSync.pushPending(zone)
+            todoSync.pushPending(zone)
+            assertEquals(1, writes)
+            assertNull(todoOutbox.get(row.id))
+            if (!deleting) assertEquals(changed, todos.get(row.id)!!.icalendarData) else assertNull(todos.get(row.id))
+        }
+    }
+
+    @Test
+    fun conflictResolutionRejectsAnotherCollectionsMemberEvenWhenCurrentListIsWritable() {
+        val row = seedCleanTodo("cross-conflict")
+        val foreign = "/dav/foreign/cross-conflict.ics"
+        db.transaction { it.exec("UPDATE todos SET sync_status = 'CONFLICT', conflict_remote_href = ?, conflict_remote_etag = ?, conflict_remote_ics = ? WHERE id = ?", foreign, "\"foreign\"", row.icalendarData, row.id) }
+        assertThrows(IllegalStateException::class.java) { todos.resolveConflictKeepLocal(row.id, approvedRemoteContentFp = "fp") }
+        assertThrows(IllegalStateException::class.java) { todos.resolveConflictKeepRemote(row.id) }
+        assertNull(todoOutbox.get(row.id))
+        assertEquals(foreign, todos.get(row.id)!!.conflictRemoteHref)
+    }
+
+    @Test
+    fun fullPullDoesNotDiscardSharedOrDirtyAlias() {
+        val uid = "protected-alias"
+        val href = "/dav/tasks/protected@x.ics"
+        val alias = "/dav/tasks/protected%40x.ics"
+        val old = recurringTodoIcs(uid)
+        val row = seedCleanTodo(uid, href, ics = old)
+        val changed = recurringTodoIcs(uid, "改动")
+        todos.updateLocal(row.id, changed, todoEditor.index(changed, uid, zone).toTodoFields())
+        val occupant = seedCleanTodo(uid, "/dav/tasks/placeholder.ics", ics = old)
+        db.transaction { it.exec("UPDATE todos SET remote_href = ? WHERE id = ?", alias, occupant.id) }
+        assertFalse(todos.releaseFullPullPlaceholder(cal.id, href, old, setOf(href, alias)))
+        db.transaction { it.exec("UPDATE todos SET sync_status = 'MODIFIED_LOCAL' WHERE id = ?", occupant.id) }
+        assertFalse(todos.releaseFullPullPlaceholder(cal.id, href, old, setOf(href)))
+        assertNotNull(todos.get(occupant.id))
+        assertNotNull(todoOutbox.get(row.id))
+    }
+
+    @Test
+    fun fullPullReleasesAbsentCreatePlaceholderAndPreservesDraftOnReplay() = runBlocking {
+        val href = "/dav/tasks/occupied.ics"
+        val placeholder = seedCleanTodo("occupied", href)
+        val draftBody = recurringTodoIcs("occupied", "新稿")
+        val draft = todos.insertLocal(cal.id, "occupied", href, draftBody, todoEditor.index(draftBody, "occupied", zone).toTodoFields())
+        val modified = seedCleanTodo("modified")
+        val changedBody = recurringTodoIcs("modified", "待保存")
+        todos.updateLocal(modified.id, changedBody, todoEditor.index(changedBody, "modified", zone).toTodoFields())
+        db.transaction { it.exec("UPDATE todo_outbox SET next_attempt_at_ms = ? WHERE todo_id = ?", Long.MAX_VALUE, modified.id) }
+        var puts = 0
+        handler = { req ->
+            val path = req.requestUrl?.encodedPath.orEmpty()
+            val body = req.body.clone().readUtf8()
+            when {
+                req.method == "PUT" -> { puts++; MockResponse().setResponseCode(201).addHeader("ETag", "\"new\"") }
+                req.method == "GET" -> MockResponse().setResponseCode(404)
+                req.method == "PROPFIND" && path.endsWith("/.well-known/caldav") -> MockResponse().setResponseCode(404)
+                req.method == "PROPFIND" && body.contains("getctag") && !body.contains("resourcetype") -> MockResponse().setResponseCode(207).setBody("""<d:multistatus xmlns:d="DAV:" xmlns:cs="http://calendarserver.org/ns/"><d:response><d:href>/dav/tasks/</d:href><d:propstat><d:prop><cs:getctag>c1</cs:getctag><d:sync-token>tok</d:sync-token></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>""")
+                req.method == "PROPFIND" -> MockResponse().setResponseCode(207).setBody("""<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/dav/tasks/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/><c:calendar/></d:resourcetype><d:displayname>Tasks</d:displayname><c:supported-calendar-component-set><c:comp name="VEVENT"/><c:comp name="VTODO"/></c:supported-calendar-component-set></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>""")
+                req.method == "REPORT" -> MockResponse().setResponseCode(207).setBody("""<d:multistatus xmlns:d="DAV:"><d:sync-token>tok</d:sync-token></d:multistatus>""")
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        syncEngine.sync(SyncRequest(creds, categories = setOf(SyncCategory.EVENTS, SyncCategory.TODOS)))
+        assertNull(todos.get(placeholder.id))
+        assertEquals(draftBody, todos.get(draft.id)!!.icalendarData)
+        assertNotNull(todoOutbox.get(draft.id))
+        assertEquals(0, puts)
+        assertEquals(ResourceSyncStatus.CONFLICT, todos.get(modified.id)!!.syncStatus)
+        assertTrue(todos.get(modified.id)!!.conflictRemoteDeleted)
+        assertEquals(changedBody, todos.get(modified.id)!!.icalendarData)
+        todoSync.pushPending(zone)
+        assertEquals(1, puts)
+        assertEquals(draftBody, todos.get(draft.id)!!.icalendarData)
+    }
+
+    @Test
+    fun missingAliasGroupAndDeleteTombstoneAreReconciledOnReplay() {
+        val a = seedCleanTodo("first", "/dav/tasks/a@b.ics")
+        val b = seedCleanTodo("second", "/dav/tasks/other.ics")
+        val tombstone = seedCleanTodo("deleted")
+        todos.markDeletedLocal(tombstone.id)
+        db.transaction { it.exec("UPDATE todos SET remote_href = ? WHERE id = ?", "/dav/tasks/a%40b.ics", b.id) }
+        val canonical: (String) -> String? = { it }
+        val compare: (String) -> String? = EventRepository::canonicalPathForCompare
+        assertTrue(todoSync.preparePull(cal.id, emptySet(), true))
+        assertEquals(3, todoSync.reconcileMissing(cal.id, emptySet(), emptySet(), emptySet(), canonical, compare))
+        assertNull(todos.get(a.id)); assertNull(todos.get(b.id)); assertNull(todos.get(tombstone.id))
+        assertEquals(0, todoSync.reconcileMissing(cal.id, emptySet(), emptySet(), emptySet(), canonical, compare))
+    }
+
+    @Test
+    fun sharedLiveSpellingAndMoveSourceSurviveMissingReconciliation() {
+        val a = seedCleanTodo("a", "/dav/tasks/a@b.ics")
+        val b = seedCleanTodo("b", "/dav/tasks/other.ics")
+        val source = seedCleanTodo("move-source")
+        val destination = calendars.upsert(cal.copy(id = "destination", remoteUrl = "/dav/destination/"))
+        todos.updateLocal(source.id, source.icalendarData, todoEditor.index(source.icalendarData, source.uid, zone).toTodoFields(), targetCalendarId = destination.id, targetHref = "/dav/destination/move-source.ics")
+        db.transaction { it.exec("UPDATE todos SET remote_href = ? WHERE id = ?", "/dav/tasks/a%40b.ics", b.id) }
+        val key = EventRepository.canonicalPathForCompare(a.remoteHref)!!
+        db.transaction { it.exec("INSERT INTO todo_shared_paths (calendar_id, path_key) VALUES (?, ?)", cal.id, key) }
+        val seen = setOf("/dav/tasks/a%40b.ics")
+        val canonical: (String) -> String? = { it }
+        val compare: (String) -> String? = EventRepository::canonicalPathForCompare
+        assertEquals(1, todoSync.reconcileMissing(cal.id, seen, seen.mapNotNull(compare).toSet(), setOf(key), canonical, compare))
+        assertNull(todos.get(a.id))
+        assertNotNull(todos.get(b.id))
+        assertNotNull(todos.get(source.id))
+        assertNotNull(todoOutbox.get(source.id))
+        assertEquals(TodoSyncEngine.RemoteTodoOutcome.UNCHANGED, todoSync.applyRemoteDelete(cal.id, "/dav/tasks/move-source.ics"))
+    }
+
+    @Test
+    fun olderUnknownCreateIsVerifiedAndConvergesAfterGenerationChanges() = runBlocking {
+        val body = recurringTodoIcs("generation")
+        val row = todos.insertLocal(cal.id, "generation", "/dav/tasks/generation.ics", body)
+        val op = todoOutbox.get(row.id)!!
+        val safety = cn.vectory.calwidget.core.storage.ResourceSafetyStore(db, cn.vectory.calwidget.core.storage.ResourceTableSet.TODO)
+        safety.recordPutAttempt(row.id, op.generation, cn.vectory.calwidget.core.storage.ResourceOpKind.CREATE, cal.id, op.targetHref!!, body, row.version)
+        db.transaction { it.exec("UPDATE todo_outbox SET generation = generation + 2 WHERE todo_id = ?", row.id) }
+        var gets = 0
+        var puts = 0
+        handler = { req ->
+            when (req.method) {
+                "GET" -> { gets++; MockResponse().setResponseCode(200).addHeader("ETag", "\"created\"").setBody(body) }
+                "PUT" -> { puts++; MockResponse().setResponseCode(201) }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        todoSync.pushPending(zone)
+        todoSync.pushPending(zone)
+        assertEquals(1, gets)
+        assertEquals(0, puts)
+        assertNull(todoOutbox.get(row.id))
+        assertEquals(ResourceSyncStatus.CLEAN, todos.get(row.id)!!.syncStatus)
+    }
+
+    @Test
+    fun lostCreateWithNewDraftSettlesVerifiedOldBodyWithOrWithoutPlaceholder() = runBlocking {
+        for (occupied in listOf(false, true)) {
+            val uid = "lost-$occupied"
+            val href = "/dav/tasks/$uid.ics"
+            val old = recurringTodoIcs(uid, "旧稿")
+            val placeholder = if (occupied) seedCleanTodo(uid, href, ics = old) else null
+            val row = todos.insertLocal(cal.id, uid, href, old, todoEditor.index(old, uid, zone).toTodoFields())
+            val op = todoOutbox.get(row.id)!!
+            val safety = cn.vectory.calwidget.core.storage.ResourceSafetyStore(db, cn.vectory.calwidget.core.storage.ResourceTableSet.TODO)
+            safety.recordPutAttempt(row.id, op.generation, cn.vectory.calwidget.core.storage.ResourceOpKind.CREATE, cal.id, href, old, row.version)
+            val changed = recurringTodoIcs(uid, "新稿")
+            todos.updateLocal(row.id, changed, todoEditor.index(changed, uid, zone).toTodoFields())
+            var puts = 0
+            handler = { request -> when (request.method) {
+                "GET" -> MockResponse().setResponseCode(200).addHeader("ETag", "\"old\"").setBody(old)
+                "PUT" -> { puts++; MockResponse().setResponseCode(204).addHeader("ETag", "\"new\"") }
+                else -> MockResponse().setResponseCode(404)
+            } }
+            todoSync.pushPending(zone)
+            if (placeholder != null) assertNull(todos.get(placeholder.id))
+            assertEquals(changed, todos.get(row.id)!!.icalendarData)
+            assertEquals(cn.vectory.calwidget.core.storage.ResourceOpKind.UPDATE, todoOutbox.get(row.id)!!.opKind)
+            todoSync.pushPending(zone)
+            assertEquals(1, puts)
+            assertNull(todoOutbox.get(row.id))
+            assertEquals(ResourceSyncStatus.CLEAN, todos.get(row.id)!!.syncStatus)
+        }
+    }
+
+    @Test
+    fun updatePlaceholderMatchingConfirmedBaselineIsReleasedBeforePush() = runBlocking {
+        val uid = "update-duplicate"
+        val href = "/dav/tasks/a@b.ics"
+        val old = recurringTodoIcs(uid, "旧稿")
+        val row = seedCleanTodo(uid, href, ics = old)
+        val changed = recurringTodoIcs(uid, "新稿")
+        todos.updateLocal(row.id, changed, todoEditor.index(changed, uid, zone).toTodoFields())
+        val placeholder = seedCleanTodo(uid, "/dav/tasks/temp.ics", ics = old)
+        db.transaction { it.exec("UPDATE todos SET remote_href = ? WHERE id = ?", "/dav/tasks/a%40b.ics", placeholder.id) }
+        var puts = 0
+        handler = { request -> when (request.method) {
+            "GET" -> MockResponse().setResponseCode(200).addHeader("ETag", "\"old\"").setBody(old)
+            "PUT" -> { puts++; MockResponse().setResponseCode(204).addHeader("ETag", "\"new\"") }
+            else -> MockResponse().setResponseCode(404)
+        } }
+        todoSync.pushPending(zone)
+        assertNotNull(todos.get(placeholder.id))
+        assertEquals(ResourceSyncStatus.MODIFIED_LOCAL, todos.get(row.id)!!.syncStatus)
+        assertEquals(0, puts)
+        assertTrue(todos.releaseFullPullPlaceholder(cal.id, href, old, setOf(href)))
+        assertNull(todos.get(placeholder.id))
+        todoSync.pushPending(zone)
+        assertEquals(1, puts)
+        assertNull(todoOutbox.get(row.id))
+        assertEquals(changed, todos.get(row.id)!!.icalendarData)
+    }
+
+    @Test
+    fun moveTargetRedirectNeverAuthorizesSourceDeletion() = runBlocking {
+        val destination = calendars.upsert(cal.copy(id = "dest", remoteUrl = "/dav/dest/"))
+        val row = seedCleanTodo(uid = "redirect")
+        val target = "/dav/dest/redirect.ics"
+        todos.updateLocal(row.id, row.icalendarData, todoEditor.index(row.icalendarData, row.uid, zone).toTodoFields(), targetCalendarId = destination.id, targetHref = target)
+        var deletes = 0
+        handler = { request -> when {
+            request.method == "PUT" -> MockResponse().setResponseCode(201).addHeader("ETag", "\"dst\"")
+            request.method == "GET" && request.path == target -> MockResponse().setResponseCode(302).addHeader("Location", "/dav/dest/other.ics")
+            request.method == "GET" -> MockResponse().setResponseCode(200).addHeader("ETag", "\"dst\"").setBody(row.icalendarData)
+            request.method == "DELETE" -> { deletes++; MockResponse().setResponseCode(204) }
+            else -> MockResponse().setResponseCode(404)
+        } }
+        todoSync.pushPending(zone)
+        assertEquals(0, deletes)
+        assertNotNull(todoOutbox.get(row.id))
+        assertTrue(todoOutbox.get(row.id)!!.isMoveCleanupOnly)
+    }
+
+    @Test
+    fun remoteDeleteRecognizesUnsharedEquivalentHrefWithoutIndex() {
+        val row = seedCleanTodo(uid = "remote-delete", href = "/dav/tasks/a@b.ics")
+        assertEquals(TodoSyncEngine.RemoteTodoOutcome.DELETED, todoSync.applyRemoteDelete(cal.id, "/dav/tasks/a%40b.ics"))
+        assertNull(todos.get(row.id))
+    }
+
+    @Test
+    fun moveUnknownResultIsVerifiedBeforeRetryAndPreservesSource() = runBlocking {
+        val destination = calendars.upsert(cal.copy(id = "dest", remoteUrl = "/dav/dest/"))
+        val row = seedCleanTodo(uid = "move-unknown")
+        val target = "/dav/dest/move-unknown.ics"
+        todos.updateLocal(row.id, row.icalendarData, todoEditor.index(row.icalendarData, row.uid, zone).toTodoFields(), targetCalendarId = destination.id, targetHref = target)
+        var puts = 0
+        var deletes = 0
+        handler = { request ->
+            when (request.method) {
+                "PUT" -> { puts++; MockResponse().setResponseCode(500) }
+                "GET" -> MockResponse().setResponseCode(200).addHeader("ETag", "\"dst\"").setBody(row.icalendarData)
+                "DELETE" -> { deletes++; MockResponse().setResponseCode(204) }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        todoSync.pushPending(zone)
+        assertEquals(1, puts)
+        assertEquals(0, deletes)
+        assertTrue(target in todoSync.ownedHrefs(destination.id))
+        assertTrue(row.remoteHref in todoSync.ownedHrefs(cal.id))
+        db.transaction { it.exec("UPDATE todo_outbox SET next_attempt_at_ms = 0 WHERE todo_id = ?", row.id) }
+        todoSync.pushPending(zone)
+        assertEquals(1, puts)
+        assertEquals(0, deletes)
+        assertTrue(todoOutbox.get(row.id)!!.isMoveCleanupOnly)
+        todoSync.pushPending(zone)
+        assertEquals(1, puts)
+        assertEquals(1, deletes)
+        assertNull(todoOutbox.get(row.id))
+    }
+
+    @Test
+    fun moveRejectedTargetIsNotClaimedEvenWhenBodyMatches() = runBlocking {
+        val destination = calendars.upsert(cal.copy(id = "dest", remoteUrl = "/dav/dest/"))
+        val row = seedCleanTodo(uid = "move-412")
+        todos.updateLocal(row.id, row.icalendarData, todoEditor.index(row.icalendarData, row.uid, zone).toTodoFields(), targetCalendarId = destination.id, targetHref = "/dav/dest/move-412.ics")
+        var deletes = 0
+        handler = { request ->
+            when (request.method) {
+                "PUT" -> MockResponse().setResponseCode(412)
+                "GET" -> MockResponse().setResponseCode(200).addHeader("ETag", "\"other\"").setBody(row.icalendarData)
+                "DELETE" -> { deletes++; MockResponse().setResponseCode(204) }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        val report = todoSync.pushPending(zone)
+        assertEquals(1, report.pushConflicts)
+        assertEquals(0, deletes)
+        assertEquals(ResourceSyncStatus.CONFLICT, todos.get(row.id)!!.syncStatus)
+    }
+
+    @Test
     fun frozenCalendarBlocksTodoPushUntilRediscovered() = runBlocking {
         // 删除屏障（docs/DESIGN.md §14.5）：清单处于 remote_missing 冻结时，待办 outbox 条目不推送、不消耗、不改退避。
         val master = seedCleanTodo()
-        todos.updateLocal(master.id, master.icalendarData, todoEditor.index(master.icalendarData, "rec-1", zone).toTodoFields().copy(summary = "冻结期间的本地编辑"))
+        todos.updateLocal(master.id, master.icalendarData.replace("SUMMARY:周报", "SUMMARY:冻结期间的本地编辑"), todoEditor.index(master.icalendarData, "rec-1", zone).toTodoFields().copy(summary = "冻结期间的本地编辑"))
         assertEquals(1, todoOutbox.listAll().size)
         assertTrue(requireNotNull(calendars.markRemoteMissing(cal.id, true)).remoteMissing)
 
@@ -200,6 +551,30 @@ class TodoSyncEngineTest {
         assertEquals(1, puts)
         assertEquals(1, thawed.pushed)
         assertTrue(todoOutbox.listAll().isEmpty())
+    }
+
+    @Test
+    fun frozenRecurringAdvanceSendsNoWritesInEitherPhase() = runBlocking {
+        val master = seedCleanTodo()
+        val advance = advancer.completeRecurring(master.id, Instant.parse("2026-12-01T10:30:00Z"), zone) as CompleteRecurringResult.Advanced
+        val pendingBefore = todoOutbox.listAll()
+        assertTrue(requireNotNull(calendars.markRemoteMissing(cal.id, true)).remoteMissing)
+        var writes = 0
+        handler = { request ->
+            if (request.method == "PUT" || request.method == "DELETE") writes++
+            MockResponse().setResponseCode(204)
+        }
+        todoSync.pushPending(zone)
+        assertEquals(0, writes)
+        assertEquals(TodoRecurrenceOpState.PENDING, recurrenceOps.get(master.id, advance.op.slotKey)!!.state)
+        assertEquals(pendingBefore, todoOutbox.listAll())
+
+        recurrenceOps.markArchiveConfirmed(master.id, advance.op.slotKey, advance.archive.id, "\"archive\"", advance.op.archiveContentFp)
+        val confirmedBefore = todoOutbox.listAll()
+        todoSync.pushPending(zone)
+        assertEquals(0, writes)
+        assertEquals(TodoRecurrenceOpState.ARCHIVE_CONFIRMED, recurrenceOps.get(master.id, advance.op.slotKey)!!.state)
+        assertEquals(confirmedBefore, todoOutbox.listAll())
     }
 
     @Test
@@ -397,6 +772,135 @@ class TodoSyncEngineTest {
     }
 
     @Test
+    fun acceptedCreateThenDeleteRequiresCompleteAttemptRepresentation() = runBlocking {
+        for (diverged in listOf(false, true)) {
+            val uid = "accepted-delete-$diverged"
+            val body = recurringTodoIcs(uid)
+            val href = "/dav/tasks/$uid.ics"
+            val row = todos.insertLocal(cal.id, uid, href, body)
+            var deletes = 0
+            var ifMatch: String? = null
+            val remote = if (diverged) body.replace("BEGIN:VTODO", "X-SERVER:extra\r\nBEGIN:VTODO") else body
+            handler = { req -> when (req.method) {
+                "PUT" -> MockResponse().setResponseCode(202)
+                "GET" -> MockResponse().setResponseCode(200).addHeader("ETag", "\"remote\"").setBody(remote)
+                "DELETE" -> { deletes++; ifMatch = req.getHeader("If-Match"); MockResponse().setResponseCode(204) }
+                else -> MockResponse().setResponseCode(404)
+            } }
+            todoSync.pushPending(zone)
+            todos.markDeletedLocal(row.id)
+            db.transaction { it.exec("UPDATE todo_outbox SET generation = generation + 2, next_attempt_at_ms = 0 WHERE todo_id = ?", row.id) }
+            val report = todoSync.pushPending(zone)
+            if (diverged) {
+                assertEquals(0, deletes)
+                assertEquals(1, report.pushConflicts)
+                assertEquals(remote, todos.get(row.id)!!.conflictRemoteIcs)
+                assertNotNull(todoOutbox.get(row.id))
+                todos.resolveConflictKeepRemote(row.id, todoEditor.index(remote, uid, zone).toTodoFields())
+                assertEquals(remote, todos.get(row.id)!!.icalendarData)
+            } else {
+                assertEquals(1, deletes)
+                assertEquals("\"remote\"", ifMatch)
+                assertNull(todos.get(row.id))
+            }
+        }
+    }
+
+    @Test
+    fun acceptedCreateDeleteRetryRejectsCalendarPropertyChange() = runBlocking {
+        for (deleteStatus in listOf(202, 207)) {
+            val uid = "accepted-retry-$deleteStatus"
+            val body = recurringTodoIcs(uid)
+            val href = "/dav/tasks/$uid.ics"
+            val row = todos.insertLocal(cal.id, uid, href, body)
+            val changed = body.replace("BEGIN:VTODO", "X-SERVER:changed\r\nBEGIN:VTODO")
+            var gets = 0
+            var deletes = 0
+            handler = { req -> when (req.method) {
+                "PUT" -> MockResponse().setResponseCode(202)
+                "GET" -> { gets++; MockResponse().setResponseCode(200)
+                    .addHeader("ETag", if (gets == 1) "\"one\"" else "\"two\"")
+                    .setBody(if (gets == 1) body else changed) }
+                "DELETE" -> { deletes++; MockResponse().setResponseCode(deleteStatus) }
+                else -> MockResponse().setResponseCode(404)
+            } }
+            todoSync.pushPending(zone)
+            todos.markDeletedLocal(row.id)
+            db.transaction { it.exec("UPDATE todo_outbox SET next_attempt_at_ms = 0 WHERE todo_id = ?", row.id) }
+            todoSync.pushPending(zone)
+            assertEquals(1, deletes)
+            db.transaction { it.exec("UPDATE todo_outbox SET next_attempt_at_ms = 0 WHERE todo_id = ?", row.id) }
+            val report = todoSync.pushPending(zone)
+            assertEquals(1, deletes)
+            assertEquals(1, report.pushConflicts)
+            assertEquals(changed, todos.get(row.id)!!.conflictRemoteIcs)
+            assertNotNull(todos.get(row.id)!!.deletedAtMs)
+            assertNotNull(todoOutbox.get(row.id))
+        }
+    }
+
+    @Test
+    fun ordinaryDeleteMultistatusFailureDoesNotClearTombstone() = runBlocking {
+        val row = seedCleanTodo("delete-multistatus")
+        todos.markDeletedLocal(row.id)
+        var deletes = 0
+        handler = { req -> when (req.method) {
+            "DELETE" -> { deletes++; MockResponse().setResponseCode(207).setBody("""<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/tasks/delete-multistatus.ics</d:href><d:status>HTTP/1.1 412 Precondition Failed</d:status></d:response></d:multistatus>""") }
+            else -> MockResponse().setResponseCode(404)
+        } }
+        val report = todoSync.pushPending(zone)
+        assertEquals(1, deletes)
+        assertEquals(0, report.pushed)
+        assertEquals(1, report.pushRetrying)
+        assertNotNull(todos.get(row.id))
+        assertFalse(todoOutbox.get(row.id)!!.sourceDeleted)
+    }
+
+    @Test
+    fun occupiedUpdateAndDeleteRecordDivergedLiteralWithoutRemovingAlias() = runBlocking {
+        for ((deleting, legacy) in listOf(false to false, true to false, false to true, true to true)) {
+            val uid = "occupied-diverged-$deleting-$legacy"
+            val href = "/dav/tasks/$uid@x.ics"
+            val baseline = recurringTodoIcs(uid, "基线")
+            val remote = recurringTodoIcs(uid, "远端")
+            val row = seedCleanTodo(uid, href, ics = baseline)
+            if (deleting) todos.markDeletedLocal(row.id) else {
+                val local = recurringTodoIcs(uid, "本地")
+                todos.updateLocal(row.id, local, todoEditor.index(local, uid, zone).toTodoFields())
+            }
+            if (legacy) db.transaction { it.exec("DELETE FROM todo_recreate_baselines WHERE todo_id = ?", row.id) }
+            val alias = seedCleanTodo(uid, "/dav/tasks/temp-$uid.ics", ics = baseline)
+            db.transaction { it.exec("UPDATE todos SET remote_href = ? WHERE id = ?", "/dav/tasks/$uid%40x.ics", alias.id) }
+            var writes = 0
+            handler = { req -> when (req.method) {
+                "GET" -> MockResponse().setResponseCode(200).addHeader("ETag", "\"remote\"").setBody(remote)
+                "PUT", "DELETE" -> { writes++; MockResponse().setResponseCode(204) }
+                else -> MockResponse().setResponseCode(404)
+            } }
+            val report = todoSync.pushPending(zone)
+            assertEquals(0, writes)
+            assertEquals(1, report.pushConflicts)
+            assertEquals(ResourceSyncStatus.CONFLICT, todos.get(row.id)!!.syncStatus)
+            assertEquals(remote, todos.get(row.id)!!.conflictRemoteIcs)
+            assertNotNull(todos.get(alias.id))
+            assertNotNull(todoOutbox.get(row.id))
+            assertTrue(todos.listConflictsByCalendar(cal.id).any { it.id == row.id })
+            if (deleting) {
+                assertFalse(todos.listByCalendar(cal.id).any { it.id == row.id })
+                assertFalse(todos.listVisibleDueTodos().any { it.id == row.id })
+                val shown = todos.get(row.id)!!
+                TodoActions(todos, todoEditor, advancer).resolve(shown, cal, TodoActions.Resolution.LOCAL, zone)
+                assertNotNull(todos.get(row.id)!!.deletedAtMs)
+                assertEquals(ResourceSyncStatus.DELETED_LOCAL, todos.get(row.id)!!.syncStatus)
+                assertEquals(cn.vectory.calwidget.core.storage.ResourceOpKind.DELETE, todoOutbox.get(row.id)!!.opKind)
+                assertEquals("remote", todoOutbox.get(row.id)!!.oldEtag)
+                // 每一组共用同一测试服务器，不能让已重新排队的删除消费下一组的响应。
+                assertTrue(todos.settlePushDeleteSuccess(row.id, todoOutbox.get(row.id)!!.generation))
+            }
+        }
+    }
+
+    @Test
     fun mixedCollectionPullWithTodoSyncInitializesBothChannelsAndIsolatesMixedResource() = runBlocking {
         val eventIcs = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:e1\r\nDTSTAMP:20261201T000000Z\r\nDTSTART:20261221T090000Z\r\nDTEND:20261221T100000Z\r\nSUMMARY:Event 1\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
         val todoIcs = recurringTodoIcs(uid = "t1", summary = "Todo 1")
@@ -489,6 +993,7 @@ class TodoSyncEngineTest {
             val path = req.requestUrl?.encodedPath ?: ""
             when {
                 req.method == "PUT" && path == "/dav/tasks-b/mv-safe.ics" -> MockResponse().setResponseCode(201).addHeader("ETag", "\"dst-e1\"")
+                req.method == "GET" && path == "/dav/tasks-b/mv-safe.ics" -> MockResponse().setResponseCode(200).addHeader("ETag", "\"dst-e1\"").setBody(ics)
                 req.method == "DELETE" && path == "/dav/tasks/mv-safe.ics" -> MockResponse().setResponseCode(500)
                 else -> MockResponse().setResponseCode(404)
             }
@@ -620,4 +1125,81 @@ class TodoSyncEngineTest {
         assertEquals(ResourceSyncStatus.CONFLICT, todos.get(todo.id)!!.syncStatus)
         assertNull(todoOutbox.get(todo.id)!!.confirmedTargetHref)
     }
+
+    @Test
+    fun moveReadbackWithDifferentCalendarExtensionDoesNotDeleteSource() = runBlocking {
+        val destination = calendars.upsert(cal.copy(id = "dest", remoteUrl = "/dav/dest/"))
+        val row = seedCleanTodo("move-extension")
+        val target = "/dav/dest/move-extension.ics"
+        val other = row.icalendarData.replace("BEGIN:VTODO", "X-REMOTE-EXTENSION:other\r\nBEGIN:VTODO")
+        todos.updateLocal(row.id, row.icalendarData, todoEditor.index(row.icalendarData, row.uid, zone).toTodoFields(), targetCalendarId = destination.id, targetHref = target)
+        var deletes = 0
+        handler = { req -> when (req.method) {
+            "PUT" -> MockResponse().setResponseCode(201)
+            "GET" -> MockResponse().setResponseCode(200).addHeader("ETag", "\"dst\"").setBody(other)
+            "DELETE" -> { deletes++; MockResponse().setResponseCode(204) }
+            else -> MockResponse().setResponseCode(404)
+        } }
+        val report = todoSync.pushPending(zone)
+        assertEquals(0, deletes)
+        assertEquals(1, report.pushConflicts)
+        assertEquals(ResourceSyncStatus.CONFLICT, todos.get(row.id)!!.syncStatus)
+    }
+
+    @Test
+    fun moveDeleteMultistatusFailureRemainsPending() = runBlocking {
+        val destination = calendars.upsert(cal.copy(id = "dest", remoteUrl = "/dav/dest/"))
+        val row = seedCleanTodo("move-multistatus")
+        val target = "/dav/dest/move-multistatus.ics"
+        todos.updateLocal(row.id, row.icalendarData, todoEditor.index(row.icalendarData, row.uid, zone).toTodoFields(), targetCalendarId = destination.id, targetHref = target)
+        var deletes = 0
+        handler = { req -> when (req.method) {
+            "PUT" -> MockResponse().setResponseCode(201).addHeader("ETag", "\"dst\"")
+            "GET" -> MockResponse().setResponseCode(200).addHeader("ETag", "\"dst\"").setBody(row.icalendarData)
+            "DELETE" -> { deletes++; MockResponse().setResponseCode(207).setBody("""<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/tasks/move-multistatus.ics</d:href><d:status>HTTP/1.1 412 Precondition Failed</d:status></d:response></d:multistatus>""") }
+            else -> MockResponse().setResponseCode(404)
+        } }
+        todoSync.pushPending(zone)
+        assertEquals(1, deletes)
+        assertNotNull(todoOutbox.get(row.id))
+        assertFalse(todoOutbox.get(row.id)!!.sourceDeleted)
+        assertEquals(row.remoteHref, todos.get(row.id)!!.remoteHref)
+    }
+
+    @Test
+    fun moveAcceptedThenEditedRetainsConfirmedBaselineAndUpdatesNewDraft() = runBlocking {
+        val destination = calendars.upsert(cal.copy(id = "dest", remoteUrl = "/dav/dest/"))
+        val row = seedCleanTodo("move-edit")
+        val target = "/dav/dest/move-edit.ics"
+        todos.updateLocal(row.id, row.icalendarData, todoEditor.index(row.icalendarData, row.uid, zone).toTodoFields(), targetCalendarId = destination.id, targetHref = target)
+        val newer = row.icalendarData.replace("SUMMARY:周报", "SUMMARY:新稿")
+        var puts = 0
+        var deletes = 0
+        var lastIfMatch: String? = null
+        handler = { req -> when (req.method) {
+            "PUT" -> {
+                puts++
+                if (puts == 1) MockResponse().setResponseCode(202)
+                else { lastIfMatch = req.getHeader("If-Match"); MockResponse().setResponseCode(204).addHeader("ETag", "\"new\"") }
+            }
+            "GET" -> MockResponse().setResponseCode(200).addHeader("ETag", if (req.path == target) "\"dst\"" else "\"e1\"").setBody(row.icalendarData)
+            "DELETE" -> { deletes++; MockResponse().setResponseCode(204) }
+            else -> MockResponse().setResponseCode(404)
+        } }
+        todoSync.pushPending(zone)
+        todos.updateLocal(row.id, newer, todoEditor.index(newer, row.uid, zone).toTodoFields())
+        db.transaction { it.exec("UPDATE todo_outbox SET next_attempt_at_ms = 0 WHERE todo_id = ?", row.id) }
+        todoSync.pushPending(zone) // 确认 202 对应的旧稿
+        todoSync.pushPending(zone) // 复核目标并删除源，保留新稿待更新
+        assertEquals(1, deletes)
+        assertNotNull(todoOutbox.get(row.id))
+        assertEquals(newer, todos.get(row.id)!!.icalendarData)
+        todoSync.pushPending(zone)
+        assertEquals(2, puts)
+        assertEquals("\"dst\"", lastIfMatch)
+        assertNull(todoOutbox.get(row.id))
+        assertEquals(ResourceSyncStatus.CLEAN, todos.get(row.id)!!.syncStatus)
+        assertEquals(newer, todos.get(row.id)!!.icalendarData)
+    }
+
 }

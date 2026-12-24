@@ -9,6 +9,7 @@ import cn.vectory.calwidget.core.ical.VTodoEditor
 import cn.vectory.calwidget.core.ical.VTodoSemantic
 import cn.vectory.calwidget.core.model.Calendar
 import cn.vectory.calwidget.core.storage.CalendarRepository
+import cn.vectory.calwidget.core.storage.EventRepository
 import cn.vectory.calwidget.core.storage.PutAttemptCond
 import cn.vectory.calwidget.core.storage.ResourceEvidenceDecision
 import cn.vectory.calwidget.core.storage.ResourceOpKind
@@ -82,17 +83,18 @@ class TodoSyncEngine(
         skipCalendarIds: Set<String> = emptySet(),
     ): TodoSyncReport {
         val state = MutableReport()
+        todos.repairEmptyUpdates(skipCalendarIds)
 
         // 1. 先收敛活跃重复待办两步日志（互斥保护：相关主任务与归档由 advancer 接管）
         val protectedMasterIds = mutableSetOf<String>()
         val protectedArchiveIds = mutableSetOf<String>()
         for (op in recurrenceOps.listActive()) {
+            protectedMasterIds += op.masterTodoId
+            op.archiveTodoId?.let { protectedArchiveIds += it }
             if (op.originCalendarId in skipCalendarIds) continue
             val archiveCalendarId = op.archiveTodoId?.let { todos.get(it)?.calendarId }
             if (archiveCalendarId != null && archiveCalendarId in skipCalendarIds) continue
-            protectedMasterIds += op.masterTodoId
-            op.archiveTodoId?.let { protectedArchiveIds += it }
-            when (advancer.reconcileRemoteOp(client, op, systemZone)) {
+            when (advancer.reconcileRemoteOp(client, op, systemZone) { calendarId -> calendarId !in skipCalendarIds }) {
                 RecurrenceConvergenceResult.CONVERGED_DONE -> {
                     state.recurrenceConverged++
                     protectedMasterIds -= op.masterTodoId
@@ -123,6 +125,33 @@ class TodoSyncEngine(
                 continue
             }
             if (todo.syncStatus == ResourceSyncStatus.CONFLICT || todo.syncStatus == ResourceSyncStatus.ERROR) continue
+            // 同一成员已有其他行时先安排完整复查；不能在推送前抢占唯一键。
+            val target = if (op.opKind == ResourceOpKind.CREATE || op.opKind == ResourceOpKind.MOVE) {
+                calendars.get(op.targetCalendarId)?.let { resolveTargetHref(it, op.confirmedTargetHref ?: op.targetHref, todo.uid) }
+            } else op.targetHref ?: todo.remoteHref
+            val targetCalendarId = if (op.opKind == ResourceOpKind.DELETE) op.oldCalendarId ?: todo.calendarId else op.targetCalendarId
+            val actualTarget = if (op.opKind == ResourceOpKind.DELETE) op.oldRemoteHref ?: todo.remoteHref else target
+            if (actualTarget != null && !todos.isDirectTodoMember(targetCalendarId, actualTarget)) {
+                failPermanent(op, state, "待办路径不属于实际清单", SyncIssueKind.INVALID_TARGET)
+                continue
+            }
+            if (target != null && !verifyOlderAttemptsAtOtherPaths(op, todo, target, state)) continue
+            val occupied = target != null && todos.listByCalendar(op.targetCalendarId, includeDeleted = true).any {
+                it.id != todo.id && sameHref(op.targetCalendarId, it.remoteHref, target)
+            }
+            if (occupied) {
+                db.transaction { tx ->
+                    tx.exec("UPDATE calendars SET todos_initialized = 0 WHERE id = ? AND todos_enabled = 1", op.targetCalendarId)
+                }
+                try {
+                    if (target != null) verifyOccupied(op, todo, target, state)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    backoff(op, state, syncIssue(SyncPhase.PUSH, e), todo.summary)
+                }
+                continue
+            }
             try {
                 when (op.opKind) {
                     ResourceOpKind.CREATE -> pushCreate(op, todo, systemZone, state)
@@ -140,6 +169,60 @@ class TodoSyncEngine(
         return state.toReport()
     }
 
+    fun sharedPaths(calendarId: String): Set<String> = todos.sharedPaths(calendarId)
+
+    fun hasRemoteHref(calendarId: String, href: String, shared: Set<String>): Boolean {
+        val rows = todos.listByCalendar(calendarId, includeDeleted = true)
+        if (rows.any { it.remoteHref == href }) return true
+        val key = EventRepository.canonicalPathForCompare(href) ?: return false
+        return key !in shared && rows.any { EventRepository.canonicalPathForCompare(it.remoteHref) == key }
+    }
+
+    fun hasOtherLiteralRemoteHref(calendarId: String, href: String): Boolean {
+        val key = EventRepository.canonicalPathForCompare(href) ?: return false
+        return todos.listByCalendar(calendarId, includeDeleted = true).any {
+            it.remoteHref != null && it.remoteHref != href && EventRepository.canonicalPathForCompare(it.remoteHref) == key
+        }
+    }
+
+    /** 完整枚举的本地预处理；false 要求调用方安排全量复查。 */
+    fun preparePull(calendarId: String, liveHrefs: Set<String>, full: Boolean): Boolean =
+        todos.preparePull(calendarId, liveHrefs, full)
+
+    fun releaseFullPullPlaceholder(calendarId: String, href: String, body: String, liveHrefs: Set<String>): Boolean =
+        todos.releaseFullPullPlaceholder(calendarId, href, body, liveHrefs)
+
+    /** 包含退避操作的路径快照；每轮推送和拉取后都应重新读取。 */
+    fun ownedHrefs(calendarId: String): Set<String> = buildSet {
+        fun claim(href: String?) {
+            href?.let { HrefNormalizer.canonicalize(it, client.serverUrl) }?.let(::add)
+        }
+        for (op in outbox.listAll()) {
+            val row = todos.get(op.todoId)
+            if (op.targetCalendarId == calendarId) {
+                claim(op.targetHref)
+                claim(op.confirmedTargetHref)
+                if (op.opKind == ResourceOpKind.DELETE && op.oldCalendarId == null) claim(op.oldRemoteHref)
+                if (op.opKind == ResourceOpKind.CREATE && op.targetHref == null && row != null) {
+                    calendars.get(calendarId)?.let { claim(resolveTargetHref(it, null, row.uid)) }
+                }
+            }
+            if (op.oldCalendarId == calendarId) claim(op.oldRemoteHref)
+            if (row?.calendarId == calendarId && op.opKind != ResourceOpKind.MOVE) claim(row.remoteHref)
+            for (attempt in safety.listPutAttempts(op.todoId)) {
+                if (attempt.containerId == calendarId && attempt.isUnknown) claim(attempt.href)
+            }
+        }
+        for (op in recurrenceOps.listActive()) {
+            if (op.originCalendarId == calendarId) {
+                claim(op.masterHref)
+                claim(op.archiveHref)
+            }
+            todos.get(op.masterTodoId)?.takeIf { it.calendarId == calendarId }?.let { claim(it.remoteHref) }
+            op.archiveTodoId?.let(todos::get)?.takeIf { it.calendarId == calendarId }?.let { claim(it.remoteHref) }
+        }
+    }
+
     /** 将混合或独立集合拉取到的单个 `VTODO` ICS 落库（异常资源只读隔离）。 */
     fun applyRemoteTodo(
         calendar: Calendar,
@@ -147,7 +230,9 @@ class TodoSyncEngine(
         rawEtag: String?,
         rawIcs: String,
         systemZone: ZoneId = ZoneId.systemDefault(),
+        fullLiveHrefs: Set<String>? = null,
     ): RemoteTodoOutcome {
+        if (isProtectedPull(calendar.id, canonicalHref)) return RemoteTodoOutcome.UNCHANGED
         val etag = EtagNormalizer.forStorage(rawEtag)
         val index = editor.index(rawIcs, uid = null, systemZone = systemZone)
         val fp = if (EtagNormalizer.strongToken(etag) != null) editor.representationFingerprint(rawIcs).orEmpty() else ""
@@ -163,6 +248,7 @@ class TodoSyncEngine(
                 uid = index.uid,
                 summary = index.summary,
                 contentFp = fp.ifBlank { null },
+                fullLiveHrefs = fullLiveHrefs,
             )
             return RemoteTodoOutcome.QUARANTINED
         }
@@ -176,6 +262,7 @@ class TodoSyncEngine(
                 contentFp = fp,
                 fields = index.toTodoFields(),
                 source = TagPairSource.PULL,
+                fullLiveHrefs = fullLiveHrefs,
             )
         ) {
             is TodoUpsertResult.Inserted -> RemoteTodoOutcome.INSERTED
@@ -189,13 +276,13 @@ class TodoSyncEngine(
 
     /** 处理远端删除某个 `VTODO` 路径（保留脏行冲突与活跃重复日志核对证据）。 */
     fun applyRemoteDelete(calendarId: String, canonicalHref: String): RemoteTodoOutcome {
-        val existing = todos.getByHref(calendarId, canonicalHref) ?: return RemoteTodoOutcome.UNCHANGED
-        val after = todos.markDeletedRemote(calendarId, canonicalHref)
-        return when {
-            after == null -> RemoteTodoOutcome.DELETED
-            after.syncStatus == ResourceSyncStatus.CONFLICT && existing.syncStatus != ResourceSyncStatus.CONFLICT -> RemoteTodoOutcome.CONFLICT
-            else -> RemoteTodoOutcome.UNCHANGED
-        }
+        val rows = todos.listByCalendar(calendarId, includeDeleted = true).filter { sameHref(calendarId, it.remoteHref, canonicalHref) }
+        if (rows.isEmpty()) return RemoteTodoOutcome.UNCHANGED
+        val affected = todos.reconcileMissingGroup(calendarId, canonicalHref, rows)
+        if (affected == 0) return RemoteTodoOutcome.UNCHANGED
+        return if (rows.any { todos.get(it.id)?.syncStatus == ResourceSyncStatus.CONFLICT && it.syncStatus != ResourceSyncStatus.CONFLICT }) {
+            RemoteTodoOutcome.CONFLICT
+        } else RemoteTodoOutcome.DELETED
     }
 
     /** 全量拉取对账完成后，把不在本轮枚举集合内的本地远端待办标记为远端删除。 */
@@ -208,15 +295,137 @@ class TodoSyncEngine(
         compareKey: (String) -> String?,
     ): Int {
         var affected = 0
-        for (local in todos.listByCalendar(calendarId, includeDeleted = false)) {
-            val rawHref = local.remoteHref ?: continue
-            val canon = canonicalize(rawHref) ?: rawHref
-            val key = compareKey(canon) ?: canon
-            if (if (key in shared) canon in seen else key in seenKeys) continue
-            val outcome = applyRemoteDelete(calendarId, rawHref)
-            if (outcome == RemoteTodoOutcome.DELETED || outcome == RemoteTodoOutcome.CONFLICT) affected++
+        val groups = todos.listByCalendar(calendarId, includeDeleted = true)
+            .filter { it.remoteHref != null }
+            .groupBy { row ->
+                val canon = canonicalize(row.remoteHref!!) ?: row.remoteHref
+                val key = compareKey(canon) ?: canon
+                if (key in shared) canon else key
+            }
+        for ((identity, rows) in groups) {
+            val firstHref = canonicalize(rows.first().remoteHref!!) ?: rows.first().remoteHref!!
+            val key = compareKey(firstHref) ?: firstHref
+            if (if (key in shared) identity in seen else identity in seenKeys) continue
+            affected += todos.reconcileMissingGroup(calendarId, rows.first().remoteHref!!, rows)
         }
         return affected
+    }
+
+    private fun sameHref(calendarId: String, a: String?, b: String): Boolean {
+        if (a == null) return false
+        val left = HrefNormalizer.canonicalize(a, client.serverUrl) ?: return false
+        val right = HrefNormalizer.canonicalize(b, client.serverUrl) ?: return false
+        if (left == right) return true
+        val key = EventRepository.canonicalPathForCompare(left) ?: return false
+        return key !in sharedPaths(calendarId) && key == EventRepository.canonicalPathForCompare(right)
+    }
+
+    private fun isProtectedPull(calendarId: String, href: String): Boolean =
+        ownedHrefs(calendarId).any { sameHref(calendarId, it, href) }
+
+    private suspend fun verifyOlderAttemptsAtOtherPaths(op: TodoOutboxRecord, todo: TodoRecord, target: String, p: MutableReport): Boolean {
+        for (attempt in safety.listPutAttempts(todo.id).filter { it.isUnknown && it.href != target }) {
+            if (!todos.isDirectTodoMember(attempt.containerId, attempt.href)) {
+                backoff(op, p, SyncIssue(SyncPhase.PUSH, SyncIssueKind.PROTOCOL), todo.summary)
+                return false
+            }
+            val url = absolute(attempt.href) ?: run {
+                backoff(op, p, SyncIssue(SyncPhase.PUSH, SyncIssueKind.PROTOCOL), todo.summary)
+                return false
+            }
+            val response = try { getExact(url) } catch (e: CalDavException) {
+                backoff(op, p, syncIssue(SyncPhase.PUSH, e), todo.summary)
+                return false
+            }
+            when {
+                response.code == HTTP_NOT_FOUND || response.code == HTTP_GONE -> safety.settlePutAttempt(attempt.attemptNo, ResourcePutResult.REJECTED)
+                response.code in 200..299 -> {
+                    val etag = EtagNormalizer.forStorage(response.header("ETag"))
+                    if (attempt.containerId != op.targetCalendarId) {
+                        todos.requestFullTodoPull(attempt.containerId)
+                        if (sameRepresentation(response.body, attempt.body)) {
+                            safety.settlePutAttempt(attempt.attemptNo, ResourcePutResult.CONFIRMED, etag)
+                            continue
+                        }
+                        backoff(op, p, SyncIssue(SyncPhase.PUSH, SyncIssueKind.CONFLICT), todo.summary)
+                        return false
+                    }
+                    val fp = if (EtagNormalizer.strongToken(etag) != null) editor.representationFingerprint(response.body) else null
+                    todos.settlePushConflict(todo.id, op.generation, attempt.href, etag, response.body, false, fp, "先前路径的未决写入仍存在，需确认后继续")
+                    p.pushConflicts++
+                    p.addIssue(SyncIssue(SyncPhase.PUSH, SyncIssueKind.CONFLICT), todo.summary)
+                    return false
+                }
+                else -> {
+                    backoff(op, p, SyncIssue(SyncPhase.PUSH, SyncIssueKind.SERVER, httpStatus = response.code), todo.summary)
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    /** 占位时只读核对曾经提交的同世代正文；没有证据绝不发写请求。 */
+    private suspend fun verifyOccupied(op: TodoOutboxRecord, todo: TodoRecord, href: String, p: MutableReport) {
+        val url = absolute(href) ?: return
+        val unknown = safety.listPutAttempts(todo.id, href).lastOrNull {
+            it.isUnknown && (it.generation == op.generation || op.opKind == ResourceOpKind.CREATE) && it.opKind == op.opKind
+        }
+        val expected = unknown?.body ?: if (op.opKind == ResourceOpKind.MOVE && op.confirmedTargetHref == href) op.confirmedTargetIcs else null
+        val check = getExact(url)
+        if (check.code !in 200..299) {
+            if (check.code == HTTP_NOT_FOUND || check.code == HTTP_GONE) {
+                if (op.opKind == ResourceOpKind.UPDATE || (op.opKind == ResourceOpKind.MOVE && op.isMoveCleanupOnly)) {
+                    todos.settlePushConflict(todo.id, op.generation, href, null, null, true, null, "占位目标已在远端删除")
+                    p.pushConflicts++
+                    p.addIssue(SyncIssue(SyncPhase.PUSH, SyncIssueKind.CONFLICT), todo.summary)
+                }
+            } else {
+                backoff(op, p, SyncIssue(SyncPhase.PUSH, SyncIssueKind.SERVER, httpStatus = check.code), todo.summary)
+            }
+            return
+        }
+        val etag = EtagNormalizer.forStorage(check.header("ETag"))
+        val fp = if (EtagNormalizer.strongToken(etag) != null) editor.representationFingerprint(check.body) else null
+        // A GET proves one literal spelling only. Alias removal requires a complete
+        // collection listing, so leave UPDATE/DELETE for full-pull reconciliation.
+        if (op.opKind == ResourceOpKind.UPDATE || op.opKind == ResourceOpKind.DELETE) {
+            val baseline = safety.listRecreateBaselines(todo.id).lastOrNull { it.isConfirmed && it.href == href }
+            if (baseline == null || !sameRepresentation(check.body, baseline.body)) {
+                todos.settlePushConflict(todo.id, op.generation, href, etag, check.body, false, fp, "占位目标与已确认基线不一致")
+                p.pushConflicts++
+                p.addIssue(SyncIssue(SyncPhase.PUSH, SyncIssueKind.CONFLICT), todo.summary)
+            }
+            return
+        }
+        if (expected == null || !sameRepresentation(check.body, expected)) {
+            todos.settlePushConflict(todo.id, op.generation, href, etag, check.body, false, fp, "占位目标与已提交内容不一致")
+            p.pushConflicts++
+            p.addIssue(SyncIssue(SyncPhase.PUSH, SyncIssueKind.CONFLICT), todo.summary)
+            return
+        }
+        if (op.opKind == ResourceOpKind.MOVE) {
+            if (todos.confirmMoveTarget(todo.id, op.generation, href, check.body, etag)) {
+                unknown?.let { safety.settlePutAttempt(it.attemptNo, ResourcePutResult.CONFIRMED, etag) }
+            }
+        } else if (unknown != null && op.opKind == ResourceOpKind.CREATE) {
+            if (todos.settlePushSuccess(todo.id, op.generation, unknown.entityVersion, op.targetCalendarId, href, etag, fp, TagPairSource.GET, unknown.body)) {
+                safety.settlePutAttempt(unknown.attemptNo, ResourcePutResult.CONFIRMED, etag)
+                p.pushed++
+            }
+        }
+    }
+
+    // A redirected response is never evidence about the requested literal member,
+    // including a 404 reached through a redirect.
+    private suspend fun getExact(url: String): DavResponse {
+        val response = client.get(url)
+        return if (response.landedOn(url)) response else response.copy(code = 599, headers = emptyMap(), body = "")
+    }
+
+    private fun sameRepresentation(left: String, right: String): Boolean {
+        val fingerprint = editor.representationFingerprint(left) ?: return false
+        return fingerprint == editor.representationFingerprint(right)
     }
 
     enum class RemoteTodoOutcome { INSERTED, UPDATED, DELETED, QUARANTINED, CONFLICT, UNCHANGED }
@@ -236,7 +445,7 @@ class TodoSyncEngine(
             return
         }
 
-        val pendingUnknown = safety.listPutAttempts(todo.id, targetHref).lastOrNull { it.isUnknown }
+        val pendingUnknown = safety.listPutAttempts(todo.id, targetHref).lastOrNull { it.isUnknown && it.opKind == ResourceOpKind.CREATE }
         if (pendingUnknown != null) {
             if (recoverUnknownCreate(op, todo, cal.id, targetHref, targetUrl, pendingUnknown, zone, p)) return
         }
@@ -279,7 +488,7 @@ class TodoSyncEngine(
                 handlePut412(op, todo, cal.id, targetHref, targetUrl, body, attemptNo, zone, p)
             }
             response.code == HTTP_REQUEST_TIMEOUT || response.code == HTTP_TOO_MANY_REQUESTS || response.code in 500..599 -> {
-                if (response.code == HTTP_REQUEST_TIMEOUT || response.code == HTTP_TOO_MANY_REQUESTS) {
+                if (response.code == HTTP_TOO_MANY_REQUESTS) {
                     safety.settlePutAttempt(attemptNo, ResourcePutResult.REJECTED)
                 }
                 backoff(op, p, SyncIssue(SyncPhase.PUSH, SyncIssueKind.SERVER, httpStatus = response.code), todo.summary)
@@ -301,7 +510,7 @@ class TodoSyncEngine(
         zone: ZoneId,
         p: MutableReport,
     ): Boolean {
-        val get = client.get(targetUrl)
+        val get = getExact(targetUrl)
         return when {
             get.code in 200..299 -> {
                 val remoteBody = get.body
@@ -309,14 +518,14 @@ class TodoSyncEngine(
                 val remoteStrong = EtagNormalizer.strongToken(remoteEtag)
                 val remoteFp = editor.representationFingerprint(remoteBody)
                 val uid = todo.uid.orEmpty()
-                if (VTodoSemantic.equal(remoteBody, attempt.body, uid, zone, ignoreVolatile = true)) {
-                    safety.settlePutAttempt(attempt.attemptNo, ResourcePutResult.CONFIRMED, remoteEtag)
-                    val sameAsCurrent = VTodoSemantic.equal(remoteBody, todo.icalendarData, uid, zone, ignoreVolatile = true)
+                if (sameRepresentation(remoteBody, attempt.body)) {
+                    val sameAsCurrent = sameRepresentation(remoteBody, todo.icalendarData)
                     val expectedVer = if (sameAsCurrent) todo.version else attempt.entityVersion
-                    todos.settlePushSuccess(todo.id, op.generation, expectedVer, calId, targetHref, remoteEtag, if (remoteStrong != null) remoteFp else null, TagPairSource.GET)
-                    p.pushed++
+                    if (todos.settlePushSuccess(todo.id, op.generation, expectedVer, calId, targetHref, remoteEtag, if (remoteStrong != null) remoteFp else null, TagPairSource.GET, attempt.body)) {
+                        safety.settlePutAttempt(attempt.attemptNo, ResourcePutResult.CONFIRMED, remoteEtag)
+                        p.pushed++
+                    }
                 } else {
-                    safety.settlePutAttempt(attempt.attemptNo, ResourcePutResult.REJECTED)
                     todos.settlePushConflict(todo.id, op.generation, targetHref, remoteEtag, remoteBody, false, if (remoteStrong != null) remoteFp else null, "创建结果未知，复核发现远端存在不同版本")
                     p.pushConflicts++
                     p.addIssue(SyncIssue(SyncPhase.PUSH, SyncIssueKind.CONFLICT), todo.summary)
@@ -355,7 +564,7 @@ class TodoSyncEngine(
             return
         }
 
-        val latestAttempt = safety.listPutAttempts(todo.id, targetHref).lastOrNull()
+        val latestAttempt = safety.listPutAttempts(todo.id, targetHref).lastOrNull { it.isUnknown || it.generation == op.generation }
         val hasPaired = hasVerifiedTagPair(todo, targetHref, todo.etag, op.generation, allowCurrentBody = false) ||
             hasUserApprovedOverride(todo, targetHref, op.generation)
         var verifiedEtag = EtagNormalizer.strongToken(todo.etag)
@@ -365,7 +574,7 @@ class TodoSyncEngine(
             latestAttemptResult = latestAttempt?.result,
             baselineKind = safety.listRecreateBaselines(todo.id).lastOrNull { it.href == targetHref }?.kind,
         )
-        if (decision == ResourceEvidenceDecision.CLAIM_ONLY_IF_MATCH && latestAttempt?.isUnknown == true) {
+        if (latestAttempt?.isUnknown == true) {
             val recovered = recoverUnknownUpdate(op, todo, cal.id, targetHref, targetUrl, latestAttempt, zone, p)
             if (recovered != null) {
                 if (recovered.isBlank()) return
@@ -422,7 +631,7 @@ class TodoSyncEngine(
                 p.addIssue(SyncIssue(SyncPhase.PUSH, SyncIssueKind.CONFLICT, httpStatus = response.code), todo.summary)
             }
             response.code == HTTP_REQUEST_TIMEOUT || response.code == HTTP_TOO_MANY_REQUESTS || response.code in 500..599 -> {
-                if (response.code == HTTP_REQUEST_TIMEOUT || response.code == HTTP_TOO_MANY_REQUESTS) {
+                if (response.code == HTTP_TOO_MANY_REQUESTS) {
                     safety.settlePutAttempt(attemptNo, ResourcePutResult.REJECTED)
                 }
                 backoff(op, p, SyncIssue(SyncPhase.PUSH, SyncIssueKind.SERVER, httpStatus = response.code), todo.summary)
@@ -444,7 +653,7 @@ class TodoSyncEngine(
         zone: ZoneId,
         p: MutableReport,
     ): String? {
-        val get = client.get(targetUrl)
+        val get = getExact(targetUrl)
         val uid = todo.uid.orEmpty()
         return when {
             get.code in 200..299 -> {
@@ -453,9 +662,9 @@ class TodoSyncEngine(
                 val remoteStrong = EtagNormalizer.strongToken(remoteEtag)
                 val remoteFp = editor.representationFingerprint(remoteBody)
                 when {
-                    VTodoSemantic.equal(remoteBody, attempt.body, uid, zone, ignoreVolatile = true) -> {
+                    sameRepresentation(remoteBody, attempt.body) -> {
                         safety.settlePutAttempt(attempt.attemptNo, ResourcePutResult.CONFIRMED, remoteEtag)
-                        if (VTodoSemantic.equal(remoteBody, todo.icalendarData, uid, zone, ignoreVolatile = true)) {
+                        if (sameRepresentation(remoteBody, todo.icalendarData)) {
                             todos.settlePushSuccess(todo.id, op.generation, todo.version, calId, targetHref, remoteEtag, if (remoteStrong != null) remoteFp else null, TagPairSource.GET)
                             p.pushed++
                             ""
@@ -473,7 +682,6 @@ class TodoSyncEngine(
                         remoteStrong
                     }
                     else -> {
-                        safety.settlePutAttempt(attempt.attemptNo, ResourcePutResult.REJECTED)
                         todos.settlePushConflict(todo.id, op.generation, targetHref, remoteEtag, remoteBody, false, if (remoteStrong != null) remoteFp else null, "更新结果未知，复核发现远端已变更")
                         p.pushConflicts++
                         p.addIssue(SyncIssue(SyncPhase.PUSH, SyncIssueKind.CONFLICT), todo.summary)
@@ -482,7 +690,6 @@ class TodoSyncEngine(
                 }
             }
             get.code == HTTP_NOT_FOUND || get.code == HTTP_GONE -> {
-                safety.settlePutAttempt(attempt.attemptNo, ResourcePutResult.REJECTED)
                 todos.settlePushConflict(todo.id, op.generation, targetHref, null, null, true, null, "远端待办已被删除")
                 p.pushConflicts++
                 p.addIssue(SyncIssue(SyncPhase.PUSH, SyncIssueKind.CONFLICT, httpStatus = get.code), todo.summary)
@@ -503,7 +710,7 @@ class TodoSyncEngine(
         zone: ZoneId,
         p: MutableReport,
     ): String? {
-        val get = client.get(targetUrl)
+        val get = getExact(targetUrl)
         val uid = todo.uid.orEmpty()
         when {
             get.code in 200..299 -> {
@@ -553,7 +760,7 @@ class TodoSyncEngine(
         p: MutableReport,
     ) {
         safety.settlePutAttempt(attemptNo, ResourcePutResult.REJECTED)
-        val get = client.get(targetUrl)
+        val get = getExact(targetUrl)
         val uid = todo.uid.orEmpty()
         when {
             get.code in 200..299 -> {
@@ -561,7 +768,7 @@ class TodoSyncEngine(
                 val remoteEtag = EtagNormalizer.forStorage(get.header("ETag"))
                 val remoteStrong = EtagNormalizer.strongToken(remoteEtag)
                 val remoteFp = editor.representationFingerprint(remoteBody)
-                if (VTodoSemantic.equal(remoteBody, localBody, uid, zone, ignoreVolatile = true)) {
+                if (op.opKind != ResourceOpKind.CREATE && VTodoSemantic.equal(remoteBody, localBody, uid, zone, ignoreVolatile = true)) {
                     if (todos.settlePushSuccess(todo.id, op.generation, todo.version, calId, targetHref, remoteEtag, if (remoteStrong != null) remoteFp else null, TagPairSource.GET)) {
                         p.pushed++
                     }
@@ -601,6 +808,33 @@ class TodoSyncEngine(
                 return
             }
             val body = todo.icalendarData
+            val unknown = safety.listPutAttempts(todo.id, targetHref).lastOrNull {
+                it.isUnknown && it.opKind == ResourceOpKind.MOVE
+            }
+            if (unknown != null) {
+                val check = getExact(targetUrl)
+                when {
+                    check.code in 200..299 -> {
+                        val etag = EtagNormalizer.forStorage(check.header("ETag"))
+                        if (!sameRepresentation(check.body, unknown.body)) {
+                            todos.settlePushConflict(todo.id, op.generation, targetHref, etag, check.body, false, null, "移动结果未知，目标内容已变化")
+                            p.pushConflicts++
+                            p.addIssue(SyncIssue(SyncPhase.PUSH, SyncIssueKind.CONFLICT), todo.summary)
+                            return
+                        }
+                        if (!todos.confirmMoveTarget(todo.id, op.generation, targetHref, check.body, etag)) return
+                        safety.settlePutAttempt(unknown.attemptNo, ResourcePutResult.CONFIRMED, etag)
+                        // 下轮复核目标再清理源，避免持久化失败或并发编辑时继续执行。
+                        return
+                    }
+                    check.code == HTTP_NOT_FOUND || check.code == HTTP_GONE ->
+                        safety.settlePutAttempt(unknown.attemptNo, ResourcePutResult.REJECTED)
+                    else -> {
+                        backoff(op, p, SyncIssue(SyncPhase.PUSH, SyncIssueKind.SERVER, httpStatus = check.code), todo.summary)
+                        return
+                    }
+                }
+            }
             val attemptNo = safety.recordPutAttempt(todo.id, op.generation, ResourceOpKind.MOVE, targetCal.id, targetHref, body, todo.version, PutAttemptCond.IF_NONE_MATCH_ANY)
             val response = try {
                 client.put(targetUrl, body, contentType = ICAL_CONTENT_TYPE, ifNoneMatchAny = true)
@@ -610,7 +844,7 @@ class TodoSyncEngine(
             }
             when {
                 response.code in 200..299 && response.code != HTTP_ACCEPTED -> {
-                    val confirmed = resolveConfirmedEtagAndFp(response, targetUrl, todo.uid, body, zone)
+                    val confirmed = resolveConfirmedEtagAndFp(response, targetUrl, todo.uid, body, zone, requireSameRepresentation = true)
                     if (confirmed.bodyDiverged) {
                         safety.settlePutAttempt(attemptNo, ResourcePutResult.CONFIRMED, confirmed.etag)
                         todos.settlePushConflict(todo.id, op.generation, targetHref, confirmed.etag, confirmed.verifiedBody, false, null, "移动目标写入后回读发现正文分歧，取消删源")
@@ -619,8 +853,8 @@ class TodoSyncEngine(
                         return
                     }
                     val storedBody = confirmed.verifiedBody ?: body
+                    if (!todos.confirmMoveTarget(todo.id, op.generation, targetHref, storedBody, confirmed.etag)) return
                     safety.settlePutAttempt(attemptNo, ResourcePutResult.CONFIRMED, confirmed.etag)
-                    outbox.markConfirmedTarget(todo.id, op.generation, targetHref, storedBody, confirmed.etag)
                     confirmedHref = targetHref
                     confirmedIcs = storedBody
                     confirmedEtag = confirmed.etag
@@ -633,19 +867,9 @@ class TodoSyncEngine(
                 }
                 response.code == HTTP_PRECONDITION_FAILED -> {
                     safety.settlePutAttempt(attemptNo, ResourcePutResult.REJECTED)
-                    val get = client.get(targetUrl)
-                    if (get.code in 200..299 && VTodoSemantic.equal(get.body, body, uid, zone, ignoreVolatile = true)) {
-                        val etag = EtagNormalizer.forStorage(get.header("ETag"))
-                        val remoteFp = if (EtagNormalizer.strongToken(etag) != null) editor.representationFingerprint(get.body) else null
-                        // P1-3：保留补读获得的远端正文及其指纹，绝不把远端标签与本地提交正文错配
-                        outbox.markConfirmedTarget(todo.id, op.generation, targetHref, get.body, etag)
-                        confirmedHref = targetHref
-                        confirmedIcs = get.body
-                        confirmedEtag = etag
-                        confirmedFp = remoteFp
-                        confirmedSource = TagPairSource.GET
-                    } else if (get.code in 200..299) {
-                        todos.settlePushConflict(todo.id, op.generation, targetHref, EtagNormalizer.forStorage(get.header("ETag")), get.body, false, null, "移动目标已存在不同版本")
+                    val get = getExact(targetUrl)
+                    if (get.code in 200..299) {
+                        todos.settlePushConflict(todo.id, op.generation, targetHref, EtagNormalizer.forStorage(get.header("ETag")), get.body, false, null, "移动目标已存在，无法确认归属")
                         p.pushConflicts++
                         p.addIssue(SyncIssue(SyncPhase.PUSH, SyncIssueKind.CONFLICT, httpStatus = HTTP_PRECONDITION_FAILED), todo.summary)
                         return
@@ -655,7 +879,7 @@ class TodoSyncEngine(
                     }
                 }
                 else -> {
-                    if (response.code !in 500..599) safety.settlePutAttempt(attemptNo, ResourcePutResult.REJECTED)
+                    if (response.code !in 500..599 && response.code != HTTP_REQUEST_TIMEOUT) safety.settlePutAttempt(attemptNo, ResourcePutResult.REJECTED)
                     if (response.code in 500..599 || response.code == HTTP_REQUEST_TIMEOUT || response.code == HTTP_TOO_MANY_REQUESTS) {
                         backoff(op, p, SyncIssue(SyncPhase.PUSH, SyncIssueKind.SERVER, httpStatus = response.code), todo.summary)
                     } else {
@@ -671,9 +895,13 @@ class TodoSyncEngine(
             // P1-3：清理源副本前（尤其续跑态）必须先复核目标副本仍存在且未被他端替换
             val verifyTargetHref = confirmedHref
             val verifyTargetUrl = verifyTargetHref.let(::absolute)
-            if (op.isMoveCleanupOnly && verifyTargetUrl != null) {
+            if (verifyTargetUrl == null) {
+                backoff(op, p, SyncIssue(SyncPhase.PUSH, SyncIssueKind.UNCONFIRMED_RESIDUE), todo.summary)
+                return
+            }
+            run {
                 val targetCheck = try {
-                    client.get(verifyTargetUrl)
+                    getExact(verifyTargetUrl)
                 } catch (e: CalDavException) {
                     backoff(op, p, syncIssue(SyncPhase.PUSH, e), todo.summary)
                     return
@@ -689,7 +917,7 @@ class TodoSyncEngine(
                     backoff(op, p, SyncIssue(SyncPhase.PUSH, SyncIssueKind.UNCONFIRMED_RESIDUE, httpStatus = targetCheck.code), todo.summary)
                     return
                 }
-                val targetStillMatches = VTodoSemantic.equal(targetCheck.body, expectedTargetBody, uid, zone, ignoreVolatile = true)
+                val targetStillMatches = sameRepresentation(targetCheck.body, expectedTargetBody)
                 if (!targetStillMatches) {
                     val remoteEtag = EtagNormalizer.forStorage(targetCheck.header("ETag"))
                     val remoteFp = if (EtagNormalizer.strongToken(remoteEtag) != null) editor.representationFingerprint(targetCheck.body) else null
@@ -699,6 +927,7 @@ class TodoSyncEngine(
                     return
                 }
                 val remoteEtag = EtagNormalizer.forStorage(targetCheck.header("ETag"))
+                if (!todos.confirmMoveTarget(todo.id, op.generation, verifyTargetHref, targetCheck.body, remoteEtag)) return
                 if (remoteEtag != null) {
                     confirmedEtag = remoteEtag
                     confirmedIcs = targetCheck.body
@@ -715,14 +944,19 @@ class TodoSyncEngine(
             val strongSourceEtag = if (candidate != null && hasVerifiedTagPair(todo, sourceHref, candidate, op.generation, allowCurrentBody = true, extraCandidateBody = confirmedIcs)) {
                 candidate
             } else {
-                val check = client.get(sourceUrl)
+                val check = getExact(sourceUrl)
                 when {
                     check.code == HTTP_NOT_FOUND || check.code == HTTP_GONE -> SOURCE_ALREADY_GONE
                     check.code in 200..299 -> {
                         val remoteStrong = EtagNormalizer.strongToken(check.header("ETag"))
-                        val safe = matchesConfirmedBaseline(todo.id, sourceHref, uid, check.body, zone) ||
-                            VTodoSemantic.equal(check.body, confirmedIcs ?: todo.icalendarData, uid, zone, ignoreVolatile = true)
-                        if (safe) remoteStrong else null
+                        val safe = safety.listRecreateBaselines(todo.id).any {
+                            it.isConfirmed && it.href == sourceHref && sameRepresentation(it.body, check.body)
+                        }
+                        val fp = editor.representationFingerprint(check.body)
+                        if (safe && remoteStrong != null && fp != null) {
+                            safety.recordTagPair(todo.id, sourceHref, remoteStrong, fp, TagPairSource.GET, op.generation)
+                            remoteStrong
+                        } else null
                     }
                     else -> null
                 }
@@ -745,7 +979,7 @@ class TodoSyncEngine(
                         backoff(op, p, SyncIssue(SyncPhase.PUSH, SyncIssueKind.ACCEPTED_PENDING, httpStatus = HTTP_ACCEPTED), todo.summary)
                         return
                     }
-                    del.code in 200..299 || del.code == HTTP_NOT_FOUND || del.code == HTTP_GONE -> {
+                    del.code in 200..299 && del.code != 207 || del.code == HTTP_NOT_FOUND || del.code == HTTP_GONE -> {
                         outbox.markSourceDeleted(todo.id, op.generation)
                     }
                     else -> {
@@ -762,7 +996,7 @@ class TodoSyncEngine(
         } else null
         val matchesConfirmedBody = confirmedIcs != null && VTodoSemantic.equal(todo.icalendarData, confirmedIcs, uid, zone, ignoreVolatile = false)
         val expectedVer = if (matchesConfirmedBody) todo.version else -1
-        if (todos.settlePushSuccess(todo.id, op.generation, expectedVer, targetCal.id, finalHref, confirmedEtag, finalFp, confirmedSource)) {
+        if (todos.settlePushSuccess(todo.id, op.generation, expectedVer, targetCal.id, finalHref, confirmedEtag, finalFp, confirmedSource, verifiedBody = confirmedIcs)) {
             p.pushed++
         }
     }
@@ -773,12 +1007,18 @@ class TodoSyncEngine(
             if (todos.settlePushDeleteSuccess(todo.id, op.generation)) p.pushed++
             return
         }
+        val sourceCal = calendars.get(op.oldCalendarId ?: todo.calendarId)
+        if (sourceCal == null || !sourceCal.isTodoEditable) {
+            failPermanent(op, p, "待删除待办所属清单不存在或不可写", SyncIssueKind.PERMISSION)
+            return
+        }
         val targetUrl = absolute(targetHref) ?: run {
             failPermanent(op, p, "无法拼接合法删除 URL", SyncIssueKind.INVALID_TARGET)
             return
         }
-        val uid = todo.uid.orEmpty()
-        val latestAttempt = safety.listPutAttempts(todo.id, targetHref).lastOrNull()
+        val attempts = safety.listPutAttempts(todo.id, targetHref)
+        val unresolved = attempts.filter { it.isUnknown }
+        val latestAttempt = attempts.lastOrNull { it.isUnknown || it.generation == op.generation }
         val hasPaired = hasVerifiedTagPair(todo, targetHref, op.oldEtag ?: todo.etag, op.generation, allowCurrentBody = true)
         val decision = evaluateDeletePermission(
             etag = op.oldEtag ?: todo.etag,
@@ -788,12 +1028,36 @@ class TodoSyncEngine(
         )
 
         var strongEtag = EtagNormalizer.strongToken(op.oldEtag ?: todo.etag)
-        if (decision != ResourceEvidenceDecision.ALLOW || strongEtag == null) {
+        if (unresolved.isNotEmpty()) {
+            // An earlier generation may still land after a newer local delete. Only
+            // its own complete representation can establish the result of that PUT.
+            if (unresolved.size != 1) {
+                backoff(op, p, SyncIssue(SyncPhase.PUSH, SyncIssueKind.UNCONFIRMED_RESIDUE), todo.summary)
+                return
+            }
+            val verified = getExact(targetUrl)
+            if (verified.code !in 200..299) {
+                backoff(op, p, SyncIssue(SyncPhase.PUSH, SyncIssueKind.UNCONFIRMED_RESIDUE), todo.summary)
+                return
+            }
+            val remoteEtag = EtagNormalizer.forStorage(verified.header("ETag"))
+            val remoteStrong = EtagNormalizer.strongToken(remoteEtag)
+            val remoteFp = editor.representationFingerprint(verified.body)
+            if (!sameRepresentation(verified.body, unresolved.single().body) || remoteStrong == null || remoteFp == null) {
+                todos.settlePushConflict(todo.id, op.generation, targetHref, remoteEtag, verified.body, false, if (remoteStrong != null) remoteFp else null, "未决写入的远端内容无法确认，取消删除")
+                p.pushConflicts++
+                p.addIssue(SyncIssue(SyncPhase.PUSH, SyncIssueKind.CONFLICT), todo.summary)
+                return
+            }
+            safety.settlePutAttempt(unresolved.single().attemptNo, ResourcePutResult.CONFIRMED, remoteEtag)
+            safety.recordTagPair(todo.id, targetHref, remoteStrong, remoteFp, TagPairSource.GET, op.generation)
+            strongEtag = remoteStrong
+        } else if (decision != ResourceEvidenceDecision.ALLOW || strongEtag == null) {
             if (decision == ResourceEvidenceDecision.DENY_DELETE) {
                 backoff(op, p, SyncIssue(SyncPhase.PUSH, SyncIssueKind.UNCONFIRMED_RESIDUE), todo.summary)
                 return
             }
-            val verified = client.get(targetUrl)
+            val verified = getExact(targetUrl)
             when {
                 verified.code == HTTP_NOT_FOUND || verified.code == HTTP_GONE -> {
                     if (todos.settlePushDeleteSuccess(todo.id, op.generation)) p.pushed++
@@ -803,8 +1067,9 @@ class TodoSyncEngine(
                     val remoteEtag = EtagNormalizer.forStorage(verified.header("ETag"))
                     val remoteStrong = EtagNormalizer.strongToken(remoteEtag)
                     val remoteFp = editor.representationFingerprint(verified.body)
-                    val matchesKnown = VTodoSemantic.equal(verified.body, todo.icalendarData, uid, zone, ignoreVolatile = true) ||
-                        matchesConfirmedBaseline(todo.id, targetHref, uid, verified.body, zone)
+                    val matchesKnown = safety.listRecreateBaselines(todo.id).any {
+                        it.isConfirmed && it.href == targetHref && sameRepresentation(verified.body, it.body)
+                    } || attempts.any { it.isConfirmed && sameRepresentation(verified.body, it.body) }
                     if (!matchesKnown || remoteStrong == null || remoteFp == null) {
                         todos.settlePushConflict(todo.id, op.generation, targetHref, remoteEtag, verified.body, false, if (remoteStrong != null) remoteFp else null, "删除前复核发现远端已变更")
                         p.pushConflicts++
@@ -832,13 +1097,13 @@ class TodoSyncEngine(
             del.code == HTTP_ACCEPTED -> {
                 backoff(op, p, SyncIssue(SyncPhase.PUSH, SyncIssueKind.ACCEPTED_PENDING, httpStatus = HTTP_ACCEPTED), todo.summary)
             }
-            del.code in 200..299 || del.code == HTTP_NOT_FOUND || del.code == HTTP_GONE -> {
+            del.code in 200..299 && del.code != 207 || del.code == HTTP_NOT_FOUND || del.code == HTTP_GONE -> {
                 outbox.markSourceDeleted(todo.id, op.generation)
                 if (todos.settlePushDeleteSuccess(todo.id, op.generation)) p.pushed++
             }
             del.code == HTTP_PRECONDITION_FAILED -> {
                 safety.invalidateTagPairsAt(todo.id, targetHref, op.oldEtag ?: todo.etag)
-                val check = client.get(targetUrl)
+                val check = getExact(targetUrl)
                 if (check.code == HTTP_NOT_FOUND || check.code == HTTP_GONE) {
                     outbox.markSourceDeleted(todo.id, op.generation)
                     if (todos.settlePushDeleteSuccess(todo.id, op.generation)) p.pushed++
@@ -873,6 +1138,7 @@ class TodoSyncEngine(
         uid: String?,
         localBody: String,
         zone: ZoneId,
+        requireSameRepresentation: Boolean = false,
     ): ConfirmedPut {
         val directRaw = putResponse.header("ETag")
         val directStrong = EtagNormalizer.strongToken(directRaw)
@@ -880,14 +1146,18 @@ class TodoSyncEngine(
             return ConfirmedPut(directStrong, editor.representationFingerprint(localBody), TagPairSource.PUT, localBody)
         }
         val get = try {
-            client.get(targetUrl)
+            getExact(targetUrl)
         } catch (_: CalDavException) {
             return ConfirmedPut(EtagNormalizer.forStorage(directRaw), null, TagPairSource.PUT, null)
         }
         if (get.code in 200..299) {
             val remoteRaw = get.header("ETag")
             val remoteStrong = EtagNormalizer.strongToken(remoteRaw)
-            val matches = uid != null && VTodoSemantic.equal(get.body, localBody, uid, zone, ignoreVolatile = true)
+            val matches = if (requireSameRepresentation) {
+                sameRepresentation(get.body, localBody)
+            } else {
+                uid != null && VTodoSemantic.equal(get.body, localBody, uid, zone, ignoreVolatile = true)
+            }
             if (matches) {
                 return ConfirmedPut(
                     etag = remoteStrong ?: EtagNormalizer.forStorage(remoteRaw),

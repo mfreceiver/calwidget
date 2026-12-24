@@ -145,6 +145,7 @@ class VTodoRecurrenceAdvancer(
         client: CalDavClient,
         op: TodoRecurrenceOpRecord,
         systemZone: ZoneId = ZoneId.systemDefault(),
+        calendarAllowed: (String) -> Boolean = { true },
     ): RecurrenceConvergenceResult {
         if (op.state == TodoRecurrenceOpState.DONE) return RecurrenceConvergenceResult.CONVERGED_DONE
 
@@ -154,14 +155,14 @@ class VTodoRecurrenceAdvancer(
         var current = op
         // Step 1: 确认归档副本在远端已幂等落盘
         if (current.state == TodoRecurrenceOpState.PENDING) {
-            val step1 = confirmArchiveRemote(client, current, systemZone)
+            val step1 = confirmArchiveRemote(client, current, systemZone, calendarAllowed)
             if (step1 != RecurrenceConvergenceResult.ARCHIVE_CONFIRMED_WAITING_MASTER) return step1
             current = recurrenceOps.get(current.masterTodoId, current.slotKey) ?: return RecurrenceConvergenceResult.RETRY_LATER
         }
 
         // Step 2: 确认主任务推进已在远端收敛
         if (current.state == TodoRecurrenceOpState.ARCHIVE_CONFIRMED) {
-            val step2 = confirmMasterRemote(client, current, systemZone)
+            val step2 = confirmMasterRemote(client, current, systemZone, calendarAllowed)
             if (step2 != RecurrenceConvergenceResult.CONVERGED_DONE) return step2
             current = recurrenceOps.get(current.masterTodoId, current.slotKey) ?: return RecurrenceConvergenceResult.CONVERGED_DONE
         }
@@ -176,6 +177,7 @@ class VTodoRecurrenceAdvancer(
         client: CalDavClient,
         op: TodoRecurrenceOpRecord,
         systemZone: ZoneId,
+        calendarAllowed: (String) -> Boolean,
     ): RecurrenceConvergenceResult {
         val archive = op.archiveTodoId?.let(todos::get)
             ?: todos.getByHref(op.originCalendarId, op.archiveHref)
@@ -195,6 +197,7 @@ class VTodoRecurrenceAdvancer(
         }
 
         val body = archive?.icalendarData ?: return failConflict(op, "本地缺少归档副本原文")
+        if (!canSend(op, calendarAllowed)) return RecurrenceConvergenceResult.RETRY_LATER
         val response = try {
             client.put(archiveUrl, body, contentType = ICAL_CONTENT_TYPE, ifNoneMatchAny = true)
         } catch (e: CalDavException) {
@@ -254,6 +257,7 @@ class VTodoRecurrenceAdvancer(
         client: CalDavClient,
         op: TodoRecurrenceOpRecord,
         systemZone: ZoneId,
+        calendarAllowed: (String) -> Boolean,
     ): RecurrenceConvergenceResult {
         val master = todos.get(op.masterTodoId)
             ?: return failConflict(op, "主任务已被删除，保留归档核对记录")
@@ -313,6 +317,7 @@ class VTodoRecurrenceAdvancer(
             return failConflict(op, "归档已成功，但缺少强 ETag 且远端主任务与预期下一期不一致")
         }
 
+        if (!canSend(op, calendarAllowed)) return RecurrenceConvergenceResult.RETRY_LATER
         val put = try {
             client.put(masterUrl, master.icalendarData, contentType = ICAL_CONTENT_TYPE, ifMatchEtag = strongEtag)
         } catch (_: CalDavException) {
@@ -358,6 +363,24 @@ class VTodoRecurrenceAdvancer(
                 RecurrenceConvergenceResult.RETRY_LATER
             else -> failConflict(op, "主任务推进写入失败：HTTP ${put.code}")
         }
+    }
+
+    /** 每次发包前重读两端和清单；待核验的清单保持操作日志与 outbox 原样。 */
+    private fun canSend(op: TodoRecurrenceOpRecord, calendarAllowed: (String) -> Boolean): Boolean {
+        val current = recurrenceOps.get(op.masterTodoId, op.slotKey) ?: return false
+        if (current.state != op.state) return false
+        val master = todos.get(op.masterTodoId) ?: return false
+        val archive = op.archiveTodoId?.let(todos::get) ?: todos.getByHref(op.originCalendarId, op.archiveHref) ?: return false
+        if (listOf(master, archive).any {
+                it.calendarId != op.originCalendarId || it.isDeleted || it.isQuarantined ||
+                    it.syncStatus == ResourceSyncStatus.CONFLICT || it.syncStatus == ResourceSyncStatus.ERROR
+            }) return false
+        val cal = calendars.get(op.originCalendarId) ?: return false
+        if (!calendarAllowed(cal.id) || !cal.canWriteTodo(newTask = false)) return false
+        return db.query(
+            "SELECT 1 FROM todo_list_ops WHERE account_id = ? AND (calendar_id = ? OR remote_url = ?) LIMIT 1",
+            cal.accountId, cal.id, cal.remoteUrl,
+        ) { it.long(0) }.isEmpty()
     }
 
     private suspend fun locateArchiveHrefByUid(client: CalDavClient, calendarId: String, archiveUid: String): String? {

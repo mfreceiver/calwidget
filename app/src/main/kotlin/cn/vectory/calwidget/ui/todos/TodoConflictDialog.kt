@@ -42,10 +42,11 @@ internal fun TodoConflictDialog(todo: TodoRecord, calendar: Calendar?, onDismiss
             return "$title\n$due · $progress\n${body.orEmpty()}"
         }
         val deleted = todo.conflictRemoteDeleted
+        val tombstone = todo.deletedAtMs != null
         val writable = !activeRecurrence && calendar?.canWriteTodo(newTask = false) == true && !todo.isQuarantined && (deleted || remote != null)
         val actions = mapOf(
-            Resolution.LOCAL to if (deleted) "重新上传本地版本" else "保留本地并覆盖服务器版本",
-            Resolution.REMOTE to if (deleted) "接受删除并移除本地待办" else "采用服务器版本并放弃本地修改",
+            Resolution.LOCAL to if (tombstone) "继续删除服务器版本" else if (deleted) "重新上传本地版本" else "保留本地并覆盖服务器版本",
+            Resolution.REMOTE to if (deleted) "接受删除并移除本地待办" else if (tombstone) "取消删除并采用服务器版本" else "采用服务器版本并放弃本地修改",
             Resolution.COPY to "采用服务器版本，并将本地另存一份",
         )
         AlertDialog(
@@ -55,7 +56,7 @@ internal fun TodoConflictDialog(todo: TodoRecord, calendar: Calendar?, onDismiss
                 Column(Modifier.verticalScroll(rememberScrollState())) {
                     SelectionContainer {
                         Column {
-                            Text("本地", style = MaterialTheme.typography.titleMedium)
+                            Text(if (tombstone) "本地（已请求删除）" else "本地", style = MaterialTheme.typography.titleMedium)
                             Text(version(todo.summary, todo.status, todo.dueDate, todo.effectiveDueEpochMs, todo.description))
                             HorizontalDivider()
                             Text("服务器", style = MaterialTheme.typography.titleMedium)
@@ -67,7 +68,8 @@ internal fun TodoConflictDialog(todo: TodoRecord, calendar: Calendar?, onDismiss
                     if (activeRecurrence) Text("重复待办仍在推进，请完成同步后再处理")
                     if (calendar?.isReadonly == true) Text("清单只读，暂时无法处理")
                     if (writable) actions.forEach { (action, label) ->
-                        if (action != Resolution.COPY || (!deleted && calendar?.canWriteTodo(newTask = true) == true)) {
+                        if (!(tombstone && (action == Resolution.COPY || deleted && action == Resolution.LOCAL)) &&
+                            (action != Resolution.COPY || (!deleted && calendar?.canWriteTodo(newTask = true) == true))) {
                             TextButton(onClick = { choice = action }) { Text(if (choice == action) "✓ $label" else label) }
                         }
                     }

@@ -47,6 +47,22 @@ internal data class TodoEditorDraftSnapshot(
     val fallbackConsumed: Boolean = true,
 )
 
+/** Interaction flags describe how the form was edited, not its final values. */
+internal fun TodoEditorDraftSnapshot.persistedValues(): TodoEditorDraftSnapshot = copy(
+    dueDate = if (dueMode == TodoDueMode.NONE) null else dueDate,
+    dueTime = if (dueMode == TodoDueMode.DATE_TIME) dueTime else null,
+    repeatDays = if (repeatFreq == TodoRepeatFreq.WEEKLY) repeatDays else null,
+    repeatEnd = if (repeatFreq == TodoRepeatFreq.NONE) null else repeatEnd,
+    repeatCountText = if (repeatFreq != TodoRepeatFreq.NONE && repeatEnd == TodoRepeatEnd.COUNT) repeatCountText else null,
+    repeatUntil = if (repeatFreq != TodoRepeatFreq.NONE && repeatEnd == TodoRepeatEnd.UNTIL) repeatUntil else null,
+    priorityModified = false,
+    dueModified = false,
+    reminderOverridden = false,
+    keepOriginalRrule = null,
+    preserveOriginalAlarms = null,
+    fallbackConsumed = true,
+)
+
 internal fun TodoEditorUiState.toDraftSnapshot(): TodoEditorDraftSnapshot = TodoEditorDraftSnapshot(
     initialized = initialized,
     accountGeneration = accountGeneration,

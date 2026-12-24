@@ -20,7 +20,8 @@ class TodoActions(
     enum class Resolution { LOCAL, REMOTE, COPY }
 
     fun resolve(shown: TodoRecord, calendar: Calendar, choice: Resolution, zone: ZoneId = ZoneId.systemDefault()) {
-        check(calendar.id == shown.calendarId && !shown.isDeleted && !shown.isQuarantined)
+        check(calendar.id == shown.calendarId && !shown.isQuarantined)
+        check(shown.deletedAtMs == null || choice != Resolution.COPY)
         val remote = shown.conflictRemoteIcs?.takeUnless { shown.conflictRemoteDeleted }
         val fields = remote?.let {
             val index = editor.index(it, shown.uid, zone)

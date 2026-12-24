@@ -13,6 +13,9 @@ import cn.vectory.calwidget.core.storage.JdbcSqlDatabase
 import cn.vectory.calwidget.core.storage.OutboxRepository
 import cn.vectory.calwidget.core.storage.ResourceComponentKind
 import cn.vectory.calwidget.core.storage.SchemaMigrator
+import cn.vectory.calwidget.core.storage.TodoRepository
+import cn.vectory.calwidget.core.storage.TodoOutboxRepository
+import cn.vectory.calwidget.core.storage.TodoRecurrenceOpRepository
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -231,6 +234,8 @@ class MixedCollectionCursorAndCategoryTest {
     fun abaToggleFromUninitializedStateRejectsStalePullViaChannelRevision() = runBlocking {
         seedDb(eventsEnabled = true, todosEnabled = true, eventsInitialized = true, todosInitialized = false, ctag = "c1", syncToken = "tok-1").use { db ->
             val calendars = CalendarRepository(db)
+            val events = EventRepository(db, DefaultIcsEditor(), ZoneOffset.UTC)
+            events.upsertFromRemote("work", "e1", "/dav/work/e1.ics", "\"v1\"", eventIcs, ZoneOffset.UTC)
             val client = ScriptedDavClient(
                 onReport = { url, _ ->
                     // 完整 ABA：起点 todosEnabled=true, todosInitialized=false，拉取期间关→开回到同一组 6 字段，仅 channel_revision 递增
@@ -252,6 +257,7 @@ class MixedCollectionCursorAndCategoryTest {
             assertEquals("tok-1", after.syncToken)
             assertFalse(after.todosInitialized)
             assertEquals(2L, after.channelRevision)
+            assertEquals(1, events.listByCalendar("work").size)
         }
     }
 
@@ -310,7 +316,7 @@ class MixedCollectionCursorAndCategoryTest {
     }
 
     @Test
-    fun fullReconcileSweepsMissingPureIndexEntriesAndEquivalentDeleteCleansIndex() = runBlocking {
+    fun skippedTodoChannelPreservesIndexOnDeleteAndFullReconcile() = runBlocking {
         seedDb(eventsEnabled = true, todosEnabled = false, eventsInitialized = true, todosInitialized = false, ctag = "c1", syncToken = "tok-1").use { db ->
             val calendars = CalendarRepository(db)
             val index = CollectionResourceIndexRepository(db)
@@ -328,12 +334,75 @@ class MixedCollectionCursorAndCategoryTest {
                 zoneProvider = { ZoneOffset.UTC },
             )
             engine.sync(creds)
-            assertEquals(null, index.get("work", "/dav/work/%61.ics"))
+            assertEquals(ResourceComponentKind.VTODO, index.get("work", "/dav/work/%61.ics")?.componentKind)
             assertEquals(ResourceComponentKind.VTODO, index.get("work", "/dav/work/old-todo.ics")?.componentKind)
-            // 全量拉取（forceFullPull）清扫缺失的纯索引资源 old-todo.ics
+            // 未参与的待办通道保留索引，即使本轮是全量。
             client.onReport = { url, _ -> DavResponse(207, emptyMap(), """<d:multistatus xmlns:d="DAV:"><d:sync-token>tok-3</d:sync-token></d:multistatus>""", url) }
             engine.sync(creds, forceFullPull = true)
-            assertEquals(null, index.get("work", "/dav/work/old-todo.ics"))
+            assertEquals(ResourceComponentKind.VTODO, index.get("work", "/dav/work/old-todo.ics")?.componentKind)
         }
     }
+    @Test
+    fun fullReportLiveMemberWinsOverHistoricalTombstone() = runBlocking {
+        for (liveFirst in listOf(true, false)) seedDb(ctag = "old", syncToken = null).use { db ->
+            val live = """<d:response><d:href>/dav/work/e1.ics</d:href><d:propstat><d:prop><d:getetag>"v1"</d:getetag><c:calendar-data>$eventIcs</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"""
+            val dead = """<d:response><d:href>/dav/work/%65%31.ics</d:href><d:status>HTTP/1.1 404 Not Found</d:status></d:response>"""
+            val entries = if (liveFirst) live + dead else dead + live
+            val xml = """<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">$entries<d:sync-token>tok-2</d:sync-token></d:multistatus>"""
+            val client = ScriptedDavClient(onReport = { url, _ -> DavResponse(207, emptyMap(), xml, url) }, ctag = "c2", token = "tok-2")
+            val events = EventRepository(db, DefaultIcsEditor(), ZoneOffset.UTC)
+            val engine = DefaultSyncEngine(client, CalendarRepository(db), events, OutboxRepository(db), zoneProvider = { ZoneOffset.UTC })
+            val report = engine.sync(creds)
+            assertTrue(report.errors.isEmpty())
+            assertEquals(1, events.listByCalendar("work").size)
+        }
+    }
+
+    @Test
+    fun unsupportedSyncUsesSeparateUnfilteredTodoQuery() = runBlocking {
+        seedDb(eventsEnabled = true, todosEnabled = true, eventsInitialized = false, todosInitialized = false, ctag = null, syncToken = null).use { db ->
+            val empty = """<d:multistatus xmlns:d="DAV:"/>"""
+            val client = ScriptedDavClient(onReport = { url, body ->
+                if (body.contains("sync-collection")) DavResponse(405, emptyMap(), "", url)
+                else DavResponse(207, emptyMap(), empty, url)
+            })
+            val calendars = CalendarRepository(db)
+            val todos = TodoRepository(db)
+            val todoOutbox = TodoOutboxRepository(db)
+            val ops = TodoRecurrenceOpRepository(db)
+            val todoSync = TodoSyncEngine(client = client, db = db, calendars = calendars, todos = todos,
+                outbox = todoOutbox, recurrenceOps = ops,
+                advancer = VTodoRecurrenceAdvancer(db, calendars, todos, todoOutbox, ops))
+            val engine = DefaultSyncEngine(client, calendars, EventRepository(db, DefaultIcsEditor(), ZoneOffset.UTC),
+                OutboxRepository(db), zoneProvider = { ZoneOffset.UTC }, todoSync = todoSync)
+            val report = engine.sync(SyncRequest(creds, categories = setOf(SyncCategory.EVENTS, SyncCategory.TODOS)))
+            assertTrue(report.errors.isEmpty())
+            val queries = client.reportBodies.filter { it.contains("calendar-query") }
+            assertEquals(2, queries.size)
+            assertTrue(queries[0].contains("VEVENT") && queries[0].contains("time-range"))
+            assertTrue(queries[1].contains("VTODO") && !queries[1].contains("time-range"))
+            assertTrue(calendars.get("work")!!.todosInitialized)
+        }
+    }
+
+    @Test
+    fun sweepGuardRejectsFreezeAccountReplacementAndChannelAba() {
+        seedDb().use { db ->
+            val calendars = CalendarRepository(db)
+            fun snapshot() = calendars.capturePullSweepSnapshot(calendars.get("work")!!)!!
+            var swept = 0
+            val aba = snapshot()
+            calendars.updateChannelFlags("work", false, false)
+            calendars.updateChannelFlags("work", true, false)
+            assertFalse(calendars.withPullSweepSnapshot(aba, "tok-1") { swept++ })
+            val account = snapshot()
+            db.transaction { it.exec("UPDATE accounts SET account_generation = account_generation + 1 WHERE id = ?", Account.SINGLE_ACCOUNT_ID) }
+            assertFalse(calendars.withPullSweepSnapshot(account, "tok-1") { swept++ })
+            val frozen = snapshot()
+            calendars.markRemoteMissing("work", true)
+            assertFalse(calendars.withPullSweepSnapshot(frozen, "tok-1") { swept++ })
+            assertEquals(0, swept)
+        }
+    }
+
 }

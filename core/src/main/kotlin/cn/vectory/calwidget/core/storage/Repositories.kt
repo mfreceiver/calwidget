@@ -509,6 +509,35 @@ class CalendarRepository(
     private fun countLong(tx: SqlTx, sql: String, vararg args: Any?): Long =
         tx.query(sql, *args) { it.long(0) }.firstOrNull() ?: 0L
 
+    /** 清扫前捕获账户世代；清扫时与集合和通道快照在同一个事务内复核。 */
+    data class PullSweepSnapshot(val calendar: Calendar, val accountGeneration: Long)
+
+    fun capturePullSweepSnapshot(calendar: Calendar): PullSweepSnapshot? = db.transaction { tx ->
+        val generation = tx.query("SELECT account_generation FROM accounts WHERE id = ?", calendar.accountId) { it.long(0) }.singleOrNull()
+            ?: return@transaction null
+        PullSweepSnapshot(calendar, generation)
+    }
+
+    private fun pullSweepMatches(tx: SqlTx, snapshot: PullSweepSnapshot, expectedToken: String?): Boolean {
+        val expected = snapshot.calendar
+        val current = tx.selectCalendarById(expected.id) ?: return false
+        if (current.accountId != expected.accountId || current.remoteUrl != expected.remoteUrl || current.remoteMissing ||
+            current.syncToken != expectedToken || current.ctag != expected.ctag ||
+            current.eventsEnabled != expected.eventsEnabled || current.todosEnabled != expected.todosEnabled ||
+            current.eventsInitialized != expected.eventsInitialized || current.todosInitialized != expected.todosInitialized ||
+            current.channelRevision != expected.channelRevision ||
+            !accountGenerationMatches(tx, expected.accountId, snapshot.accountGeneration.toInt())) return false
+        return tx.query("SELECT 1 FROM todo_list_ops WHERE account_id = ? AND (calendar_id = ? OR remote_url = ?) LIMIT 1",
+            expected.accountId, expected.id, expected.remoteUrl) { it.long(0) }.isEmpty()
+    }
+
+    /** 清扫回调不得联网；仓储的嵌套事务复用此事务。 */
+    fun withPullSweepSnapshot(snapshot: PullSweepSnapshot, expectedToken: String?, sweep: () -> Unit): Boolean = db.transaction { tx ->
+        if (!pullSweepMatches(tx, snapshot, expectedToken)) return@transaction false
+        sweep()
+        true
+    }
+
     /**
      * 在单一事务内以 CAS 方式提交拉取游标与通道初始化状态。
      * - 当原 `syncToken`、`ctag`、`eventsEnabled`、`todosEnabled`、`eventsInitialized`、`todosInitialized`、`channelRevision`
@@ -532,9 +561,11 @@ class CalendarRepository(
         newTodosInitialized: Boolean,
         expectedChannelRevision: Long,
         keepCursorResetIf: ((SqlTx) -> Boolean)? = null,
+        expectedSweepSnapshot: PullSweepSnapshot? = null,
     ): Boolean {
         val now = clock()
         return db.transaction { tx ->
+            if (expectedSweepSnapshot != null && !pullSweepMatches(tx, expectedSweepSnapshot, expectedSyncToken)) return@transaction false
             val current = tx.selectCalendarById(id) ?: return@transaction false
             val matches = current.syncToken == expectedSyncToken &&
                 current.ctag == expectedCtag &&
@@ -582,7 +613,7 @@ class CalendarRepository(
         }
     }
 
-    /** 持久化标记集合需要完整重对账（如混合集合出现未知无正文删除）：原子清空游标并置 `events_initialized = 0`。 */
+    /** 持久化标记集合需要完整重对账（如混合集合出现未知无正文删除）：原子清空游标并重置启用通道的初始化位。 */
     fun markNeedsFullReconcileIfMatches(
         id: String,
         expectedSyncToken: String?,
@@ -599,7 +630,10 @@ class CalendarRepository(
                 return@transaction false
             }
             tx.exec(
-                "UPDATE calendars SET ctag = NULL, sync_token = NULL, events_initialized = 0, updated_at_ms = ? WHERE id = ?",
+                """UPDATE calendars SET ctag = NULL, sync_token = NULL,
+                    events_initialized = CASE WHEN events_enabled = 1 THEN 0 ELSE events_initialized END,
+                    todos_initialized = CASE WHEN todos_enabled = 1 THEN 0 ELSE todos_initialized END,
+                    updated_at_ms = ? WHERE id = ?""",
                 now, id,
             )
             tx.changes() == 1L

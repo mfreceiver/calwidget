@@ -1,7 +1,7 @@
 package cn.vectory.calwidget.core.storage
 
 import cn.vectory.calwidget.core.domain.AlarmId
-import cn.vectory.calwidget.core.domain.FiredKeyCodec
+import cn.vectory.calwidget.core.domain.PersistedReminderKeys
 import cn.vectory.calwidget.core.domain.ReminderPlanner
 import cn.vectory.calwidget.core.series.AlarmSpec
 import cn.vectory.calwidget.core.series.BudgetGuard
@@ -69,7 +69,7 @@ internal fun verifyLegacyFired(
         }
         val (id, expectedAt) = matches.singleOrNull() ?: continue
         if (id.occurrenceId in requested) {
-            verified += FiredKeyCodec.encode(id, expectedAt)
+            verified += PersistedReminderKeys.legacyFired(id, expectedAt)
         }
     }
     return snapshotSet(verified)
@@ -119,3 +119,8 @@ private fun parseInstant(text: String): Instant? = try {
 } catch (_: DateTimeException) {
     null
 }
+
+internal fun snoozeTodoId(key: String): String? = PersistedReminderKeys.snoozeTodoId(key)
+internal fun firedTodoId(key: String): String? = PersistedReminderKeys.firedTodoId(key)
+internal fun moveSnoozeTodoKey(key: String, fromId: String, toId: String): String? = PersistedReminderKeys.moveSnooze(key, fromId, toId)
+internal fun moveFiredTodoKey(key: String, fromId: String, toId: String): String? = PersistedReminderKeys.moveFired(key, fromId, toId)

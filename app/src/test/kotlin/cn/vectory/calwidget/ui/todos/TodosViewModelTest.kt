@@ -125,6 +125,25 @@ class TodosViewModelTest {
     }
 
     @Test
+    fun `删除冲突只出现在冲突入口并可采用服务器版本`() {
+        calendars.upsert(calendar("cal-a"))
+        val row = seedTodo(uid = "deleted-conflict", summary = "待删除", id = "deleted-conflict")
+        db.transaction { tx ->
+            tx.exec("UPDATE todos SET deleted_at_ms = 1, sync_status = 'CONFLICT', conflict_remote_ics = ?, conflict_remote_href = ? WHERE id = ?",
+                row.icalendarData, "/cal-a/deleted-conflict.ics", row.id)
+        }
+        val vm = TodosViewModel(db, accounts, SavedStateHandle(), settings, coordinator, mutation)
+        val state = await(vm) { !it.loading && it.conflicts.any { todo -> todo.id == row.id } }
+        assertTrue(state.projection.sections.flatMap { it.items }.none { it.todo.id == row.id })
+        assertTrue(state.projection.completed.none { it.todo.id == row.id })
+        assertTrue(todos.listVisibleDueTodos().none { it.id == row.id })
+        vm.resolveConflict(state.conflicts.single { it.id == row.id }, cn.vectory.calwidget.core.sync.TodoActions.Resolution.REMOTE)
+        val resolved = await(vm) { !it.loading && it.message == "已处理冲突" && it.conflicts.none { todo -> todo.id == row.id } }
+        assertTrue(resolved.conflicts.none { it.id == row.id })
+        assertNull(todos.get(row.id)!!.deletedAtMs)
+    }
+
+    @Test
     fun `首次 settings 展开状态仅初始化一次且不因后续设置改写`() {
         calendars.upsert(calendar("cal-a"))
         runBlocking {

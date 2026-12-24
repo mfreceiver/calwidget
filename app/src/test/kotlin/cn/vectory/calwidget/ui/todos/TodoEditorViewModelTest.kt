@@ -371,6 +371,122 @@ class TodoEditorViewModelTest {
     // ---------------------------------------------------------------- 编辑流程
 
     @Test
+    fun `切换截止模式后还原不清除无法回显的绝对提醒`() {
+        seedTodo("cal-a", "absolute-restore", "原始标题", "absolute-restore")
+        val row = todos.get("absolute-restore")!!
+        val alarm = "BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:提醒\r\nTRIGGER;VALUE=DATE-TIME:20270209T100000Z\r\nEND:VALARM\r\n"
+        val ics = row.icalendarData.replace("END:VTODO", alarm + "END:VTODO")
+        db.transaction { it.exec("UPDATE todos SET icalendar_data = ? WHERE id = ?", ics, row.id) }
+        val before = todos.get(row.id)!!
+        val vm = newVm()
+        vm.initialize(row.id)
+        val initial = awaitState(vm) { it.initialized && it.targetValid }
+        vm.onDueModeChange(if (initial.dueMode == TodoDueMode.NONE) TodoDueMode.DATE_TIME else TodoDueMode.NONE)
+        vm.onDueModeChange(initial.dueMode)
+        vm.save()
+        val saved = awaitState(vm) { (it.saved || it.error != null) && !it.saving }
+        assertNull(saved.error)
+        assertTrue(saved.saved)
+        assertEquals(before, todos.get(row.id))
+    }
+
+    @Test
+    fun `无截止任务临时修改日期后改标题仍保留绝对提醒`() {
+        seedTodo("cal-a", "absolute-no-due", "原始标题", "absolute-no-due", due = null)
+        val row = todos.get("absolute-no-due")!!
+        val alarm = "BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:提醒\r\nTRIGGER;VALUE=DATE-TIME:20270209T100000Z\r\nEND:VALARM\r\n"
+        val ics = row.icalendarData.replace("END:VTODO", alarm + "END:VTODO")
+        db.transaction { it.exec("UPDATE todos SET icalendar_data = ? WHERE id = ?", ics, row.id) }
+        val vm = newVm()
+        vm.initialize(row.id)
+        val initial = awaitState(vm) { it.initialized && it.targetValid }
+        assertEquals(TodoDueMode.NONE, initial.dueMode)
+        vm.onDueModeChange(TodoDueMode.DATE_TIME)
+        vm.onDueDateChange(initial.dueDate.plusDays(2))
+        vm.onDueModeChange(TodoDueMode.NONE)
+        vm.onTitleChange("修改标题")
+        vm.save()
+        val saved = awaitState(vm) { (it.saved || it.error != null) && !it.saving }
+        assertNull(saved.error)
+        assertTrue(saved.saved)
+        val updated = todos.get(row.id)!!.icalendarData
+        assertTrue(updated.contains(alarm))
+        assertEquals("修改标题", editor.index(updated, row.uid!!, zone).summary)
+        assertFalse(editor.index(updated, row.uid!!, zone).hasDue)
+    }
+
+    @Test
+    fun `原样保存保留正文版本与原有队列且不通知`() {
+        seedTodo("cal-a", "uid-unchanged", "原始标题", "unchanged")
+        val before = todos.get("unchanged")
+        val pending = outbox.get("unchanged")
+        val vm = newVm()
+        vm.initialize("unchanged")
+        awaitState(vm) { it.initialized && it.targetValid }
+
+        vm.save()
+        val result = awaitState(vm) { (it.saved || it.error != null) && !it.saving }
+        assertNull(result.error)
+        assertTrue(result.saved)
+        assertEquals(before, todos.get("unchanged"))
+        assertEquals(pending, outbox.get("unchanged"))
+        assertEquals(0, notified)
+
+        val restored = newVm()
+        restored.initialize("unchanged")
+        awaitState(restored) { it.initialized && it.targetValid }
+        restored.onTitleChange("临时修改")
+        restored.onTitleChange("原始标题")
+        val original = restored.state.value
+        restored.onPriorityChange(TodoPriorityLevel.HIGH)
+        restored.onPriorityChange(original.priority)
+        restored.onDueModeChange(TodoDueMode.DATE_TIME)
+        restored.onDueDateChange(original.dueDate.plusDays(2))
+        restored.onDueDateChange(original.dueDate)
+        restored.onDueModeChange(original.dueMode)
+        restored.save()
+        val restoredResult = awaitState(restored) { (it.saved || it.error != null) && !it.saving }
+        assertNull(restoredResult.error)
+        assertTrue(restoredResult.saved)
+        assertEquals(before, todos.get("unchanged"))
+        assertEquals(pending, outbox.get("unchanged"))
+        assertEquals(0, notified)
+    }
+
+    @Test
+    fun `显式清除自定义重复与无法映射的提醒会写入`() {
+        for (clearRule in listOf(true, false)) {
+            val id = if (clearRule) "custom-rule" else "custom-alarm"
+            seedTodo("cal-a", id, "标题", id)
+            val row = todos.get(id)!!
+            val extra = if (clearRule) "RRULE:FREQ=DAILY;INTERVAL=2\r\n" else
+                "BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:提醒\r\nTRIGGER;VALUE=DATE-TIME:20270209T100000Z\r\nEND:VALARM\r\n"
+            val ics = row.icalendarData.replace("END:VTODO", extra + "END:VTODO")
+            db.transaction { tx ->
+                tx.exec("UPDATE todos SET icalendar_data = ?, rrule = ? WHERE id = ?", ics,
+                    if (clearRule) "FREQ=DAILY;INTERVAL=2" else null, id)
+            }
+            val vm = newVm()
+            vm.initialize(id)
+            val initial = awaitState(vm) { it.initialized && it.targetValid }
+            if (clearRule) {
+                assertTrue(initial.keepOriginalRrule)
+                vm.onRepeatFreqChange(TodoRepeatFreq.NONE)
+            } else {
+                assertEquals(TodoReminderOption.NONE, initial.reminder)
+                vm.onReminderChange(TodoReminderOption.NONE)
+            }
+            vm.save()
+            val saved = awaitState(vm) { (it.saved || it.error != null) && !it.saving }
+            assertNull(saved.error)
+            assertTrue(saved.saved)
+            val result = todos.get(id)!!
+            assertTrue(result.version > row.version)
+            assertFalse(result.icalendarData.contains(if (clearRule) "RRULE:" else "BEGIN:VALARM"))
+        }
+    }
+
+    @Test
     fun `合法新建保存写入一条待办并仅通知一次`() {
         val vm = newVm()
         vm.initialize(null)

@@ -88,8 +88,8 @@ class SchemaV7MigrationTest {
         JdbcSqlDatabase(":memory:").use { db ->
             assertEquals(0, db.userVersion())
             SchemaMigrator.migrate(db)
-            assertEquals(10, Schema.VERSION)
-            assertEquals(10, db.userVersion())
+            assertEquals(11, Schema.VERSION)
+            assertEquals(Schema.VERSION, db.userVersion())
             assertEquals(expectedV7Tables, tables(db))
             assertEquals(expectedV7Indexes, indexes(db))
             assertEquals(listOf("ok"), db.query("PRAGMA integrity_check") { it.string(0) })
@@ -112,7 +112,7 @@ class SchemaV7MigrationTest {
 
             // 重复运行 migrate 幂等
             SchemaMigrator.migrate(db)
-            assertEquals(10, db.userVersion())
+            assertEquals(Schema.VERSION, db.userVersion())
             assertEquals(expectedV7Tables, tables(db))
         }
     }
@@ -134,7 +134,7 @@ class SchemaV7MigrationTest {
             }
 
             SchemaMigrator.migrate(db)
-            assertEquals(10, db.userVersion())
+            assertEquals(Schema.VERSION, db.userVersion())
             assertEquals(1, AccountRepository(db).get()!!.accountGeneration)
 
             val calA = CalendarRepository(db).get(CAL_A)!!
@@ -237,7 +237,7 @@ class SchemaV7MigrationTest {
             assertFalse("source_deleted" in columns(db, "sync_outbox"))
 
             SchemaMigrator.migrate(db)
-            assertEquals(10, db.userVersion())
+            assertEquals(Schema.VERSION, db.userVersion())
             assertEquals(expectedV7Tables, tables(db))
             assertTrue("source_deleted" in columns(db, "sync_outbox"))
             assertTrue("source_delete_etag" in columns(db, "sync_outbox"))
@@ -253,7 +253,7 @@ class SchemaV7MigrationTest {
 
             // 再次 ensureCurrentOnOpen / migrate 保持幂等
             SchemaMigrator.ensureCurrentOnOpen(db)
-            assertEquals(10, db.userVersion())
+            assertEquals(Schema.VERSION, db.userVersion())
             assertEquals(expectedV7Tables, tables(db))
         }
     }

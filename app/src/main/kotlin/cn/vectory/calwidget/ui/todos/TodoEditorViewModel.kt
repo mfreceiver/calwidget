@@ -865,7 +865,7 @@ class TodoEditorViewModel @Inject constructor(
             }
 
             when (outcome) {
-                SaveResult.Success -> {
+                SaveResult.Success, SaveResult.Unchanged -> {
                     _state.update { it.copy(saving = false, saved = true) }
                     persist()
                 }
@@ -978,9 +978,23 @@ class TodoEditorViewModel @Inject constructor(
             }
         }
 
+        // 比较原始表单之前已重新校验账户、权限和旧稿；保持原有正文、修订字段与队列。
+        val originalForm = baseline
+        val restoredOriginalAlarms = originalForm?.preserveOriginalAlarms == true && !s.reminderOverridden &&
+            originalForm.dueMode == s.dueMode && (s.dueMode == TodoDueMode.NONE || originalForm.dueDate == s.dueDate) &&
+            (s.dueMode != TodoDueMode.DATE_TIME || originalForm.dueTime == s.dueTime)
+        val clearsCustomRrule = originalForm?.keepOriginalRrule == true && !s.keepOriginalRrule &&
+            buildRruleText(s) != existing.rrule
+        val clearsUnrepresentedAlarms = originalForm?.reminder == TodoReminderOption.NONE &&
+            s.reminder == TodoReminderOption.NONE && s.reminderOverridden &&
+            editor.parse(existing.icalendarData, existing.uid, zone)?.alarms?.isNotEmpty() == true
+        if (!isMoving && !clearsCustomRrule && !clearsUnrepresentedAlarms &&
+            originalForm?.persistedValues() == s.toDraftSnapshot().persistedValues()) {
+            return SaveResult.Unchanged
+        }
         val rruleText = if (hasActiveOp) existing.rrule else buildRruleText(s)
         val rruleChanged = !hasActiveOp && rruleText != existing.rrule
-        val draft = buildTodoSaveDraft(s, trimmedTitle, rruleText)
+        val draft = buildTodoSaveDraft(if (restoredOriginalAlarms) s.copy(preserveOriginalAlarms = true) else s, trimmedTitle, rruleText)
         val ics = editor.update(existing.icalendarData, existing.uid, draft, now, zone)
         val index = editor.index(ics, existing.uid, zone)
         val nextHref = if (isMoving) {
@@ -1198,6 +1212,7 @@ class TodoEditorViewModel @Inject constructor(
 
     private sealed interface SaveResult {
         data object Success : SaveResult
+        data object Unchanged : SaveResult
         data class Failed(val message: String, val refreshTargets: Boolean = false) : SaveResult
     }
 

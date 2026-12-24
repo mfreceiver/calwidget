@@ -1,5 +1,6 @@
 package cn.vectory.calwidget.core.storage
 
+
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -9,6 +10,144 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TodoStorageTest {
+
+    private fun repairBody(uid: String, revision: String = "20260101T000000Z", extra: String = ""): String =
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:$uid\r\nDTSTAMP:$revision\r\nSUMMARY:测试\r\n${extra}END:VTODO\r\nEND:VCALENDAR\r\n"
+
+    @Test
+    fun emptyUpdateRepairIsAtomicAndIdempotent() {
+        val h = Harness()
+        val row = h.insertRawTodo("repair")
+        val base = repairBody(row.uid!!)
+        h.db.transaction { it.exec("UPDATE todos SET icalendar_data = ? WHERE id = ?", base, row.id) }
+        h.todos.updateLocal(row.id, repairBody(row.uid!!, "20260202T000000Z"), TodoFields(summary = row.summary))
+        assertEquals(0, h.todos.repairEmptyUpdates(setOf(row.calendarId)))
+        assertNotNull(h.outbox.get(row.id))
+        assertEquals(1, h.todos.repairEmptyUpdates())
+        assertEquals(base, h.todos.get(row.id)!!.icalendarData)
+        assertNull(h.outbox.get(row.id))
+        assertEquals(0, h.todos.repairEmptyUpdates())
+        assertEquals(0L, h.db.query("SELECT todos_initialized FROM calendars WHERE id = ?", "cal-1") { it.long(0) }.single())
+    }
+
+    @Test
+    fun repairPreservesRealChangesAndUncertainOrFrozenOperations() {
+        val h = Harness()
+        val row = h.insertRawTodo("keep")
+        val base = repairBody(row.uid!!)
+        h.db.transaction { it.exec("UPDATE todos SET icalendar_data = ? WHERE id = ?", base, row.id) }
+        val changed = repairBody(row.uid!!, "20260202T000000Z", "X-PRIVATE:changed\r\n")
+        h.todos.updateLocal(row.id, changed, TodoFields(summary = row.summary))
+        assertEquals(0, h.todos.repairEmptyUpdates())
+        assertEquals(changed, h.todos.get(row.id)!!.icalendarData)
+        h.db.transaction { tx ->
+            tx.exec("UPDATE todos SET icalendar_data = ? WHERE id = ?", repairBody(row.uid!!, "20260202T000000Z"), row.id)
+            tx.exec("UPDATE calendars SET remote_missing = 1 WHERE id = ?", row.calendarId)
+        }
+        assertEquals(0, h.todos.repairEmptyUpdates())
+        assertNotNull(h.outbox.get(row.id))
+        h.db.transaction { tx ->
+            tx.exec("UPDATE calendars SET remote_missing = 0 WHERE id = ?", row.calendarId)
+            tx.exec("DELETE FROM todo_recreate_baselines WHERE todo_id = ?", row.id)
+        }
+        assertEquals(0, h.todos.repairEmptyUpdates())
+        assertNotNull(h.outbox.get(row.id))
+    }
+
+    @Test
+    fun deletionConflictOfProvenEmptyUpdateIsRemoved() {
+        val h = Harness()
+        val row = h.insertRawTodo("deleted")
+        val base = repairBody(row.uid!!)
+        h.db.transaction { it.exec("UPDATE todos SET icalendar_data = ? WHERE id = ?", base, row.id) }
+        h.todos.updateLocal(row.id, repairBody(row.uid!!, "20260202T000000Z"), TodoFields(summary = row.summary))
+        h.todos.markDeletedRemote(row.calendarId, row.remoteHref!!)
+        assertEquals(1, h.todos.repairEmptyUpdates())
+        assertNull(h.todos.get(row.id))
+        assertNull(h.outbox.get(row.id))
+        assertEquals(0, h.todos.repairEmptyUpdates())
+    }
+
+    @Test
+    fun deletionConflictAllowsRejectedAttemptButProtectsUnknownAttempt() {
+        for ((result, expected) in listOf("REJECTED" to 1, "UNKNOWN" to 0)) {
+            val h = Harness()
+            val row = h.insertRawTodo("attempt")
+            val base = repairBody(row.uid!!)
+            h.db.transaction { it.exec("UPDATE todos SET icalendar_data = ? WHERE id = ?", base, row.id) }
+            h.todos.updateLocal(row.id, repairBody(row.uid!!, "20260202T000000Z"), TodoFields(summary = row.summary))
+            h.todos.markDeletedRemote(row.calendarId, row.remoteHref!!)
+            h.db.transaction { tx ->
+                tx.exec("UPDATE todo_outbox SET attempt_count = 2 WHERE todo_id = ?", row.id)
+                tx.exec("""INSERT INTO todo_put_attempts (todo_id, generation, op_kind, calendar_id, href, icalendar_data, entity_version, cond_kind, result, created_at_ms)
+                    VALUES (?, 1, 'UPDATE', ?, ?, ?, 1, 'IF_MATCH', ?, 1)""", row.id, row.calendarId, row.remoteHref, base, result)
+                tx.exec("""INSERT INTO todo_put_attempts (todo_id, generation, op_kind, calendar_id, href, icalendar_data, entity_version, cond_kind, result, created_at_ms)
+                    VALUES (?, 2, 'UPDATE', ?, ?, ?, 1, 'IF_MATCH', 'REJECTED', 2)""", row.id, row.calendarId, row.remoteHref, base)
+            }
+            assertEquals(expected, h.todos.repairEmptyUpdates())
+            assertEquals(result == "UNKNOWN", h.todos.get(row.id) != null)
+        }
+    }
+
+    @Test
+    fun emptyUpdateRepairAcceptsOnlyEarlierConfirmedHistoryAlongsideRejectedUpdate() {
+        for (scenario in listOf("earlier", "current-generation", "current-version", "unknown", "changed")) {
+            val h = Harness()
+            val row = h.insertRawTodo("history")
+            val base = repairBody(row.uid!!)
+            h.db.transaction { tx ->
+                tx.exec("UPDATE todos SET icalendar_data = ? WHERE id = ?", base, row.id)
+                tx.exec("""INSERT INTO todo_put_attempts (todo_id, generation, op_kind, calendar_id, href, icalendar_data, entity_version, cond_kind, result, created_at_ms)
+                    VALUES (?, 1, 'CREATE', ?, ?, ?, 1, 'IF_NONE_MATCH', 'CONFIRMED', 1)""", row.id, row.calendarId, row.remoteHref, base)
+            }
+            val edit = repairBody(row.uid!!, "20260202T000000Z", if (scenario == "changed") "X-PRIVATE:changed\r\n" else "")
+            h.todos.updateLocal(row.id, edit, TodoFields(summary = row.summary))
+            val pending = h.outbox.get(row.id)!!
+            h.db.transaction { tx ->
+                tx.exec("UPDATE todo_outbox SET attempt_count = 1, next_attempt_at_ms = 9999999999999 WHERE todo_id = ?", row.id)
+                tx.exec("""INSERT INTO todo_put_attempts (todo_id, generation, op_kind, calendar_id, href, icalendar_data, entity_version, cond_kind, result, created_at_ms)
+                    VALUES (?, ?, 'UPDATE', ?, ?, ?, 2, 'IF_MATCH', 'REJECTED', 2)""", row.id, pending.generation, row.calendarId, row.remoteHref, edit)
+                when (scenario) {
+                    "current-generation" -> tx.exec("UPDATE todo_put_attempts SET generation = ? WHERE todo_id = ? AND op_kind = 'CREATE'", pending.generation, row.id)
+                    "current-version" -> tx.exec("UPDATE todo_put_attempts SET entity_version = 2 WHERE todo_id = ? AND op_kind = 'CREATE'", row.id)
+                    "unknown" -> tx.exec("UPDATE todo_put_attempts SET result = 'UNKNOWN' WHERE todo_id = ? AND op_kind = 'UPDATE'", row.id)
+                }
+            }
+            assertEquals(scenario, if (scenario == "earlier") 1 else 0, h.todos.repairEmptyUpdates())
+            if (scenario == "earlier") {
+                assertNull(h.outbox.get(row.id))
+                assertEquals(base, h.todos.get(row.id)!!.icalendarData)
+                assertEquals(2L, h.db.query("SELECT COUNT(*) FROM todo_put_attempts WHERE todo_id = ?", row.id) { it.long(0) }.single())
+            } else {
+                assertNotNull(h.outbox.get(row.id))
+                assertEquals(edit, h.todos.get(row.id)!!.icalendarData)
+            }
+        }
+    }
+
+    @Test
+    fun revisionComparisonRetainsNestedAndUnknownContent() {
+        val base = repairBody("uid", extra = "BEGIN:VALARM\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\n")
+        assertTrue(sameTodoExceptRevision(base, base.replace("20260101", "20260202").replace("\r\n", "\n"), "uid"))
+        assertFalse(sameTodoExceptRevision(base, base.replace("-PT5M", "-PT10M"), "uid"))
+        assertFalse(sameTodoExceptRevision(base, base.replace("SUMMARY:测试", "SUMMARY:测试\r\nX-EXTRA:yes"), "uid"))
+        assertFalse(sameTodoExceptRevision(base, base, "different"))
+    }
+
+    @Test
+    fun unchangedLocalUpdateKeepsVersionAndExistingOutbox() {
+        val h = Harness()
+        val clean = h.insertRawTodo("same")
+        val fields = TodoFields(summary = clean.summary)
+        assertEquals(clean, h.todos.updateLocal(clean.id, clean.icalendarData, fields))
+        assertNull(h.outbox.get(clean.id))
+
+        val modified = h.todos.updateLocal(clean.id, "changed", fields)
+        val pending = h.outbox.get(clean.id)
+        assertNotNull(pending)
+        assertEquals(modified, h.todos.updateLocal(clean.id, "changed", fields))
+        assertEquals(pending, h.outbox.get(clean.id))
+    }
 
     private class Harness {
         var now: Long = 1_700_000_000_000L

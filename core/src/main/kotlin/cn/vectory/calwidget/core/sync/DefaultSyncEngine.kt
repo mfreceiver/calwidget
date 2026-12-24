@@ -122,7 +122,7 @@ class DefaultSyncEngine(
                         SyncCategoryResult(
                             attempted = true,
                             pulled = base.pulledCalendars,
-                            issues = todoPushReport?.issues.orEmpty(),
+                            issues = base.issues + todoPushReport?.issues.orEmpty(),
                         )
                     } else {
                         SyncCategoryResult(skipped = true)
@@ -2960,6 +2960,7 @@ class DefaultSyncEngine(
         }
 
         p.unknownDeleteInCurrentCalendar = false
+        val sweepSnapshot = calendars.capturePullSweepSnapshot(cal) ?: return PullResult.FAILED
         // Depth 0 读取 ctag + sync-token：全部启用通道都已完成初始化，且 ctag 与（支持 sync-token 时）token 都未变，才允许跳过；
         // 时间窗退回路径没有 token，只能依赖 ctag。
         val meta = client.propfind(url, 0, PROPFIND_CTAG)
@@ -2979,16 +2980,16 @@ class DefaultSyncEngine(
 
         var syncSupported = cal.supportsSyncToken
         var outcome: PullOutcome? = null
-        val owned = ownedHrefs(cal.id)
+        val owned = ownedHrefs(cal.id) + (todoSync?.ownedHrefs(cal.id) ?: emptySet())
         val previousIssues = p.issues.size
         // P1-2：任一已启用通道尚未初始化时，必须以空 token 全量拉取（不得走增量）
         val needsFullForEvents = cal.eventsEnabled && !cal.eventsInitialized
         val todosPendingInit = cal.todosEnabled && !cal.todosInitialized
         val effectiveForceFull = forceFullPull || needsFullForEvents || todosPendingInit
         val pullState = PullState()
-        if (cal.supportsSyncToken || effectiveForceFull) {
+        if (cal.supportsSyncToken) {
             try {
-                outcome = pullViaSyncCollection(cal, collectionPath, url, effectiveForceFull, owned, p, pullState)
+                outcome = pullViaSyncCollection(cal, collectionPath, url, effectiveForceFull, owned, p, pullState, sweepSnapshot)
                 syncSupported = true
             } catch (e: SyncCollectionUnsupported) {
                 syncSupported = false // 405/501：退回 calendar-query 时间窗
@@ -2996,7 +2997,8 @@ class DefaultSyncEngine(
                 return PullResult.FAILED
             }
         }
-        if (outcome == null) outcome = pullViaCalendarQuery(cal, collectionPath, url, owned, p)
+        if (outcome == null) outcome = pullViaCalendarQuery(cal, collectionPath, url, owned, p, sweepSnapshot,
+            if (pullState.tokenClearedInDb) null else cal.syncToken)
         val expectedToken = if (pullState.tokenClearedInDb) null else cal.syncToken
         val expectedCtag = cal.ctag
         // P1-5：混合集合遇到未知无正文删除时，先持久化重置游标并置 events_initialized=0（不得被同轮其他成员错误挡住）
@@ -3005,14 +3007,18 @@ class DefaultSyncEngine(
             return PullResult.FAILED
         }
         if (p.issues.size != previousIssues) return PullResult.FAILED
+        if (outcome.holdCursor) {
+            p.issues += SyncIssue(SyncPhase.PULL, SyncIssueKind.SERVER)
+            return PullResult.FAILED
+        }
         // P1-2 / P1-5：任一已启用通道在本轮被跳过（无论是否已初始化）或未接入 todoSync 时，严禁提前推进共享物理集合游标
         val skippedEnabledTodos = cal.todosEnabled && (!p.allowTodos || todoSync == null)
         val skippedEnabledEvents = cal.eventsEnabled && !p.allowEvents
         val holdCursor = outcome.holdCursor || skippedEnabledTodos || skippedEnabledEvents
         val nextCtag = if (holdCursor) expectedCtag else remoteCtag ?: cal.ctag
         val nextToken = when {
-            !syncSupported -> null // 时间窗退回：不保留 sync-token，避免下次误以为可增量续传
             holdCursor -> expectedToken
+            !syncSupported -> null // 时间窗退回：不保留 sync-token，避免下次误以为可增量续传
             else -> outcome.token ?: remoteToken ?: expectedToken // 失效 token 被清后无新 token 时保持 null，严禁回退写入失效 cal.syncToken
         }
         // 在单一 SqlTx 锁内以 CAS 原子校验原游标、启用开关、初始化状态与单调 channel_revision（彻底挡住完整 ABA）
@@ -3030,8 +3036,9 @@ class DefaultSyncEngine(
             newEventsInitialized = if (!outcome.holdCursor && p.allowEvents && cal.eventsEnabled) true else cal.eventsInitialized,
             newTodosInitialized = if (!outcome.holdCursor && p.allowTodos && cal.todosEnabled && todoSync != null) true else cal.todosInitialized,
             expectedChannelRevision = cal.channelRevision,
+            expectedSweepSnapshot = sweepSnapshot,
             keepCursorResetIf = {
-                val releasedOwned = (owned - ownedHrefs(cal.id)).isNotEmpty()
+                val releasedOwned = (owned - (ownedHrefs(cal.id) + (todoSync?.ownedHrefs(cal.id) ?: emptySet()))).isNotEmpty()
                 releasedOwned || hasPendingDeleteProbe(cal)
             },
         )
@@ -3065,6 +3072,7 @@ class DefaultSyncEngine(
         owned: Set<String>,
         p: Progress,
         state: PullState,
+        sweepSnapshot: CalendarRepository.PullSweepSnapshot,
     ): PullOutcome {
         var token = if (forceFullPull) null else cal.syncToken
         var tokenCleared = forceFullPull && cal.syncToken != null
@@ -3095,15 +3103,22 @@ class DefaultSyncEngine(
             if (pageToken != null) lastToken = pageToken
             if (!hasUnreachableCollection(page.items, resp.finalUrl ?: url, collectionPath)) break
             if (pageToken == null || pageToken == token || ++pages >= MAX_PAGES) throw SyncProtocolException()
+            // 集合级 507 与前进的 token 表示分页。后续页失败会整轮退出，成员错误仍须保留。
+            val (landing, items) = batches.last()
+            batches[batches.lastIndex] = landing to items.filterNot { item ->
+                item.statusCode == 507 && !item.statusMalformed && !item.propsFailed &&
+                    memberKey(item.href, landing)?.first?.let { isCollectionHref(it, collectionPath) } == true
+            }
             token = pageToken
         }
         // 全部页面读完再落库：路径身份要先看完整结果——同一规范路径上出现多种写法时，这些路径只按字面匹配（见 [sharedPathKeysOf]）
-        val outcome = finishReport(cal, collectionPath, batches, full, lastToken, owned, seen, p, previousIssues)
+        val outcome = finishReport(cal, collectionPath, batches, full, lastToken, owned, seen, p, previousIssues,
+            sweepSnapshot = sweepSnapshot, expectedSweepToken = if (state.tokenClearedInDb) null else cal.syncToken)
         return PullOutcome(outcome.token, tokenCleared, outcome.holdCursor)
     }
 
     /** 一轮 REPORT 的落库结果：[holdCursor] = 存在无法判断的成员，游标保持原值（[token] 为 null）。 */
-    private class ReportOutcome(val token: String?, val holdCursor: Boolean, val more: Boolean = false, val shared: Set<String> = emptySet())
+    private class ReportOutcome(val token: String?, val holdCursor: Boolean, val more: Boolean = false, val shared: Set<String> = emptySet(), val liveHrefs: Set<String> = emptySet())
 
     /**
      * 全部页面读完再落库：先收集整轮每个字面成员的观测（只有标签的成员在此补 GET，见 [observeMembers]），
@@ -3123,35 +3138,113 @@ class DefaultSyncEngine(
         previousIssues: Int,
         reconcileRange: LongRange? = null,
         reconcileFullOnly: Boolean = true,
+        eventScope: Boolean = p.allowEvents,
+        todoScope: Boolean = p.allowTodos,
+        doReconcile: Boolean = true,
+        preobserved: List<MemberObservation>? = null,
+        completeRound: Boolean = true,
+        sweepSnapshot: CalendarRepository.PullSweepSnapshot,
+        expectedSweepToken: String?,
     ): ReportOutcome {
-        val observations = observeMembers(cal, collectionPath, batches, owned, p)
-        val shared = events.markSharedPaths(cal.id, sharedPathKeysOf(observations, collectionPath))
-        val page = processItems(cal, collectionPath, observations, seen, owned, p, shared)
-        if ((if (reconcileFullOnly) full else true) && p.issues.size == previousIssues && !page.uncertain) {
-            reconcile(cal, seen + owned, reconcileRange, p, shared)
+        val observations = preobserved ?: observeMembers(cal, collectionPath, batches, owned, p)
+        val shared = events.markSharedPaths(cal.id,
+            sharedPathKeysOf(observations, collectionPath) + (todoSync?.sharedPaths(cal.id) ?: emptySet()))
+        val liveHrefs = observations.mapNotNull { obs ->
+            if (!isLiveItem(obs.item) || obs.ics.isNullOrBlank()) return@mapNotNull null
+            val href = memberKey(obs.item.href, obs.landingUrl)?.first ?: return@mapNotNull null
+            href.takeIf { isDirectMember(it, collectionPath) }
+        }.toSet()
+        val complete = completeRound && observations.all { obs ->
+            val href = memberKey(obs.item.href, obs.landingUrl)?.first
+            href != null && ((isCollectionHref(href, collectionPath) && isLiveItem(obs.item)) ||
+                (isDirectMember(href, collectionPath) && !obs.item.propsFailed && !obs.item.statusMalformed &&
+                    ((obs.item.statusCode == HTTP_NOT_FOUND || obs.item.statusCode == HTTP_GONE) ||
+                        (isLiveItem(obs.item) && !obs.ics.isNullOrBlank() && obs.failure == null))))
         }
-        return ReportOutcome(if (page.uncertain) null else lastToken, page.uncertain, page.more, shared)
+        if (todoScope && cal.todosEnabled && todoSync != null &&
+            !todoSync.preparePull(cal.id, liveHrefs, full && complete)) {
+            p.unknownDeleteInCurrentCalendar = true
+            return ReportOutcome(null, true)
+        }
+        val fullLiveHrefs = liveHrefs.takeIf { full && complete && todoScope && cal.todosEnabled }
+        if (fullLiveHrefs != null && todoSync != null) {
+            for (obs in observations) {
+                if (!isLiveItem(obs.item) || obs.ics.isNullOrBlank()) continue
+                val href = memberKey(obs.item.href, obs.landingUrl)?.first ?: continue
+                if (isDirectMember(href, collectionPath)) todoSync.releaseFullPullPlaceholder(cal.id, href, obs.ics, fullLiveHrefs)
+            }
+        }
+        val page = processItems(cal, collectionPath, observations, seen, owned, p, shared, full, liveHrefs, eventScope, todoScope, fullLiveHrefs, complete)
+        if (doReconcile && (if (reconcileFullOnly) full else true) && p.issues.size == previousIssues && complete && !page.uncertain) {
+            val guarded = calendars.withPullSweepSnapshot(sweepSnapshot, expectedSweepToken) {
+                if (owned != ownedHrefs(cal.id) + (todoSync?.ownedHrefs(cal.id) ?: emptySet())) throw StaleCursorCasException()
+                reconcile(cal, seen + owned, reconcileRange, p, shared, eventScope, todoScope, liveHrefs)
+            }
+            if (!guarded) throw StaleCursorCasException()
+        }
+        return ReportOutcome(if (page.uncertain || !complete) null else lastToken, page.uncertain || !complete, page.more, shared, liveHrefs)
     }
 
 
     /** 退回路径：`REPORT calendar-query` 时间窗（过去 180 天 ~ 未来 365 天），结果按窗口对账。 */
-    private suspend fun pullViaCalendarQuery(cal: Calendar, collectionPath: String, url: String, owned: Set<String>, p: Progress): PullOutcome {
+    private suspend fun pullViaCalendarQuery(cal: Calendar, collectionPath: String, url: String, owned: Set<String>, p: Progress,
+        sweepSnapshot: CalendarRepository.PullSweepSnapshot, expectedSweepToken: String?): PullOutcome {
         val now = clock()
         val windowStart = now - RANGE_PAST_DAYS * DAY_MS
         val windowEnd = now + RANGE_FUTURE_DAYS * DAY_MS
-        val resp = client.report(url, calendarQueryBody(windowStart, windowEnd), 1)
-        if (!resp.isSuccess) throw SyncHttpException(resp.code)
-        val seen = mutableSetOf<String>()
+        // Collect every requested channel before applying either result; a failed query cannot authorize a sweep.
+        val queries = mutableListOf<Triple<Boolean, Boolean, Pair<String, List<SyncDavItem>>>>()
+        if (p.allowEvents && cal.eventsEnabled) {
+            val resp = client.report(url, calendarQueryBody(windowStart, windowEnd), 1)
+            if (!resp.isSuccess) throw SyncHttpException(resp.code)
+            queries += Triple(true, false, (resp.finalUrl ?: url) to SyncDavReader.readReport(resp.body).items)
+        }
+        if (p.allowTodos && cal.todosEnabled && todoSync != null) {
+            val resp = client.report(url, todoQueryBody(), 1)
+            if (!resp.isSuccess) throw SyncHttpException(resp.code)
+            queries += Triple(false, true, (resp.finalUrl ?: url) to SyncDavReader.readReport(resp.body).items)
+        }
+        if (queries.any { hasUnreachableCollection(it.third.second, it.third.first, collectionPath) }) throw SyncProtocolException()
         val previousIssues = p.issues.size
-        val landingUrl = resp.finalUrl ?: url
-        val items = SyncDavReader.readReport(resp.body).items
-        // 时间窗退回没有 sync-token 可推进；成员无法判断（属性全部失败 / 补读失败）时同样不做对账（只在窗口内对账，窗口外不动）
-        val outcome = finishReport(
-            cal, collectionPath, listOf(landingUrl to items), full = true, lastToken = null, owned, seen, p, previousIssues,
-            reconcileRange = windowStart..windowEnd, reconcileFullOnly = false,
-        )
-        if (outcome.more) throw SyncProtocolException()
-        return PullOutcome(null, holdCursor = outcome.holdCursor)
+        val observedQueries = queries.map { (eventScope, todoScope, batch) ->
+            Triple(eventScope, todoScope, observeMembers(cal, collectionPath, listOf(batch), owned, p))
+        }
+        events.markSharedPaths(cal.id, sharedPathKeysOf(observedQueries.flatMap { it.third }, collectionPath))
+        val allComplete = observedQueries.all { (_, _, observations) -> observations.all { obs ->
+            val href = memberKey(obs.item.href, obs.landingUrl)?.first
+            href != null && ((isCollectionHref(href, collectionPath) && isLiveItem(obs.item)) ||
+                (isDirectMember(href, collectionPath) && !obs.item.propsFailed && !obs.item.statusMalformed &&
+                    ((obs.item.statusCode == HTTP_NOT_FOUND || obs.item.statusCode == HTTP_GONE) ||
+                        (isLiveItem(obs.item) && !obs.ics.isNullOrBlank() && obs.failure == null))))
+        } }
+        var hold = false
+        val completed = mutableListOf<Triple<Boolean, Set<String>, ReportOutcome>>()
+        for ((index, query) in queries.withIndex()) {
+            val (eventScope, todoScope, batch) = query
+            val seen = mutableSetOf<String>()
+            val outcome = finishReport(
+                cal, collectionPath, listOf(batch), full = true, lastToken = null, owned,
+                seen, p, previousIssues,
+                reconcileRange = if (eventScope) windowStart..windowEnd else null,
+                reconcileFullOnly = false, eventScope = eventScope, todoScope = todoScope, doReconcile = false,
+                preobserved = observedQueries[index].third, completeRound = allComplete,
+                sweepSnapshot = sweepSnapshot, expectedSweepToken = expectedSweepToken,
+            )
+            if (outcome.more) throw SyncProtocolException()
+            hold = hold || outcome.holdCursor
+            completed += Triple(eventScope, seen.toSet(), outcome)
+        }
+        if (!hold && p.issues.size == previousIssues) {
+            val guarded = calendars.withPullSweepSnapshot(sweepSnapshot, expectedSweepToken) {
+                if (owned != ownedHrefs(cal.id) + (todoSync?.ownedHrefs(cal.id) ?: emptySet())) throw StaleCursorCasException()
+                for ((eventScope, seen, outcome) in completed) {
+                    reconcile(cal, seen + owned, if (eventScope) windowStart..windowEnd else null,
+                        p, outcome.shared, eventScope, !eventScope, outcome.liveHrefs)
+                }
+            }
+            if (!guarded) throw StaleCursorCasException()
+        }
+        return PullOutcome(null, holdCursor = hold)
     }
 
     /** 集合自身报了 5xx（分页未完 / 截断）：本页之后还有结果。 */
@@ -3196,7 +3289,6 @@ class DefaultSyncEngine(
         owned: Set<String>,
         p: Progress,
     ): List<MemberObservation> {
-        val ownedKeys = owned.mapNotNull(EventRepository::canonicalPathForCompare).toSet()
         // 每个规范路径上本轮报回的现存写法数：可能有多份资源（多种写法）的路径，非本引擎负责的写法必须读出来
         val spellingsPerKey = batches.flatMap { (landingUrl, items) -> items.filter(::isLiveItem).map { memberKey(it.href, landingUrl) } }
             .filterNotNull()
@@ -3210,9 +3302,8 @@ class DefaultSyncEngine(
                 val collection = href?.let { isCollectionHref(it, collectionPath) } == true
                 val live = isLiveItem(item)
                 val ownedProbe = live && key != null && href in owned && spellingsPerKey[key].let { it != null && it > 1 }
-                val skipRead = !live || collection || (href in owned && !ownedProbe) ||
-                    (key != null && spellingsPerKey[key] == 1 && key in ownedKeys)
-                if (item.calendarData != null || skipRead) {
+                val skipRead = !live || collection
+                if (!item.calendarData.isNullOrBlank() || skipRead) {
                     observations += MemberObservation(landingUrl, item, item.calendarData, item.etag)
                     continue
                 }
@@ -3246,6 +3337,7 @@ class DefaultSyncEngine(
         return try {
             val resp = getMember(url)
             if (!resp.isSuccess) MemberObservation(landingUrl, item, null, item.etag, SyncHttpException(resp.code), ownedProbe)
+            else if (resp.body.isBlank()) MemberObservation(landingUrl, item, null, item.etag, SyncProtocolException(), ownedProbe)
             else MemberObservation(landingUrl, item, resp.body, EtagNormalizer.forStorage(resp.header("ETag")), ownedProbe = ownedProbe)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
@@ -3263,9 +3355,9 @@ class DefaultSyncEngine(
     private fun sharedPathKeysOf(observations: List<MemberObservation>, collectionPath: String): Set<String> {
         val hrefsPerKey = HashMap<String, MutableSet<String>>()
         for (obs in observations) {
-            if (!isLiveItem(obs.item) || obs.ics == null) continue
+            if (!isLiveItem(obs.item) || obs.ics.isNullOrBlank()) continue
             val href = HrefNormalizer.canonicalize(obs.item.href, obs.landingUrl) ?: obs.item.href
-            if (isCollectionHref(href, collectionPath)) continue
+            if (!isDirectMember(href, collectionPath)) continue
             hrefsPerKey.getOrPut(EventRepository.canonicalPathForCompare(href) ?: href) { mutableSetOf() } += href
         }
         return hrefsPerKey.filterValues { it.size > 1 }.keys
@@ -3287,9 +3379,22 @@ class DefaultSyncEngine(
         p: Progress,
         // 服务器已证明区分多种等价写法的规范路径（[sharedPathKeysOf]）：这些路径上的行只按字面路径匹配
         shared: Set<String>,
+        full: Boolean,
+        liveHrefs: Set<String>,
+        eventScope: Boolean,
+        todoScope: Boolean,
+        fullLiveHrefs: Set<String>?,
+        completeRound: Boolean,
     ): PageOutcome {
         var more = false
-        var uncertain = false
+        // Never apply a tombstone while another member observation might be its live spelling.
+        var uncertain = !completeRound || observations.any { obs ->
+            val href = memberKey(obs.item.href, obs.landingUrl)?.first
+            href == null || (!isCollectionHref(href, collectionPath) &&
+                (obs.item.propsFailed || obs.item.statusMalformed || obs.failure != null ||
+                    (obs.item.statusCode != null && obs.item.statusCode !in 200..299 &&
+                        obs.item.statusCode != HTTP_NOT_FOUND && obs.item.statusCode != HTTP_GONE)))
+        }
         // 路径身份按等价写法归一（未保留字符的百分号编码等）：服务器换一种拼写报回在途操作涉及的资源时仍是同一条资源；
         // 服务器区分多种写法的路径例外（[shared]）：那里的另一种写法是另一份资源，在途资源也只按字面拼写认
         val ownedKeys = owned.mapNotNull(EventRepository::canonicalPathForCompare).toSet()
@@ -3302,31 +3407,53 @@ class DefaultSyncEngine(
                     else item.statusCode?.takeUnless { it in 200..299 }?.let { throw SyncHttpException(it) }
                     continue
                 }
+                if (!isDirectMember(href, collectionPath)) throw SyncProtocolException()
                 val key = EventRepository.canonicalPathForCompare(href) ?: href
                 if (item.propsFailed || item.statusMalformed) {
                     seen += key
                     uncertain = true
                     continue
                 }
+                // A canonical match alone cannot establish which literal member was deleted.
+                // In an incremental report the other spelling may still exist remotely.
+                if (!uncertain && !full && key !in shared && (item.statusCode == HTTP_NOT_FOUND || item.statusCode == HTTP_GONE)) {
+                    val known = events.listByCalendar(cal.id, includeDeleted = true).mapNotNull { it.remoteHref } +
+                        calendars.listIndexedResourceHrefs(cal.id) + owned
+                    val otherLiteral = known.any { it != href && EventRepository.canonicalPathForCompare(it) == key } ||
+                        (todoSync?.hasOtherLiteralRemoteHref(cal.id, href) == true)
+                    if (otherLiteral) {
+                        p.unknownDeleteInCurrentCalendar = true
+                        continue
+                    }
+                }
                 if (if (key in shared) href in owned else key in ownedKeys) {
                     seen += if (key in shared) href else key
+                    if (!uncertain && (item.statusCode == HTTP_NOT_FOUND || item.statusCode == HTTP_GONE) &&
+                        todoScope && cal.todosEnabled && todoSync != null &&
+                        todoSync.ownedHrefs(cal.id).any { candidate ->
+                            if (key in shared) candidate == href else EventRepository.canonicalPathForCompare(candidate) == key
+                        } &&
+                        liveHrefs.none { if (key in shared) it == href else EventRepository.canonicalPathForCompare(it) == key }) {
+                        countTodoOutcome(todoSync.applyRemoteDelete(cal.id, href), p)
+                    }
                     // 疑似共存组里对归本引擎负责的只有标签条目补读失败：404 / 410 说明这条写法上确实没有资源（不算存活证据，照旧跳过）；
                     // 网络 / 5xx 等读不到时它存在与否无法判断——不推进游标、不做全量对账，下一轮从原游标重读
-                    if (obs.ownedProbe && obs.failure != null) {
-                        val status = (obs.failure as? SyncHttpException)?.status
-                        if (status != HTTP_NOT_FOUND && status != HTTP_GONE) uncertain = true
-                    }
+                    if (obs.failure != null) uncertain = true
                     continue
                 }
                 if (item.statusCode == HTTP_NOT_FOUND || item.statusCode == HTTP_GONE) {
-                    removeRemoteDeleted(cal, href, p, shared)
+                    // Full reports may contain historical tombstones before or after a live spelling.
+                    val live = liveHrefs.any { candidate ->
+                        if (key in shared) candidate == href else EventRepository.canonicalPathForCompare(candidate) == key
+                    }
+                    if (!live && !uncertain) removeRemoteDeleted(cal, href, p, shared, full, eventScope, todoScope)
                     continue
                 }
                 item.statusCode?.takeUnless { it in 200..299 }?.let { throw SyncHttpException(it) }
                 // 区分多种写法的路径按字面记入 seen（成员对账只认字面拼写）；其余按等价写法归一
                 seen += if (key in shared) href else key
                 obs.failure?.let { throw it }
-                upsertRemoteItem(cal, href, obs.ics, obs.etag, p)
+                upsertRemoteItem(cal, href, obs.ics, obs.etag, p, eventScope, todoScope, fullLiveHrefs)
             } catch (e: Exception) {
                 p.issues += syncIssue(SyncPhase.PULL, e)
             }
@@ -3388,10 +3515,13 @@ class DefaultSyncEngine(
         return result
     }
 
+    private fun isDirectMember(href: String, collectionPath: String): Boolean =
+        href.startsWith(collectionPath) && href.removePrefix(collectionPath).let { it.isNotEmpty() && '/' !in it }
+
     private fun isCollectionHref(href: String, collectionPath: String): Boolean =
         HrefNormalizer.same(href, collectionPath) || HrefNormalizer.same("$href/", collectionPath)
 
-    private fun removeRemoteDeleted(cal: Calendar, href: String, p: Progress, shared: Set<String>) {
+    private fun removeRemoteDeleted(cal: Calendar, href: String, p: Progress, shared: Set<String>, full: Boolean, eventScope: Boolean, todoScope: Boolean) {
         val canonicalKey = EventRepository.canonicalPathForCompare(href) ?: href
         val literalOnly = canonicalKey in shared
         val existingEvent = if (literalOnly) {
@@ -3399,9 +3529,10 @@ class DefaultSyncEngine(
         } else {
             events.getByHref(cal.id, href)
         }
+        val knownTodo = todoSync?.hasRemoteHref(cal.id, href, shared) == true
         if (existingEvent == null) {
-            if (p.allowTodos && cal.todosEnabled && todoSync != null) {
-                todoSync.applyRemoteDelete(cal.id, href)
+            if (todoScope && cal.todosEnabled && todoSync != null) {
+                countTodoOutcome(todoSync.applyRemoteDelete(cal.id, href), p)
             }
             val matchedIndexHrefs = if (literalOnly) {
                 listOfNotNull(href.takeIf { calendars.getIndexedResourceKind(cal.id, it) != null })
@@ -3412,15 +3543,24 @@ class DefaultSyncEngine(
             }
             if (matchedIndexHrefs.isNotEmpty()) {
                 for (indexedHref in matchedIndexHrefs) {
-                    calendars.deleteIndexedResource(cal.id, indexedHref)
+                    val kind = calendars.getIndexedResourceKind(cal.id, indexedHref)
+                    val participates = when (kind) {
+                        "VEVENT" -> eventScope && cal.eventsEnabled
+                        "VTODO" -> todoScope && cal.todosEnabled
+                        else -> eventScope && todoScope && cal.eventsEnabled && cal.todosEnabled
+                    }
+                    if (participates) calendars.deleteIndexedResource(cal.id, indexedHref)
                 }
-            } else if (cal.todosEnabled) {
+            } else if (!knownTodo && !full && cal.todosEnabled && cal.eventsEnabled) {
                 // 混合集合启用期间遇到索引/表均未知的无正文删除：本轮结束后持久化重置游标并置 events_initialized=0
                 p.unknownDeleteInCurrentCalendar = true
             }
             return
         }
-        if (!p.allowEvents) return
+        if (knownTodo && todoScope && cal.todosEnabled && todoSync != null) {
+            countTodoOutcome(todoSync.applyRemoteDelete(cal.id, href), p)
+        }
+        if (!eventScope || !cal.eventsEnabled) return
         if (events.markDeletedRemote(cal.id, href)) p.pulledConflicts++ else p.pulledDeleted++
         calendars.deleteIndexedResource(cal.id, href)
         if (!literalOnly) {
@@ -3428,26 +3568,49 @@ class DefaultSyncEngine(
         }
     }
 
+    private fun countTodoOutcome(outcome: TodoSyncEngine.RemoteTodoOutcome, p: Progress) {
+        when (outcome) {
+            TodoSyncEngine.RemoteTodoOutcome.INSERTED -> p.pulledInserted++
+            TodoSyncEngine.RemoteTodoOutcome.UPDATED -> p.pulledUpdated++
+            TodoSyncEngine.RemoteTodoOutcome.DELETED -> p.pulledDeleted++
+            TodoSyncEngine.RemoteTodoOutcome.CONFLICT -> p.pulledConflicts++
+            else -> Unit
+        }
+    }
+
     /** 落库一个成员观测：[ics] / [etag] 来自内联正文或补 GET（见 [observeMembers] / [readMember]）。 */
-    private suspend fun upsertRemoteItem(cal: Calendar, href: String, inlineIcs: String?, inlineEtag: String?, p: Progress) {
+    private suspend fun upsertRemoteItem(cal: Calendar, href: String, inlineIcs: String?, inlineEtag: String?, p: Progress, eventScope: Boolean, todoScope: Boolean, fullLiveHrefs: Set<String>?) {
         val ics = inlineIcs?.takeIf { it.isNotBlank() } ?: throw SyncProtocolException()
         val etag = EtagNormalizer.forStorage(inlineEtag)
         val kind = classifyIcsComponentKind(ics)
+        val participates = when (kind) {
+            "VEVENT" -> eventScope && cal.eventsEnabled
+            "VTODO" -> todoScope && cal.todosEnabled
+            else -> (eventScope && cal.eventsEnabled) || (todoScope && cal.todosEnabled)
+        }
+        if (!participates) {
+            // An observed skipped-channel member may establish a previously absent index entry;
+            // existing entries remain untouched until that channel participates.
+            if (calendars.getIndexedResourceKind(cal.id, href) == null) {
+                calendars.upsertIndexedResource(cal.id, href, kind, etag)
+            }
+            return
+        }
         calendars.upsertIndexedResource(cal.id, href, kind, etag)
         // P1-4：MIXED_UNSUPPORTED 除登记索引外，还须在启用待办通道时落入待办只读隔离（保留原文与 MIXED_COMPONENTS）
         if (kind == "MIXED_UNSUPPORTED") {
-            if (p.allowTodos && cal.todosEnabled && todoSync != null) {
-                todoSync.applyRemoteTodo(cal, href, etag, ics, p.zone)
+            if (todoScope && cal.todosEnabled && todoSync != null) {
+                countTodoOutcome(todoSync.applyRemoteTodo(cal, href, etag, ics, p.zone, fullLiveHrefs = fullLiveHrefs), p)
             }
             return
         }
         if (kind == "VTODO") {
-            if (p.allowTodos && cal.todosEnabled && todoSync != null) {
-                todoSync.applyRemoteTodo(cal, href, etag, ics, p.zone)
+            if (todoScope && cal.todosEnabled && todoSync != null) {
+                countTodoOutcome(todoSync.applyRemoteTodo(cal, href, etag, ics, p.zone, fullLiveHrefs = fullLiveHrefs), p)
             }
             return
         }
-        if (!p.allowEvents || !cal.eventsEnabled) return
+        if (!eventScope || !cal.eventsEnabled) return
         val uid = mainUid(ics, href, p.zone) ?: return
         // 明确读到这条路径上的版本：留到拉取结束统一换进以它为来源的快照（[refreshObservedSnapshots]）
         EventRepository.canonicalPathForCompare(href)?.let { key -> p.observedSnapshotVersions[key] = EventRepository.SnapshotObservation(href, etag, ics) }
@@ -3492,10 +3655,13 @@ class DefaultSyncEngine(
         p: Progress,
         // 服务器区分多种等价写法的规范路径（[sharedPathKeysOf]）：那里的行只有字面拼写出现在 [seen] 里才算仍然存在
         shared: Set<String> = emptySet(),
+        eventScope: Boolean = p.allowEvents,
+        todoScope: Boolean = p.allowTodos,
+        todoLiveHrefs: Set<String>,
     ) {
         // [seen] 含本次报回的资源与在途操作涉及的资源（owned），一律按等价路径写法归一后比较
         val seenKeys = seen.mapNotNull(EventRepository::canonicalPathForCompare).toSet()
-        val eventRows = if (p.allowEvents) events.listByCalendar(cal.id, includeDeleted = true) else emptyList()
+        val eventRows = if (eventScope && cal.eventsEnabled) events.listByCalendar(cal.id, includeDeleted = true) else emptyList()
         for (row in eventRows) {
             if (row.syncStatus != SyncStatus.CLEAN || row.remoteHref == null) continue
             val href = canonical(row.remoteHref) ?: continue
@@ -3522,11 +3688,11 @@ class DefaultSyncEngine(
         }
         // 全量对账同时清扫已缺席的纯索引条目（如 VTODO / MIXED_UNSUPPORTED / UNKNOWN）
         if (window == null) {
-            if (p.allowTodos && cal.todosEnabled && todoSync != null) {
+            if (todoScope && cal.todosEnabled && todoSync != null) {
                 todoSync.reconcileMissing(
                     calendarId = cal.id,
-                    seen = seen,
-                    seenKeys = seenKeys,
+                    seen = todoLiveHrefs,
+                    seenKeys = todoLiveHrefs.mapNotNull(EventRepository::canonicalPathForCompare).toSet(),
                     shared = shared,
                     canonicalize = ::canonical,
                     compareKey = EventRepository::canonicalPathForCompare,
@@ -3536,6 +3702,8 @@ class DefaultSyncEngine(
                 val canonicalHref = canonical(indexedHref) ?: indexedHref
                 val key = EventRepository.canonicalPathForCompare(canonicalHref) ?: canonicalHref
                 if (if (key in shared) canonicalHref in seen else key in seenKeys) continue
+                val kind = calendars.getIndexedResourceKind(cal.id, indexedHref)
+                if ((kind == "VEVENT" && !eventScope) || (kind != "VEVENT" && !todoScope)) continue
                 calendars.deleteIndexedResource(cal.id, indexedHref)
             }
         }
@@ -3848,6 +4016,11 @@ class DefaultSyncEngine(
         private fun syncCollectionBody(token: String?): String = """<?xml version="1.0" encoding="utf-8"?>
 <d:sync-collection xmlns:d="DAV:">${token?.let { "<d:sync-token>${it.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")}</d:sync-token>" } ?: ""}<d:sync-level>1</d:sync-level>
 <d:prop><d:getetag/><d:getlastmodified/><c:calendar-data xmlns:c="$NS_C"/></d:prop></d:sync-collection>"""
+
+        private fun todoQueryBody(): String = """<?xml version="1.0" encoding="utf-8"?>
+<c:calendar-query xmlns:c="$NS_C" xmlns:d="DAV:"><d:prop><d:getetag/><c:calendar-data/></d:prop><c:filter>
+<c:comp-filter name="VCALENDAR"><c:comp-filter name="VTODO"/></c:comp-filter>
+</c:filter></c:calendar-query>"""
 
         private fun calendarQueryBody(windowStartMs: Long, windowEndMs: Long): String {
             val start = UTC_FORMAT.format(Instant.ofEpochMilli(windowStartMs))

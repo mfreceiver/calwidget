@@ -103,10 +103,131 @@ class TodoRepository(
     private val recurrenceOps: TodoRecurrenceOpRepository = TodoRecurrenceOpRepository(db, clock),
 ) : TodoListContents {
 
+    fun repairEmptyUpdates(skipCalendarIds: Set<String> = emptySet()): Int = repairTodoEmptyUpdates(db, skipCalendarIds)
+
+    /** Record coexistence from complete live bodies before any member is applied. */
+    fun preparePull(calendarId: String, liveHrefs: Set<String>, full: Boolean): Boolean = db.transaction { tx ->
+        val groups = liveHrefs.groupBy { EventRepository.canonicalPathForCompare(it) }
+        groups.forEach { (key, hrefs) ->
+            if (key != null && hrefs.distinct().size > 1) {
+                tx.exec("INSERT OR IGNORE INTO todo_shared_paths (calendar_id, path_key) VALUES (?, ?)", calendarId, key)
+            }
+        }
+        val rows = tx.query("$SELECT_TODO WHERE calendar_id = ? AND remote_href IS NOT NULL", calendarId) { it.toTodoRecord() }
+        val ambiguous = rows.groupBy { EventRepository.canonicalPathForCompare(it.remoteHref) }.any { (key, candidates) ->
+            val dirty = candidates.filter { it.syncStatus != ResourceSyncStatus.CLEAN }
+            val protectedOverlap = dirty.size == 1 && tx.selectTodoOutbox(dirty.single().id) != null && candidates.filter { it.id != dirty.single().id }.all { tx.canDiscardDuplicate(it) }
+            key != null && candidates.size > 1 && !tx.todoPathShared(calendarId, key) && !protectedOverlap && !(full && groups[key].isNullOrEmpty()) &&
+                (!full || groups[key]?.size != 1 || candidates.count { !tx.canDiscardDuplicate(it, allowReminders = true) } > 1 || candidates.any { !tx.canDiscardDuplicate(it, allowReminders = true) && !tx.canKeepConfirmedDuplicate(it) } || candidates.map { it.uid }.distinct().size != 1)
+        }
+        if (ambiguous) tx.requestTodoReconcile(calendarId)
+        !ambiguous || full
+    }
+
+    fun isDirectTodoMember(calendarId: String, href: String): Boolean = db.transaction { tx ->
+        tx.isDirectTodoMember(calendarId, href)
+    }
+
+    private fun SqlTx.isDirectTodoMember(calendarId: String, href: String): Boolean {
+        val context = query("SELECT c.remote_url, a.server_url FROM calendars c JOIN accounts a ON a.id = c.account_id WHERE c.id = ?", calendarId) { it.string(0) to it.string(1) }.singleOrNull() ?: return false
+        val folder = storedMemberPath(context.first, context.second)?.trimEnd('/')?.plus('/') ?: return false
+        val member = storedMemberPath(href, context.second) ?: return false
+        return member.startsWith(folder) && member.removePrefix(folder).let { it.isNotEmpty() && '/' !in it }
+    }
+
+    fun requestFullTodoPull(calendarId: String) = db.transaction { it.requestTodoReconcile(calendarId) }
+
+    fun sharedPaths(calendarId: String): Set<String> = db.transaction { tx ->
+        tx.query("SELECT path_key FROM todo_shared_paths WHERE calendar_id = ? UNION SELECT path_key FROM sync_shared_paths WHERE calendar_id = ?", calendarId, calendarId) { it.string(0) }.toSet()
+    }
+
+    private fun SqlTx.requestTodoReconcile(calendarId: String) {
+        exec("UPDATE calendars SET todos_initialized = 0, channel_revision = channel_revision + 1 WHERE id = ? AND todos_enabled = 1", calendarId)
+    }
+
+    private fun SqlTx.todoPathShared(calendarId: String, key: String): Boolean =
+        query("SELECT 1 FROM todo_shared_paths WHERE calendar_id = ? AND path_key = ? UNION ALL SELECT 1 FROM sync_shared_paths WHERE calendar_id = ? AND path_key = ? LIMIT 1", calendarId, key, calendarId, key) { it.long(0) }.isNotEmpty()
+
+    private fun SqlTx.todoCandidates(calendarId: String, href: String): List<TodoRecord> {
+        val key = EventRepository.canonicalPathForCompare(href) ?: return emptyList()
+        if (todoPathShared(calendarId, key)) return emptyList()
+        return query("$SELECT_TODO WHERE calendar_id = ? AND remote_href IS NOT NULL", calendarId) { it.toTodoRecord() }
+            .filter { EventRepository.canonicalPathForCompare(it.remoteHref) == key }
+    }
+
+    // A complete listing can distinguish a missing literal member from a different
+    // member whose spelling happens to share the same comparison key.
+    private fun SqlTx.discardAbsentAlias(row: TodoRecord, incomingHref: String, live: Set<String>?): Boolean {
+        val key = EventRepository.canonicalPathForCompare(incomingHref) ?: return false
+        if (live == null || incomingHref !in live || row.remoteHref == null || row.remoteHref == incomingHref || row.remoteHref in live ||
+            live.count { EventRepository.canonicalPathForCompare(it) == key } != 1 ||
+            row.syncStatus != ResourceSyncStatus.CLEAN || row.isDeleted) return false
+        if (query("SELECT 1 FROM todo_outbox WHERE todo_id = ? UNION ALL SELECT 1 FROM todo_put_attempts WHERE todo_id = ? AND result NOT IN ('CONFIRMED', 'REJECTED') UNION ALL SELECT 1 FROM todo_recreate_baselines WHERE todo_id = ? UNION ALL SELECT 1 FROM todo_recurrence_ops WHERE master_todo_id = ? OR archive_todo_id = ? UNION ALL SELECT 1 FROM todo_tag_pairs WHERE todo_id = ? AND source = 'USER_OVERRIDE' LIMIT 1", row.id, row.id, row.id, row.id, row.id, row.id) { it.long(0) }.isNotEmpty()) return false
+        removeTodoRemindersAndIndex(row)
+        exec("DELETE FROM todos WHERE id = ?", row.id)
+        return true
+    }
+
+    // Refuse automatic removal if any independent recovery, recurrence or reminder state exists.
+    private fun SqlTx.canDiscardDuplicate(row: TodoRecord, allowReminders: Boolean = false): Boolean {
+        if (row.syncStatus != ResourceSyncStatus.CLEAN || row.isQuarantined || row.isDeleted) return false
+        if (query("SELECT 1 FROM todo_outbox WHERE todo_id = ? UNION ALL SELECT 1 FROM todo_put_attempts WHERE todo_id = ? UNION ALL SELECT 1 FROM todo_recreate_baselines WHERE todo_id = ? UNION ALL SELECT 1 FROM todo_recurrence_ops WHERE master_todo_id = ? OR archive_todo_id = ? LIMIT 1", row.id, row.id, row.id, row.id, row.id) { it.long(0) }.isNotEmpty()) return false
+        if (allowReminders) return true
+        if (query("SELECT alarm_key FROM snoozes") { it.string(0) }.any { snoozeTodoId(it) == row.id }) return false
+        if (query("SELECT reminder_key FROM fired_reminders") { it.string(0) }.any { firedTodoId(it) == row.id }) return false
+        return true
+    }
+
+    // Preserve the row that owns settled evidence; never transfer its attempt history.
+    private fun SqlTx.canKeepConfirmedDuplicate(row: TodoRecord): Boolean {
+        if (row.syncStatus != ResourceSyncStatus.CLEAN || row.isQuarantined || row.isDeleted || row.remoteHref == null) return false
+        if (query("SELECT 1 FROM todo_outbox WHERE todo_id = ? UNION ALL SELECT 1 FROM todo_recreate_baselines WHERE todo_id = ? UNION ALL SELECT 1 FROM todo_recurrence_ops WHERE master_todo_id = ? OR archive_todo_id = ? LIMIT 1", row.id, row.id, row.id, row.id) { it.long(0) }.isNotEmpty()) return false
+        val attempts = query("SELECT op_kind, calendar_id, href, result FROM todo_put_attempts WHERE todo_id = ?", row.id) {
+            listOf(it.string(0), it.string(1), it.string(2), it.string(3))
+        }
+        return attempts.isNotEmpty() && attempts.all {
+            it[0] in setOf("CREATE", "UPDATE") && it[1] == row.calendarId &&
+                it[2] == row.remoteHref && it[3] == "CONFIRMED"
+        }
+    }
+
+    private fun SqlTx.removeTodoRemindersAndIndex(row: TodoRecord) {
+        query("SELECT alarm_key FROM snoozes") { it.string(0) }.filter { snoozeTodoId(it) == row.id }
+            .forEach { exec("DELETE FROM snoozes WHERE alarm_key = ?", it) }
+        query("SELECT reminder_key FROM fired_reminders") { it.string(0) }.filter { firedTodoId(it) == row.id }
+            .forEach { exec("DELETE FROM fired_reminders WHERE reminder_key = ?", it) }
+        if (row.remoteHref != null) exec("DELETE FROM collection_resource_index WHERE calendar_id = ? AND remote_href = ? AND component_kind = 'VTODO'", row.calendarId, row.remoteHref)
+    }
+
+    private fun SqlTx.hasTodoReminders(todoId: String): Boolean =
+        query("SELECT alarm_key FROM snoozes") { it.string(0) }.any { snoozeTodoId(it) == todoId } ||
+            query("SELECT reminder_key FROM fired_reminders") { it.string(0) }.any { firedTodoId(it) == todoId }
+
+    private fun SqlTx.moveTodoReminders(fromId: String, toId: String) {
+        val snoozes = query("SELECT alarm_key, calendar_id, expected_at_s, due_at_ms FROM snoozes") {
+            listOf(it.string(0), it.string(1), it.long(2), it.long(3))
+        }
+        for (record in snoozes) {
+            val old = record[0] as String
+            val key = moveSnoozeTodoKey(old, fromId, toId) ?: continue
+            exec("""INSERT INTO snoozes (alarm_key, calendar_id, expected_at_s, due_at_ms) VALUES (?, ?, ?, ?)
+                ON CONFLICT(alarm_key) DO UPDATE SET calendar_id = excluded.calendar_id, expected_at_s = excluded.expected_at_s, due_at_ms = excluded.due_at_ms
+                WHERE excluded.due_at_ms > snoozes.due_at_ms""", key, record[1], record[2], record[3])
+            exec("DELETE FROM snoozes WHERE alarm_key = ?", old)
+        }
+        val fired = query("SELECT reminder_key, fired_at_ms FROM fired_reminders") { it.string(0) to it.long(1) }
+        for ((old, at) in fired) {
+            val key = moveFiredTodoKey(old, fromId, toId) ?: continue
+            exec("""INSERT INTO fired_reminders (reminder_key, fired_at_ms) VALUES (?, ?)
+                ON CONFLICT(reminder_key) DO UPDATE SET fired_at_ms = MAX(fired_at_ms, excluded.fired_at_ms)""", key, at)
+            exec("DELETE FROM fired_reminders WHERE reminder_key = ?", old)
+        }
+    }
+
     fun get(id: String): TodoRecord? = db.transaction { tx -> tx.selectTodoById(id) }
 
     fun getByHref(calendarId: String, href: String): TodoRecord? = db.transaction { tx ->
-        tx.selectTodoByHref(calendarId, href)
+        tx.selectTodoByHref(calendarId, href) ?: tx.todoCandidates(calendarId, href).singleOrNull()
     }
 
     fun listByCalendar(calendarId: String, includeDeleted: Boolean = false): List<TodoRecord> =
@@ -126,6 +247,14 @@ class TodoRepository(
                 ) { it.toTodoRecord() }
             }
         }
+
+    /** 冲突入口单独包含墓碑；普通列表和提醒仍只读取未删除待办。 */
+    fun listConflictsByCalendar(calendarId: String): List<TodoRecord> = db.transaction { tx ->
+        tx.query(
+            "$SELECT_TODO WHERE calendar_id = ? AND sync_status IN (?, ?) ORDER BY updated_at_ms DESC, id",
+            calendarId, ResourceSyncStatus.CONFLICT.storageKey, ResourceSyncStatus.ERROR.storageKey,
+        ) { it.toTodoRecord() }
+    }
 
     /** 供提醒与桌面挂件查询：所有可见且启用了待办通道集合中未完成、未隔离、具备有效截止时间的待办。 */
     fun listVisibleDueTodos(): List<TodoRecord> = db.transaction { tx ->
@@ -303,6 +432,11 @@ class TodoRepository(
                 throw IllegalStateException("子任务关系成环：uid=${existing.uid}, parentUid=${fields.parentUid}")
             }
 
+            // 仅在原文和所有持久化索引均相同时视为无操作；不能用宽松语义比较丢弃正文改动。
+            if (!isMoving && !rruleChanged && icalendarData == existing.icalendarData && fields == existing.fields()) {
+                return@transaction existing
+            }
+
             if (existing.syncStatus == ResourceSyncStatus.CLEAN && !existing.remoteHref.isNullOrBlank()) {
                 safety.recordRecreateBaselineInTx(
                     tx = tx,
@@ -386,6 +520,9 @@ class TodoRepository(
             tx.requireUserTodoWritable(existing.calendarId)
             check(expected == null || existing == expected) { "待办已变化，请重新打开" }
             check(!tx.hasActiveRecurrenceOp(existing.id)) { "主任务存在活跃重复推进操作，禁止删除：$id" }
+            if (existing.syncStatus == ResourceSyncStatus.CLEAN && !existing.isQuarantined && !existing.remoteHref.isNullOrBlank()) {
+                safety.recordRecreateBaselineInTx(tx, existing.id, existing.remoteHref, existing.icalendarData, BaselineKind.CONFIRMED)
+            }
             val merged = outbox.enqueueInTx(
                 tx = tx,
                 todoId = existing.id,
@@ -421,12 +558,42 @@ class TodoRepository(
         fields: TodoFields = TodoFields(),
         source: TagPairSource = TagPairSource.PULL,
         markConflictWhenDirty: Boolean = true,
+        fullLiveHrefs: Set<String>? = null,
     ): TodoUpsertResult {
         require(uid.isNotBlank()) { "正常远端待办 UID 不能为空；无 UID 资源请使用 quarantineFromRemote" }
         require(remoteHref.isNotBlank()) { "remoteHref 不能为空" }
         val now = clock()
         return db.transaction { tx ->
-            val existing = tx.selectTodoByHref(calendarId, remoteHref)
+            var candidates = tx.todoCandidates(calendarId, remoteHref)
+            val literal = tx.selectTodoByHref(calendarId, remoteHref)
+            val incomingValid = validTodoWithUid(icalendarData, uid)
+            if (literal == null && incomingValid && candidates.size == 1 &&
+                (candidates[0].uid != uid || candidates[0].isQuarantined) &&
+                tx.discardAbsentAlias(candidates[0], remoteHref, fullLiveHrefs)) candidates = emptyList()
+            if (candidates.size > 1) {
+                val key = EventRepository.canonicalPathForCompare(remoteHref)
+                val remoteFingerprint = resourceFingerprint(icalendarData)
+                val remindersSafe = candidates.none { tx.hasTodoReminders(it.id) } ||
+                    (remoteFingerprint != null && candidates.all { resourceFingerprint(it.icalendarData) == remoteFingerprint })
+                val evidenceRows = candidates.filter { !tx.canDiscardDuplicate(it, allowReminders = true) }
+                val valid = key != null && fullLiveHrefs != null && fullLiveHrefs.count { EventRepository.canonicalPathForCompare(it) == key } == 1 && incomingValid && remindersSafe && candidates.all { it.uid == uid && todoHasUid(it.icalendarData, uid) } && evidenceRows.size <= 1 && evidenceRows.all { tx.canKeepConfirmedDuplicate(it) }
+                if (!valid) {
+                    tx.requestTodoReconcile(calendarId)
+                    return@transaction TodoUpsertResult.SkippedDirty(literal ?: candidates.first())
+                }
+                val keep = evidenceRows.singleOrNull() ?: literal ?: candidates.minWith(compareBy<TodoRecord> { it.createdAtMs }.thenBy { it.id })
+                for (duplicate in candidates.filter { it.id != keep.id }) {
+                    tx.moveTodoReminders(duplicate.id, keep.id)
+                    tx.exec("DELETE FROM collection_resource_index WHERE calendar_id = ? AND remote_href = ? AND component_kind = 'VTODO'", calendarId, duplicate.remoteHref)
+                    tx.exec("DELETE FROM todos WHERE id = ?", duplicate.id)
+                }
+            }
+            val equivalent = candidates.singleOrNull()?.takeIf { it.uid == uid && !it.isQuarantined && incomingValid }
+            if (literal == null && candidates.isNotEmpty() && equivalent == null && candidates.size == 1) {
+                tx.requestTodoReconcile(calendarId)
+                return@transaction TodoUpsertResult.SkippedDirty(candidates.first())
+            }
+            val existing = if (candidates.size > 1) tx.todoCandidates(calendarId, remoteHref).singleOrNull() else literal ?: equivalent
             if (existing == null) {
                 val created = TodoRecord(
                     id = ids(),
@@ -474,18 +641,22 @@ class TodoRepository(
             }
 
             if (existing.syncStatus == ResourceSyncStatus.CLEAN) {
-                if (existing.etag == etag && existing.icalendarData == icalendarData && existing.quarantineReason == null) {
+                if (existing.remoteHref == remoteHref && existing.etag == etag && existing.icalendarData == icalendarData && existing.quarantineReason == null) {
                     if (!etag.isNullOrBlank() && contentFp.isNotBlank()) {
                         safety.recordTagPairInTx(tx, existing.id, remoteHref, etag, contentFp, source, 0L)
                     }
                     return@transaction TodoUpsertResult.Unchanged(existing)
+                }
+                if (existing.remoteHref != remoteHref) {
+                    tx.exec("DELETE FROM todo_tag_pairs WHERE todo_id = ?", existing.id)
+                    tx.exec("DELETE FROM collection_resource_index WHERE calendar_id = ? AND remote_href = ? AND component_kind = 'VTODO'", calendarId, existing.remoteHref)
                 }
                 if (etag != existing.etag) {
                     safety.reclaimOtherTagPairsInTx(tx, existing.id, remoteHref, etag)
                 }
                 tx.exec(
                     """UPDATE todos
-                       SET uid = ?, etag = ?, icalendar_data = ?, quarantine_reason = NULL,
+                       SET uid = ?, remote_href = ?, etag = ?, icalendar_data = ?, quarantine_reason = NULL,
                            summary = ?, description = ?, status = ?, percent_complete = ?, priority = ?,
                            dtstart_is_all_day = ?, dtstart_epoch_ms = ?, dtstart_date = ?, duration_spec = ?,
                            due_is_all_day = ?, due_epoch_ms = ?, due_date = ?, effective_due_epoch_ms = ?,
@@ -496,6 +667,7 @@ class TodoRepository(
                            last_error = NULL, deleted_at_ms = NULL, updated_at_ms = ?
                        WHERE id = ?""",
                     uid,
+                    remoteHref,
                     etag,
                     icalendarData,
                     fields.summary,
@@ -572,12 +744,23 @@ class TodoRepository(
         uid: String? = null,
         summary: String = "",
         contentFp: String? = null,
+        fullLiveHrefs: Set<String>? = null,
     ): TodoRecord {
         require(remoteHref.isNotBlank()) { "remoteHref 不能为空" }
         require(reason.isNotBlank()) { "quarantineReason 不能为空" }
         val now = clock()
         return db.transaction { tx ->
-            val existing = tx.selectTodoByHref(calendarId, remoteHref)
+            val literal = tx.selectTodoByHref(calendarId, remoteHref)
+            var candidates = tx.todoCandidates(calendarId, remoteHref)
+            if (literal == null && candidates.size == 1 &&
+                !(candidates[0].isQuarantined && uid != null && candidates[0].uid == uid) &&
+                tx.discardAbsentAlias(candidates[0], remoteHref, fullLiveHrefs)) candidates = emptyList()
+            val equivalent = candidates.singleOrNull()?.takeIf { it.isQuarantined && uid != null && it.uid == uid }
+            if (literal == null && candidates.isNotEmpty() && equivalent == null) {
+                tx.requestTodoReconcile(calendarId)
+                return@transaction candidates.first()
+            }
+            val existing = literal ?: equivalent
             if (existing != null && existing.syncStatus != ResourceSyncStatus.CLEAN && !existing.isQuarantined) {
                 return@transaction existing
             }
@@ -626,12 +809,17 @@ class TodoRepository(
                 }
                 created
             } else {
+                if (existing.remoteHref != remoteHref) {
+                    tx.exec("DELETE FROM todo_tag_pairs WHERE todo_id = ?", existing.id)
+                    tx.exec("DELETE FROM collection_resource_index WHERE calendar_id = ? AND remote_href = ? AND component_kind = 'VTODO'", calendarId, existing.remoteHref)
+                }
                 tx.exec(
                     """UPDATE todos
-                       SET uid = ?, etag = ?, icalendar_data = ?, quarantine_reason = ?,
+                       SET uid = ?, remote_href = ?, etag = ?, icalendar_data = ?, quarantine_reason = ?,
                            summary = ?, sync_status = ?, last_error = NULL, updated_at_ms = ?
                        WHERE id = ?""",
                     uid,
+                    remoteHref,
                     etag,
                     icalendarData,
                     reason,
@@ -653,6 +841,47 @@ class TodoRepository(
      * - `CLEAN` / `DELETED_LOCAL` 行在删除前将关联的活跃 `todo_recurrence_ops` 标为 `CONFLICT`（防止无外键时静默丢失归档核对）；
      * - 脏行标记 `CONFLICT(remoteDeleted = true)`。
      */
+    /** 全量枚举确认缺席后，按路径组在一个事务里重新检查并处理。 */
+    fun reconcileMissingGroup(calendarId: String, href: String, expected: List<TodoRecord>): Int = db.transaction { tx ->
+        val key = EventRepository.canonicalPathForCompare(href) ?: return@transaction 0
+        val shared = tx.todoPathShared(calendarId, key)
+        val rows = tx.query("$SELECT_TODO WHERE calendar_id = ? AND remote_href IS NOT NULL", calendarId) { it.toTodoRecord() }
+            .filter { if (shared) it.remoteHref == href else EventRepository.canonicalPathForCompare(it.remoteHref) == key }
+        if (rows.toSet() != expected.toSet()) { tx.requestTodoReconcile(calendarId); return@transaction 0 }
+        fun matches(path: String?): Boolean = path != null && if (shared) path == href else EventRepository.canonicalPathForCompare(path) == key
+        val moveSources = tx.query("SELECT old_remote_href FROM todo_outbox WHERE old_calendar_id = ? AND op_kind = ?", calendarId, ResourceOpKind.MOVE.storageKey) { it.stringOrNull(0) }
+        val activePaths = tx.query("SELECT master_href, archive_href FROM todo_recurrence_ops WHERE origin_calendar_id = ? AND state != ?", calendarId, TodoRecurrenceOpState.DONE.storageKey) { it.stringOrNull(0) to it.stringOrNull(1) }
+        if (moveSources.any(::matches) || activePaths.any { matches(it.first) || matches(it.second) }) return@transaction 0
+        var affected = 0
+        for (row in rows) {
+            val op = tx.selectTodoOutbox(row.id)
+            if (tx.query("SELECT 1 FROM todo_recurrence_ops WHERE state != ? AND (master_todo_id = ? OR archive_todo_id = ?) LIMIT 1", TodoRecurrenceOpState.DONE.storageKey, row.id, row.id) { it.long(0) }.isNotEmpty()) continue
+            when (row.syncStatus) {
+                ResourceSyncStatus.CLEAN -> {
+                    if (op != null || tx.query("SELECT 1 FROM todo_put_attempts WHERE todo_id = ? AND result NOT IN ('CONFIRMED', 'REJECTED') UNION ALL SELECT 1 FROM todo_recreate_baselines WHERE todo_id = ? UNION ALL SELECT 1 FROM todo_tag_pairs WHERE todo_id = ? AND source = 'USER_OVERRIDE' LIMIT 1", row.id, row.id, row.id) { it.long(0) }.isNotEmpty()) continue
+                    tx.removeTodoRemindersAndIndex(row)
+                    tx.exec("DELETE FROM todos WHERE id = ?", row.id)
+                    affected++
+                }
+                ResourceSyncStatus.DELETED_LOCAL -> {
+                    if (op != null && (op.opKind != ResourceOpKind.DELETE || (op.oldCalendarId != null && op.oldCalendarId != calendarId))) continue
+                    if (tx.query("SELECT 1 FROM todo_put_attempts WHERE todo_id = ? AND result = ? LIMIT 1", row.id, ResourcePutResult.UNKNOWN.name) { it.long(0) }.isNotEmpty()) continue
+                    tx.exec("DELETE FROM todos WHERE id = ?", row.id)
+                    affected++
+                }
+                ResourceSyncStatus.MODIFIED_LOCAL, ResourceSyncStatus.CONFLICT, ResourceSyncStatus.ERROR -> {
+                    if (op != null && op.opKind != ResourceOpKind.UPDATE && op.opKind != ResourceOpKind.DELETE) continue
+                    if (row.syncStatus != ResourceSyncStatus.CONFLICT || !row.conflictRemoteDeleted) {
+                        tx.exec("UPDATE todos SET sync_status = ?, conflict_remote_ics = NULL, conflict_remote_etag = NULL, conflict_remote_href = ?, conflict_remote_deleted = 1, updated_at_ms = ? WHERE id = ?", ResourceSyncStatus.CONFLICT.storageKey, row.remoteHref, clock(), row.id)
+                        affected++
+                    }
+                }
+                ResourceSyncStatus.NEW_LOCAL -> Unit
+            }
+        }
+        affected
+    }
+
     fun markDeletedRemote(
         calendarId: String,
         remoteHref: String,
@@ -660,7 +889,9 @@ class TodoRepository(
     ): TodoRecord? {
         val now = clock()
         return db.transaction { tx ->
-            val existing = tx.selectTodoByHref(calendarId, remoteHref) ?: return@transaction null
+            val candidates = tx.todoCandidates(calendarId, remoteHref)
+            if (candidates.size > 1) { tx.requestTodoReconcile(calendarId); return@transaction null }
+            val existing = tx.selectTodoByHref(calendarId, remoteHref) ?: candidates.singleOrNull() ?: return@transaction null
             when (existing.syncStatus) {
                 ResourceSyncStatus.CLEAN -> {
                     tx.markActiveRecurrenceOpsConflictInTx(existing.id, DEFAULT_REMOTE_MASTER_DELETED_REASON, now)
@@ -715,8 +946,10 @@ class TodoRepository(
             }
             tx.requireUserTodoWritable(existing.calendarId)
             if (existing.conflictRemoteDeleted) {
+                check(existing.deletedAtMs == null) { "本地和远端均已删除，请接受删除" }
                 val recreateHref = newTargetHrefForRecreate ?: existing.remoteHref
                     ?: throw IllegalStateException("远端已删重建时必须提供目标 href")
+                check(tx.isDirectTodoMember(existing.calendarId, recreateHref)) { "冲突路径不属于当前清单" }
                 tx.exec(
                     """UPDATE todos
                        SET remote_href = NULL, etag = NULL, version = version + 1,
@@ -741,6 +974,7 @@ class TodoRepository(
             } else {
                 val nextEtag = existing.conflictRemoteEtag ?: existing.etag
                 val nextHref = existing.conflictRemoteHref ?: existing.remoteHref
+                check(nextHref == null || tx.isDirectTodoMember(existing.calendarId, nextHref)) { "冲突路径不属于当前清单" }
                 val isTombstone = existing.deletedAtMs != null
                 val nextStatus = if (isTombstone) ResourceSyncStatus.DELETED_LOCAL else ResourceSyncStatus.MODIFIED_LOCAL
                 tx.exec(
@@ -756,6 +990,11 @@ class TodoRepository(
                     id,
                 )
                 val op = if (isTombstone) {
+                    // 新授权必须替换旧 DELETE 的条件与退避状态，不能沿用旧 ETag。
+                    tx.exec("""UPDATE todo_outbox SET old_remote_href = ?, old_etag = ?,
+                        source_deleted = 0, source_delete_etag = NULL, generation = generation + 1,
+                        attempt_count = 0, last_error = NULL, next_attempt_at_ms = ? WHERE todo_id = ?""",
+                        nextHref, nextEtag, now, id)
                     NewTodoOp.Delete(nextHref, nextEtag)
                 } else {
                     NewTodoOp.Update(existing.calendarId, nextHref)
@@ -770,7 +1009,10 @@ class TodoRepository(
                     nowMs = now,
                 )
                 // 与 ContactRepository 一致：用户明确选择覆盖其看到的远端版本时登记授权配对，推送只凭该强 ETag 作 If-Match。
-                if (!isTombstone && nextHref != null && nextEtag != null && isStrongEtag(nextEtag) &&
+                if (nextHref != null && existing.conflictRemoteIcs != null && (isTombstone || approvedRemoteContentFp != null)) {
+                    safety.recordRecreateBaselineInTx(tx, id, nextHref, existing.conflictRemoteIcs, BaselineKind.CONFIRMED)
+                }
+                if (nextHref != null && nextEtag != null && isStrongEtag(nextEtag) &&
                     !approvedRemoteContentFp.isNullOrBlank()
                 ) {
                     safety.recordTagPairInTx(
@@ -822,7 +1064,9 @@ class TodoRepository(
                 }
             }
             val existing = tx.selectTodoById(id) ?: throw NoSuchElementException("待办不存在：$id")
+            check(existing.deletedAtMs == null) { "已删除待办不能另存副本" }
             tx.requireUserTodoWritable(existing.calendarId, newTask = true)
+            check(tx.isDirectTodoMember(existing.calendarId, newTargetHref)) { "副本路径不属于当前清单" }
             val resolved = tx.applyKeepRemote(id, remoteFields, remoteContentFp, now)
                 ?: throw IllegalStateException("远端已删除，无法在恢复原行的同时另存副本：$id")
             val copy = TodoRecord(
@@ -891,6 +1135,29 @@ class TodoRepository(
      * - 若 `version` 未变（无并发本地编辑）：写入 `remoteHref`/`etag`、置 `CLEAN`、清冲突与错误、登记标签配对、清基线并删除 outbox；
      * - 若 `version` 已变（飞行期间发生本地编辑）：仅推进 `calendarId`/`remoteHref`/`etag` 与标签配对，保持 `MODIFIED_LOCAL` 并确保 outbox 转为 `UPDATE`。
      */
+    /** Atomically release a verified target placeholder and record MOVE target confirmation. */
+    fun confirmMoveTarget(todoId: String, generation: Long, targetHref: String, targetIcs: String, targetEtag: String?): Boolean = db.transaction { tx ->
+        val op = tx.selectTodoOutbox(todoId) ?: return@transaction false
+        val row = tx.selectTodoById(todoId) ?: return@transaction false
+        if (op.generation != generation || op.opKind != ResourceOpKind.MOVE) return@transaction false
+        if ((op.confirmedTargetHref ?: op.targetHref) != targetHref) return@transaction false
+        val fp = resourceFingerprint(targetIcs) ?: return@transaction false
+        if (!validTodoWithUid(targetIcs, row.uid)) return@transaction false
+        if (op.confirmedTargetIcs != null && resourceFingerprint(op.confirmedTargetIcs) != fp) return@transaction false
+        val occupied = (tx.todoCandidates(op.targetCalendarId, targetHref) + listOfNotNull(tx.selectTodoByHref(op.targetCalendarId, targetHref))).distinctBy { it.id }.filter { it.id != todoId }
+        if (occupied.size > 1) return@transaction false
+        val occupant = occupied.singleOrNull()
+        if (occupant != null) {
+            if (!tx.canDiscardDuplicate(occupant) || occupant.uid != row.uid || !validTodoWithUid(occupant.icalendarData, row.uid) || resourceFingerprint(occupant.icalendarData) != fp) return@transaction false
+            if (occupant.remoteHref != targetHref) tx.exec("DELETE FROM collection_resource_index WHERE calendar_id = ? AND remote_href = ? AND component_kind = 'VTODO'", op.targetCalendarId, occupant.remoteHref)
+            tx.exec("DELETE FROM todos WHERE id = ?", occupant.id)
+        }
+        tx.exec("""UPDATE todo_outbox SET confirmed_target_href = ?, confirmed_target_ics = ?,
+            confirmed_target_etag = ?, target_href = NULL WHERE todo_id = ? AND generation = ? AND op_kind = 'MOVE'""",
+            targetHref, targetIcs, targetEtag, todoId, generation)
+        tx.changes() > 0
+    }
+
     fun settlePushSuccess(
         id: String,
         expectedGeneration: Long,
@@ -900,12 +1167,26 @@ class TodoRepository(
         etag: String?,
         contentFp: String?,
         source: TagPairSource = TagPairSource.PUT,
+        verifiedBody: String? = null,
     ): Boolean {
         val now = clock()
         return db.transaction { tx ->
             val currentOutbox = tx.selectTodoOutbox(id) ?: return@transaction false
             if (currentOutbox.generation != expectedGeneration) return@transaction false
             val existing = tx.selectTodoById(id) ?: return@transaction false
+            val occupied = (tx.todoCandidates(calendarId, remoteHref) + listOfNotNull(tx.selectTodoByHref(calendarId, remoteHref))).distinctBy { it.id }.filter { it.id != id }
+            if (occupied.size > 1) { tx.requestTodoReconcile(calendarId); return@transaction false }
+            val occupant = occupied.singleOrNull()
+            if (occupant != null) {
+                val provenBody = verifiedBody ?: existing.icalendarData.takeIf { existing.version == expectedVersion }
+                val provenFp = provenBody?.let(::resourceFingerprint)
+                val matches = tx.canDiscardDuplicate(occupant) && occupant.uid == existing.uid &&
+                    provenBody != null && provenFp != null && resourceFingerprint(occupant.icalendarData) == provenFp &&
+                    validTodoWithUid(provenBody, existing.uid) && validTodoWithUid(occupant.icalendarData, existing.uid)
+                if (!matches) { tx.requestTodoReconcile(calendarId); return@transaction false }
+                if (occupant.remoteHref != remoteHref) tx.exec("DELETE FROM collection_resource_index WHERE calendar_id = ? AND remote_href = ? AND component_kind = 'VTODO'", calendarId, occupant.remoteHref)
+                tx.exec("DELETE FROM todos WHERE id = ?", occupant.id)
+            }
             if (!etag.isNullOrBlank() && !contentFp.isNullOrBlank()) {
                 safety.reclaimOtherTagPairsInTx(tx, id, remoteHref, etag)
                 safety.recordTagPairInTx(tx, id, remoteHref, etag, contentFp, source, expectedGeneration)
@@ -928,6 +1209,9 @@ class TodoRepository(
                 safety.clearRecreateBaselinesInTx(tx, id)
                 tx.exec("DELETE FROM todo_outbox WHERE todo_id = ? AND generation = ?", id, expectedGeneration)
             } else {
+                if (verifiedBody != null && validTodoWithUid(verifiedBody, existing.uid)) {
+                    safety.recordRecreateBaselineInTx(tx, id, remoteHref, verifiedBody, BaselineKind.CONFIRMED)
+                }
                 tx.exec(
                     """UPDATE todos
                        SET calendar_id = ?, remote_href = ?, etag = ?,
@@ -962,6 +1246,29 @@ class TodoRepository(
             }
             true
         }
+    }
+
+    /** Release an obsolete clean alias only after a complete listing proves one live spelling. */
+    fun releaseFullPullPlaceholder(calendarId: String, href: String, body: String, liveHrefs: Set<String>): Boolean = db.transaction { tx ->
+        val key = EventRepository.canonicalPathForCompare(href) ?: return@transaction false
+        if (!tx.isDirectTodoMember(calendarId, href) || tx.todoPathShared(calendarId, key) ||
+            liveHrefs.count { EventRepository.canonicalPathForCompare(it) == key } != 1) return@transaction false
+        val rows = tx.todoCandidates(calendarId, href)
+        if (rows.size != 2) return@transaction false
+        val row = rows.singleOrNull { it.syncStatus == ResourceSyncStatus.MODIFIED_LOCAL || it.syncStatus == ResourceSyncStatus.DELETED_LOCAL } ?: return@transaction false
+        val op = tx.selectTodoOutbox(row.id) ?: return@transaction false
+        if (op.opKind != ResourceOpKind.UPDATE && op.opKind != ResourceOpKind.DELETE) return@transaction false
+        val actualHref = if (op.opKind == ResourceOpKind.DELETE) op.oldRemoteHref ?: row.remoteHref else op.targetHref ?: row.remoteHref
+        if (row.calendarId != calendarId || actualHref != href || row.remoteHref != href) return@transaction false
+        val fp = resourceFingerprint(body) ?: return@transaction false
+        if (!validTodoWithUid(body, row.uid)) return@transaction false
+        if (tx.query("SELECT icalendar_data FROM todo_recreate_baselines WHERE todo_id = ? AND href = ? AND kind = 'CONFIRMED'", row.id, href) { it.string(0) }.none { resourceFingerprint(it) == fp }) return@transaction false
+        val occupant = rows.single { it.id != row.id }
+        if (!tx.canDiscardDuplicate(occupant) || occupant.uid != row.uid || !validTodoWithUid(occupant.icalendarData, row.uid)) return@transaction false
+        tx.exec("DELETE FROM collection_resource_index WHERE calendar_id = ? AND remote_href = ? AND component_kind = 'VTODO'", calendarId, occupant.remoteHref)
+        tx.exec("DELETE FROM todos WHERE id = ?", occupant.id)
+        tx.exec("UPDATE todo_outbox SET next_attempt_at_ms = 0 WHERE todo_id = ? AND generation = ?", row.id, op.generation)
+        true
     }
 
     /** 推送遇远端冲突（412 / 远端已删 / 语义分叉）：受 outbox generation 护栏保护。 */
@@ -1284,6 +1591,10 @@ class TodoRepository(
             "待办当前不是冲突/错误状态：${existing.syncStatus}"
         }
         requireUserTodoWritable(existing.calendarId)
+        val conflictHref = existing.conflictRemoteHref ?: existing.remoteHref
+        check(conflictHref == null || isDirectTodoMember(existing.calendarId, conflictHref)) { "冲突路径不属于当前清单" }
+        // 释放在途路径后重读曾被过滤的成员，即使服务器的 ctag 没有变化。
+        requestTodoReconcile(existing.calendarId)
         exec("DELETE FROM todo_outbox WHERE todo_id = ?", id)
         safety.clearPutAttemptsInTx(this, id)
         safety.clearRecreateBaselinesInTx(this, id)
@@ -1420,6 +1731,15 @@ interface TodoListContents {
     fun countByCalendar(tx: SqlTx, calendarId: String): Long
     fun hasConflicts(tx: SqlTx, calendarId: String): Boolean
 }
+
+private fun TodoRecord.fields() = TodoFields(
+    summary = summary, description = description, status = status, percentComplete = percentComplete,
+    priority = priority, dtstartIsAllDay = dtstartIsAllDay, dtstartEpochMs = dtstartEpochMs,
+    dtstartDate = dtstartDate, durationSpec = durationSpec, dueIsAllDay = dueIsAllDay,
+    dueEpochMs = dueEpochMs, dueDate = dueDate, effectiveDueEpochMs = effectiveDueEpochMs,
+    timezoneId = timezoneId, isFloating = isFloating, completedAtMs = completedAtMs,
+    parentUid = parentUid, rrule = rrule, reminderMinutes = reminderMinutes,
+)
 
 private const val TODO_COLUMNS =
     "id, calendar_id, uid, remote_href, etag, version, icalendar_data, " +

@@ -44,6 +44,11 @@ class TodoListDeleteRecoveryTest {
                 val repo = CalendarRepository(db)
                 assertTrue(repo.pendingDeletes("single", 1).isEmpty())
                 assertTrue(repo.get("old")!!.remoteMissing)
+                // v11 要求先完成一次待办全量核对，再允许发起清单删除。
+                val pending = repo.get("c")!!
+                assertFalse(pending.todosInitialized)
+                assertFalse(db.transaction { repo.beginDeleteVerification(it, pending, 1) })
+                db.transaction { it.exec("UPDATE calendars SET todos_initialized = 1 WHERE id = 'c'") }
                 val row = repo.get("c")!!
                 assertTrue(db.transaction { repo.beginDeleteVerification(it, row, 1) })
                 assertFalse(db.transaction { repo.deleteEmptyFrozen(it, "c", "/dav/c/") })

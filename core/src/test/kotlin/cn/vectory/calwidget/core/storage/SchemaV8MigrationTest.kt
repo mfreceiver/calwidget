@@ -60,8 +60,8 @@ class SchemaV8MigrationTest {
     fun freshInstallMigratesToV8WithNewColumnsAndDefaults() {
         JdbcSqlDatabase(":memory:").use { db ->
             SchemaMigrator.migrate(db)
-            assertEquals(10, Schema.VERSION)
-            assertEquals(10, db.userVersion())
+            assertEquals(11, Schema.VERSION)
+            assertEquals(Schema.VERSION, db.userVersion())
             val calendarColumns = columns(db, "calendars")
             assertTrue(calendarColumns.containsAll(listOf("declared_components", "channel_revision", "todo_compat", "remote_missing")))
             assertTrue(columns(db, "addressbooks").containsAll(listOf("is_visible", "local_color")))
@@ -79,7 +79,7 @@ class SchemaV8MigrationTest {
             assertTrue(repo.markRemoteMissing("cal-new", false)!!.remoteMissing)
             // 重复打开（ensureCurrentOnOpen）幂等：列不重复、版本不变
             SchemaMigrator.ensureCurrentOnOpen(db)
-            assertEquals(10, db.userVersion())
+            assertEquals(Schema.VERSION, db.userVersion())
             assertEquals(calendarColumns, columns(db, "calendars"))
         }
     }
@@ -105,7 +105,7 @@ class SchemaV8MigrationTest {
             seedV7Calendar(tx, "c-both-on", "VEVENT,VTODO", eventsEnabled = 0, todosEnabled = 1)
         }.use { db ->
             SchemaMigrator.migrate(db)
-            assertEquals(10, db.userVersion())
+            assertEquals(Schema.VERSION, db.userVersion())
             assertEquals("LEGACY", compatOf(db, "c-unknown-on"))
             assertEquals("LEGACY", compatOf(db, "c-unknown-off-rows"))
             assertEquals("LEGACY", compatOf(db, "c-unknown-off-deleted"))
@@ -142,7 +142,7 @@ class SchemaV8MigrationTest {
             }
             SchemaMigrator.ensureCurrentOnOpen(db)
             SchemaMigrator.migrate(db)
-            assertEquals(10, db.userVersion())
+            assertEquals(Schema.VERSION, db.userVersion())
             assertEquals("OFF", compatOf(db, "c-a"))
             assertEquals("LEGACY", compatOf(db, "c-b"))
         }

@@ -1,7 +1,6 @@
 package cn.vectory.calwidget.core.storage
 
 import cn.vectory.calwidget.core.caldav.EtagNormalizer
-import cn.vectory.calwidget.core.caldav.HrefNormalizer
 import cn.vectory.calwidget.core.ical.DefaultIcsEditor
 import cn.vectory.calwidget.core.ical.EventIndex
 import cn.vectory.calwidget.core.ical.IcsDocument
@@ -117,7 +116,7 @@ internal class SeriesMutations(
                 val target = queued?.targetHref
                 if (submitted != null && target != null) {
                     val origin = tx.query("SELECT server_url FROM accounts WHERE id = ?", calendar.accountId) { it.string(0) }.single()
-                    if (HrefNormalizer.canonicalize(target, origin) != submitted.href) return@transaction MutationResult.RefreshRequired
+                    if (storedMemberPath(target, origin) != submitted.href) return@transaction MutationResult.RefreshRequired
                 }
                 if (queued?.oldCalendarId?.let { tx.selectCalendarById(it)?.isReadonly != false } == true) {
                     return@transaction MutationResult.ReadOnly

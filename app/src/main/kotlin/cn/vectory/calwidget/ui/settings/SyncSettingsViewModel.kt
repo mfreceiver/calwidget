@@ -114,7 +114,7 @@ class SyncSettingsViewModel @Inject constructor(
                 val todoPending = TodoOutboxRepository(db).listAll().size
                 val contactPending = ContactOutboxRepository(db).listAll().size
                 val todoConflicts = queryCount(
-                    "SELECT COUNT(*) FROM todos WHERE deleted_at_ms IS NULL AND sync_status IN ('CONFLICT', 'ERROR')",
+                    "SELECT COUNT(*) FROM todos WHERE sync_status IN ('CONFLICT', 'ERROR')",
                 )
                 val contactConflicts = queryCount(
                     "SELECT COUNT(*) FROM contacts WHERE deleted_at_ms IS NULL AND (sync_status IN ('CONFLICT', 'ERROR') OR system_conflict_snapshot_json IS NOT NULL)",
