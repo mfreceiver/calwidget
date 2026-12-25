@@ -1,5 +1,7 @@
 # CalWidget
 
+[![Release](https://img.shields.io/github/v/release/mfreceiver/calwidget?display_name=tag&sort=semver)](https://github.com/mfreceiver/calwidget/releases)
+
 面向小米 HyperOS 4（Android 14+）的个人自用 CalDAV 日历与桌面挂件应用（`cn.vectory.calwidget`）。
 
 - **同步对端**：直连自建 Radicale（单账户、多日历），本地 SQLite 优先缓存 + 双向同步。
