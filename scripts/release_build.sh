@@ -279,17 +279,9 @@ fi
 pass "版本单调性预检通过"
 
 # ═══ 7. notes 必须已写入 CHANGELOG（强制变更日志纪律；--allow-dirty 仅告警）═════════════════════
-# 兼容 Keep a Changelog 两种标题：`## [X.Y.Z]` 与 `## [X.Y.Z] - YYYY-MM-DD`
-extract_notes() {
-  awk -v tag="## [$VERSION_NAME]" '
-    !insec && ($0 == tag || index($0, tag " - ") == 1) { insec = 1; next }
-    insec && /^## \[/ { exit }
-    insec { print }
-  ' "$CHANGELOG_FILE" | sed -e :a -e '/^\n*$/{$d;N;ba' -e '}'
-}
-NOTES=$(extract_notes)
-if [[ -z "${NOTES//[[:space:]]/}" ]]; then
-  if (( ALLOW_DIRTY )); then warn "CHANGELOG.md 缺少 '## [$VERSION_NAME]' 小节（正式发版前必须补齐）"; NOTES="(未提供)"; else fail "CHANGELOG.md 缺少 '## [$VERSION_NAME]' 小节：请先写变更日志"; fi
+# 从对应版本提取正文，拒绝空小节、空标题和常见占位文字。
+if ! NOTES=$(python3 "$REPO_ROOT/scripts/extract_release_notes.py" "$CHANGELOG_FILE" "$VERSION_NAME"); then
+  if (( ALLOW_DIRTY )); then warn "CHANGELOG.md 中的 $VERSION_NAME 发布说明无效（正式发版前必须补齐）"; NOTES="(未提供)"; else fail "CHANGELOG.md 中的 $VERSION_NAME 发布说明无效"; fi
 fi
 fi  # ! PUBLISH_ONLY（第 6–7 节结束）
 

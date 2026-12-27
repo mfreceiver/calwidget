@@ -14,7 +14,7 @@
 | `scripts/release_assert_apk.sh <apk> <X.Y.Z> <versionCode> <certSha256> <abi>` | 产物断言：签名可验证、**恰好 1 个签名者**、证书 SHA256 等于钉定值、拒绝 `CN=Android Debug`、拒绝 debuggable、包名/版本号/`INTERNET` 权限、ABI 集合精确等于 `arm64-v8a`（aapt 与 ZIP 目录双向校验，拒绝 0 字节 `.so`） |
 | `scripts/release-blockers.txt` | 发版阻断清单：除注释/空行外任一行都是阻断项，**所有模式**（含 `--allow-dirty`、`--publish-only`）读取并 fail-closed；文件缺失、含 NUL 或非 UTF-8 同样退出；**没有绕过开关** |
 | `scripts/release-version-history.txt` | 版本历史基线：每行 `<versionCode> <X.Y.Z>`，由脚本追加 + 提交，禁止手工编辑 |
-| `CHANGELOG.md` | Keep a Changelog；发版前必须有 `## [X.Y.Z]` 小节，脚本据此生成 release notes（缺失即拒绝） |
+| `CHANGELOG.md` | Keep a Changelog；发版前必须有 `## [X.Y.Z]` 小节，脚本据此生成 release notes（缺失、为空或仅含占位文字时拒绝正式发版；`--allow-dirty` 候选仅警告） |
 | `release/`（gitignored） | 只保留**最新**版本的 `CalWidget-<X.Y.Z>.apk`、`CalWidget-<X.Y.Z>.md`（notes）与 `SHA256SUMS` |
 | `log/release-evidence/`（gitignored） | 每次发版的完整 Gradle 日志 + 测试/lint 计数摘要，仅本地留存 |
 
