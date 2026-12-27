@@ -102,6 +102,7 @@ internal fun YearPicker(
     ) { padding ->
         HorizontalPager(
             state = pager,
+            flingBehavior = calendarFlingBehavior(pager),
             beyondViewportPageCount = 1,
             key = paging::yearFor,
             modifier = Modifier.fillMaxSize().padding(padding),

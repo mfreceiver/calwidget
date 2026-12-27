@@ -125,6 +125,35 @@ class AgendaJumpTest {
     }
 
     @Test
+    fun interruptedExitRestoresLayerFromCurrentOffset() {
+        val host = Host(LocalDate.of(2026, 11, 30), distance = 100, direction = -1)
+        mount(host)
+        val origin = markerY("列表")
+        compose.mainClock.autoAdvance = false
+        try {
+            compose.onNodeWithText("今").performClick()
+            advanceUntil("准备请求") { host.request != null }
+            host.gate.complete(Unit)
+            advanceUntil("列表移出") { markerY("列表") > origin + 8f }
+            val before = markerY("列表")
+            // 只注入越过触摸阈值的一步，长 swipe 会推进测试时钟，错过接管帧。
+            compose.onNodeWithTag("固定视口").performTouchInput {
+                down(center)
+                moveTo(center.copy(y = height * 0.25f), delayMillis = 1)
+                up()
+            }
+            compose.mainClock.advanceTimeByFrame()
+            val after = markerY("列表")
+            assertTrue("接管时应保留当前位移，接管前 $before，接管后 $after", after > origin && after <= before + 1f)
+            compose.mainClock.advanceTimeBy(160)
+            assertEquals(origin, markerY("列表"), 1f)
+            assertEquals(0, host.commits)
+        } finally {
+            compose.mainClock.autoAdvance = true
+        }
+    }
+
+    @Test
     fun dragOnCommitFrameHandsOffToDestinationOnce() {
         val host = Host(LocalDate.of(2026, 11, 30), distance = 100, direction = -1)
         mount(host)

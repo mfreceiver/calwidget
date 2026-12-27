@@ -128,7 +128,13 @@ internal fun WeekPager(
         onPageSettled = { page, target -> onSettled(paging.dateFor(page), target) },
         onJumpConsumed = onJumpConsumed,
     )
-    HorizontalPager(state = pagerState, beyondViewportPageCount = 1, key = { it }, modifier = modifier) { page ->
+    HorizontalPager(
+        state = pagerState,
+        flingBehavior = calendarFlingBehavior(pagerState),
+        beyondViewportPageCount = 1,
+        key = { it },
+        modifier = modifier,
+    ) { page ->
         val weekStart = paging.dateFor(page)
         WeekView(
             weekStart = weekStart,

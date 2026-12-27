@@ -180,6 +180,12 @@ private class AgendaTransition(val request: AgendaJumpRequest, val animate: Bool
     var interrupted by mutableStateOf(false)
 }
 
+// 接管时只保留画面尚未恢复的比例，不再持有定位请求或改变列表滚动位置。
+private class AgendaRecovery(motion: AgendaTransition) {
+    val direction = if (motion.entering) motion.request.direction else -motion.request.direction
+    val remaining = Animatable(if (motion.entering) 1f - motion.progress.value else motion.progress.value)
+}
+
 /** 透明时按最新的目标键落位。换测量期间若同步把组头改成提示行，继续按新键查找。 */
 private suspend fun placeAgendaTarget(
     listState: LazyListState,
@@ -257,6 +263,13 @@ internal fun AgendaList(
     }
     var transition by remember { mutableStateOf<AgendaTransition?>(null) }
 
+    var recovery by remember { mutableStateOf<AgendaRecovery?>(null) }
+    LaunchedEffect(recovery) {
+        val active = recovery ?: return@LaunchedEffect
+        active.remaining.animateTo(0f, tween(100, easing = LinearOutSlowInEasing))
+        if (recovery === active) recovery = null
+    }
+
     LaunchedEffect(jump) {
         val target = jump?.coerceIn(pageableRange(CalendarViewMode.LIST, state.weekStartDay())) ?: return@LaunchedEffect
         if (pending?.date != target) {
@@ -291,6 +304,7 @@ internal fun AgendaList(
             while (pending === request) {
                 val prepared = latestCallbacks.prepareJump(request) ?: return@LaunchedEffect
                 if (pending !== request) return@LaunchedEffect
+                recovery = null
                 transition = motion
                 if (animate) {
                     motion.progress.animateTo(1f, tween(100, easing = FastOutLinearInEasing))
@@ -331,6 +345,7 @@ internal fun AgendaList(
             if (motion?.handingOff == true) {
                 motion.interrupted = true
             } else {
+                if (motion?.animate == true) recovery = AgendaRecovery(motion)
                 pending = null
             }
         }
@@ -401,6 +416,14 @@ internal fun AgendaList(
             state = listState,
             modifier = Modifier.fillMaxSize().graphicsLayer {
                 val motion = transition?.takeIf { it.animate && it.request === pending }
+                val distance = min(size.height * 0.12f, 48.dp.toPx())
+                val restoring = recovery
+                if (restoring != null) {
+                    val remaining = restoring.remaining.value
+                    alpha = 1f - remaining
+                    translationY = restoring.direction * distance * remaining
+                    return@graphicsLayer
+                }
                 val progress = motion?.progress?.value ?: 0f
                 val entering = motion?.entering == true
                 alpha = when {
@@ -409,7 +432,7 @@ internal fun AgendaList(
                     entering -> progress
                     else -> 1f - progress
                 }
-                translationY = agendaJumpOffset(motion?.request?.direction ?: 0, min(size.height * 0.12f, 48.dp.toPx()), progress, entering)
+                translationY = agendaJumpOffset(motion?.request?.direction ?: 0, distance, progress, entering)
             }.testTag("列表"),
             contentPadding = PaddingValues(bottom = 96.dp),
         ) {

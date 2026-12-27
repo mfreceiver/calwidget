@@ -1,12 +1,22 @@
 package cn.vectory.calwidget.ui.calendar
 
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.pager.PagerDefaults
 import androidx.compose.foundation.pager.PagerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import java.time.LocalDate
+
+// 保留 Pager 的样条衰减、速度判向和单页限制。慢拖过三分之一即可翻页，松手从当前速度无回弹地吸附。
+@Composable
+internal fun calendarFlingBehavior(state: PagerState) = PagerDefaults.flingBehavior(
+    state = state,
+    snapPositionalThreshold = 1f / 3f,
+    snapAnimationSpec = spring(stiffness = 700f, visibilityThreshold = 1f),
+)
 
 /**
  * 「今」/ 外部跳转的三个分支（月、周 Pager 共用，docs/DESIGN.md §7.1）：

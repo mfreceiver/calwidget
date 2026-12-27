@@ -39,6 +39,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipe
 import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.unit.Density
@@ -203,6 +204,25 @@ class CalendarInteractionsTest {
                 val cell = monthCell(today).assertIsDisplayed().getUnclippedBoundsInRoot()
                 assertTrue("网格应完整落在悬浮按钮上方：$cell vs $fab", cell.bottom <= fab.top + 1.dp)
             }
+        }
+    }
+
+    @Test
+    fun slowMonthDragSnapsBackOrAdvancesByDistance() {
+        grantNotifications()
+        val today = LocalDate.now()
+        ActivityScenario.launch(MainActivity::class.java).use {
+            val initial = monthPage(today).getUnclippedBoundsInRoot().left
+            fun drag(fraction: Float) {
+                monthPage(today).performTouchInput {
+                    val start = center.copy(x = width * 0.8f)
+                    swipe(start, start.copy(x = start.x - width * fraction), durationMillis = 1800)
+                }
+            }
+            drag(0.2f)
+            assertEquals(initial.value, monthPage(today).getUnclippedBoundsInRoot().left.value, 1f)
+            drag(0.42f)
+            assertEquals(initial.value, monthPage(today.plusMonths(1)).getUnclippedBoundsInRoot().left.value, 1f)
         }
     }
 

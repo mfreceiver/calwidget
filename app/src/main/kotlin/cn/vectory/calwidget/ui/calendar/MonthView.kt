@@ -150,7 +150,13 @@ internal fun MonthPager(
         onJumpConsumed = onJumpConsumed,
     )
     val weekStart = state.weekStartDay()
-    HorizontalPager(state = pagerState, beyondViewportPageCount = 1, key = { it }, modifier = modifier) { page ->
+    HorizontalPager(
+        state = pagerState,
+        flingBehavior = calendarFlingBehavior(pagerState),
+        beyondViewportPageCount = 1,
+        key = { it },
+        modifier = modifier,
+    ) { page ->
         val month = YearMonth.from(PagerEpoch.monthFor(page))
         val weeks = remember(month, weekStart) { MonthGrid.cells(month, weekStart) }
         MonthView(
