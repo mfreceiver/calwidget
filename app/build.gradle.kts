@@ -182,6 +182,11 @@ kotlin {
 }
 
 dependencies {
+    // Hilt 的 Java 注解处理器需要读取 Kotlin 2.5 元数据。
+    constraints {
+        annotationProcessor("org.jetbrains.kotlin:kotlin-metadata-jvm:${libs.versions.kotlin.get()}")
+    }
+
     implementation(project(":core"))
 
     // AndroidX 基础

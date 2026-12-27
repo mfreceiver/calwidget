@@ -6,7 +6,7 @@ group = "cn.vectory.calwidget.buildlogic"
 
 dependencies {
     // 与 libs.versions.toml 的 kotlin 版本保持一致
-    implementation("org.jetbrains.kotlin:kotlin-gradle-plugin:2.4.21")
+    implementation("org.jetbrains.kotlin:kotlin-gradle-plugin:2.5.0")
     testImplementation(gradleTestKit())
     testImplementation("junit:junit:4.13.2")
     testImplementation(kotlin("test"))

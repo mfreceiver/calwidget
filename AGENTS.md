@@ -14,12 +14,12 @@
 
 所有工具链与库版本严格对齐本机 `~/home_projects/dshdroid`（桌面挂件补充对齐 `~/home_projects/miwidget`）：
 
-- **构建工具链**：Gradle `9.8.2` + AGP `9.4.1` + Kotlin `2.4.21` + KSP `2.3.12` + Hilt `2.60.1`。
+- **构建工具链**：Gradle `9.9.4` + AGP `9.5.3` + Kotlin `2.5.0` + KSP `2.3.15` + Hilt `2.61`。
   - `gradle.properties` 显式保留 `android.builtInKotlin=false` 与 `android.newDsl=false`。
   - Kotlin 编译约束：`jvmToolchain(21)`、`jvmTarget = JvmTarget.JVM_17`、`-Xannotation-default-target=param-property`（KSP2 + Hilt 必需）。
   - `settings.gradle.kts` 启用 `foojay-resolver-convention` `0.8.0`，纯 JVM 模块通过 `build-logic` 约定插件统一配置。
 - **核心依赖白名单**：
-  - AndroidX：`core-ktx 1.15.0`、`lifecycle 2.8.7`、`activity-compose 1.9.3`、`appcompat 1.7.0`、`core-splashscreen 1.0.1`、`navigation-compose 2.8.5`、`hilt-navigation-compose 1.2.0`
+  - AndroidX：`core-ktx 1.15.0`、`lifecycle 2.10.0`、`activity-compose 1.9.3`、`appcompat 1.7.0`、`core-splashscreen 1.0.1`、`navigation-compose 2.8.5`、`hilt-navigation-compose 1.2.0`
   - Compose BOM `2025.12.00`（`ui`、`material3`、`material-icons-extended`、`foundation`）
   - 桌面挂件：原生 `AppWidgetProvider` + `RemoteViews` + `RemoteViewsService`，不引入 Jetpack Glance（0.6.7 移除：`LazyColumn` 走平台 `RemoteCollectionItems` 适配器，HyperOS 桌面不渲染）。
   - 网络 / 存储 / 后台：`okhttp 4.12.0`、`kotlinx-coroutines 1.9.0`、`kotlinx-serialization-json 1.7.3`、`datastore-preferences 1.1.1`、`work-runtime-ktx 2.10.0`、`security-crypto 1.1.0`

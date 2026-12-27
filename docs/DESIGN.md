@@ -42,12 +42,12 @@
 
 | 维度 | 版本 / 约定 | 说明 |
 |---|---|---|
-| **Gradle Wrapper** | `9.8.2` + `foojay-resolver-convention 0.8.0` | 与 `dshdroid` 一致 |
-| **AGP / Kotlin** | AGP `9.4.1` / Kotlin `2.4.21` | `gradle.properties` 钉死 `android.builtInKotlin=false` 与 `android.newDsl=false` |
+| **Gradle Wrapper** | `9.9.4` + `foojay-resolver-convention 0.8.0` | 与 `dshdroid` 一致 |
+| **AGP / Kotlin** | AGP `9.5.3` / Kotlin `2.5.0` | `gradle.properties` 钉死 `android.builtInKotlin=false` 与 `android.newDsl=false` |
 | **JDK & Bytecode** | `jvmToolchain(21)` / `jvmTarget = JVM_17` | 编译器加 `-Xannotation-default-target=param-property`（KSP2 + Hilt 必需） |
 | **Android SDK** | `compileSdk = 35`、`minSdk = 34`、`targetSdk = 34` | 面向 HyperOS 4（Android 14+），无旧版历史包袱 |
-| **DI & 编译插件** | KSP `2.3.12`、Hilt `2.60.1`、`hilt-navigation-compose 1.2.0` | 与 `dshdroid` 相同 |
-| **Compose & AndroidX** | Compose BOM `2025.12.00`、`material3`、`material-icons-extended`、`foundation`、`navigation-compose 2.8.5`、`activity-compose 1.9.3`、`lifecycle 2.8.7`、`core-ktx 1.15.0`、`appcompat 1.7.0`、`core-splashscreen 1.0.1` | 与 `dshdroid` 相同 |
+| **DI & 编译插件** | KSP `2.3.15`、Hilt `2.61`、`hilt-navigation-compose 1.2.0` | 与 `dshdroid` 相同 |
+| **Compose & AndroidX** | Compose BOM `2025.12.00`、`material3`、`material-icons-extended`、`foundation`、`navigation-compose 2.8.5`、`activity-compose 1.9.3`、`lifecycle 2.10.0`、`core-ktx 1.15.0`、`appcompat 1.7.0`、`core-splashscreen 1.0.1` | Lifecycle 2.10.0 恢复新版 lint 下的生命周期检查 |
 | **桌面挂件** | 原生 `AppWidgetProvider` + `RemoteViews` + `RemoteViewsService`，不引入第三方库（0.6.7 移除 Jetpack Glance） | 见 §8：Glance 的列表在 HyperOS 上不渲染 |
 | **网络 / 序列化 / 调度 / 存储** | `okhttp 4.12.0`、`kotlinx-coroutines 1.9.0`、`kotlinx-serialization-json 1.7.3`、`datastore-preferences 1.1.1`、`work-runtime-ktx 2.10.0`、`security-crypto 1.1.0` | 凭据放 `EncryptedSharedPreferences`，用户偏好放 DataStore |
 | **SQLite 引擎策略** | 生产：`android.database.sqlite.SQLiteOpenHelper`；JVM 单测：`org.xerial:sqlite-jdbc:3.41.2.2` | 借鉴 `dshdroid` `LedgerSql` 抽象：同一套 SQL DDL/DAO 在真机与纯 JVM 单测跑真 SQLite |
