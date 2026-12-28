@@ -78,7 +78,9 @@ val releaseSigningReady = present(releaseKeystore) &&
 
 android {
     namespace = "cn.vectory.calwidget"
-    compileSdk = 35
+    compileSdk {
+        version = release(37) { minorApiLevel = 2 }
+    }
 
     defaultConfig {
         applicationId = "cn.vectory.calwidget"

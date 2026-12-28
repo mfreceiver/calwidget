@@ -5,7 +5,7 @@
 ## 1. 应用身份与产品基线
 
 - **包名 / ApplicationId**：`cn.vectory.calwidget`（`debug` 构建后缀 `.debug`；`namespace = "cn.vectory.calwidget"`）。
-- **目标平台**：小米 HyperOS 4 手机（Android 14+，`minSdk = 34`，`targetSdk = 34`，`compileSdk = 35`，真机 ABI 为 `arm64-v8a`，模拟器调试 ABI 为 `x86_64`）。
+- **目标平台**：小米 HyperOS 4 手机（Android 14+，`minSdk = 34`，`targetSdk = 34`，`compileSdk = 37.2`，真机 ABI 为 `arm64-v8a`，模拟器调试 ABI 为 `x86_64`）。
 - **语言**：纯中文单语言 UI，不引入多语言切换器。
 - **核心架构**：已发布版本基线为 `0.7.2`；`main` 已完成套件化演进 **S0–S5**（见 [`docs/REQUIREMENTS.md`](docs/REQUIREMENTS.md) §9 与 [`docs/DESIGN.md`](docs/DESIGN.md) §13）：日历继续保持私有 SQLite（**不接入**系统 `CalendarProvider`，不声明日历权限），已落地通讯录 CardDAV 与仅限通讯录的真双向 `SyncAdapter`（`ContactsContract`）、优先独立集合并兼容混合集合的待办 `VTODO`（任务不同步到系统）、统一 `AlarmIdentity` 提醒链（含待办 snooze）、以及 5 个原生 AppWidget 桌面挂件（`RemoteViews` + `RemoteViewsService`：日程 2×2/4×2、待办 2×2/4×2、融合 4×2；不用 Jetpack Glance，其列表在 HyperOS 上不渲染）。模拟器与 HyperOS 4 真机专项验收清单见 [`docs/TODO.md`](docs/TODO.md)。
 - **唯一事实源**：需求以 [`docs/REQUIREMENTS.md`](docs/REQUIREMENTS.md) 为准，技术方案与里程碑以 [`docs/DESIGN.md`](docs/DESIGN.md) 为准。
@@ -19,12 +19,12 @@
   - Kotlin 编译约束：`jvmToolchain(21)`、`jvmTarget = JvmTarget.JVM_17`、`-Xannotation-default-target=param-property`（KSP2 + Hilt 必需）。
   - `settings.gradle.kts` 启用 `foojay-resolver-convention` `0.8.0`，纯 JVM 模块通过 `build-logic` 约定插件统一配置。
 - **核心依赖白名单**：
-  - AndroidX：`core-ktx 1.15.0`、`lifecycle 2.10.0`、`activity-compose 1.9.3`、`appcompat 1.7.0`、`core-splashscreen 1.0.1`、`navigation-compose 2.8.5`、`hilt-navigation-compose 1.2.0`
-  - Compose BOM `2025.12.00`（`ui`、`material3`、`material-icons-extended`、`foundation`）
+  - AndroidX：`core-ktx 1.20.0`、`lifecycle 2.11.1`、`activity-compose 1.13.1`、`appcompat 1.7.0`、`core-splashscreen 1.0.1`、`navigation-compose 2.10.2`、`hilt-navigation-compose 1.2.0`
+  - Compose BOM `2026.12.00`（`ui`、`material3`、`material-icons-extended`、`foundation`）
   - 桌面挂件：原生 `AppWidgetProvider` + `RemoteViews` + `RemoteViewsService`，不引入 Jetpack Glance（0.6.7 移除：`LazyColumn` 走平台 `RemoteCollectionItems` 适配器，HyperOS 桌面不渲染）。
-  - 网络 / 存储 / 后台：`okhttp 4.12.0`、`kotlinx-coroutines 1.9.0`、`kotlinx-serialization-json 1.7.3`、`datastore-preferences 1.1.1`、`work-runtime-ktx 2.10.0`、`security-crypto 1.1.0`
+  - 网络 / 存储 / 后台：`okhttp 4.12.0`、`kotlinx-coroutines 1.11.0`、`kotlinx-serialization-json 1.7.3`、`datastore-preferences 1.3.0`、`work-runtime-ktx 2.10.0`、`security-crypto 1.1.0`
   - 数据库策略：对齐 `dshdroid` 的轻量 SQL 接口模式（生产用 `android.database.sqlite.SQLiteOpenHelper`，JVM 单测用 `org.xerial:sqlite-jdbc:3.41.2.2` 跑真实 SQLite），不引入 Room/ORM 重依赖。
-  - 测试：`junit 4.13.2`、`kotlinx-coroutines-test 1.9.0`、`mockwebserver 4.12.0`、`okhttp-tls 4.12.0`、`androidx-junit 1.3.0`、`espresso-core 3.7.0`、`androidx-test-runner 1.7.0`
+  - 测试：`junit 4.13.2`、`kotlinx-coroutines-test 1.11.0`、`mockwebserver 4.12.0`、`okhttp-tls 4.12.0`、`androidx-junit 1.3.0`、`espresso-core 3.7.0`、`androidx-test-runner 1.7.0`
 - **新增第三方依赖**：必须先征得用户确认（尤其是 iCalendar / RRULE 等外部库；现行方案采用纯 Kotlin 自研无损行保留解析/编辑引擎，零外部 iCalendar 依赖）。
 
 ## 3. 设备使用硬约束（对齐 `dshdroid`）

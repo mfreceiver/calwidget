@@ -9,6 +9,10 @@
 
 ## [Unreleased]
 
+## [1.5.2] - 2026-12-28
+
+- 更新 AndroidX、Compose 和 Kotlin 协程库，编译 SDK 升至 37.2。最低系统要求仍为 Android 14，目标 SDK 保持 34。
+
 ## [1.5.1] - 2026-12-28
 
 - 更新 Android 构建工具链，修复 Hilt 注解处理器读取 Kotlin 2.5 元数据时的兼容性问题。最低系统要求仍为 Android 14。
