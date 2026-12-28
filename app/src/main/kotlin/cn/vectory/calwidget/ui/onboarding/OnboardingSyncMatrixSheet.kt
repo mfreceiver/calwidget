@@ -26,7 +26,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material3.SheetValue
+import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -38,6 +39,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.core.content.edit
 import cn.vectory.calwidget.core.model.AppSettings
 
 /** 首次引导同步矩阵的完成标记（SharedPreferences）。 */
@@ -51,9 +53,7 @@ object OnboardingPrefs {
 
     fun markSyncMatrixDone(context: Context) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean(KEY_SYNC_MATRIX_DONE, true)
-            .apply()
+            .edit { putBoolean(KEY_SYNC_MATRIX_DONE, true) }
     }
 }
 
@@ -77,7 +77,10 @@ fun OnboardingSyncMatrixSheet(
     onConfirm: () -> Unit,
 ) {
     val context = LocalContext.current
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val sheetState = rememberBottomSheetState(
+        initialValue = SheetValue.Hidden,
+        enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+    )
     var permissionHint by remember { mutableStateOf<String?>(null) }
 
     val contactsPermissionLauncher = rememberLauncherForActivityResult(

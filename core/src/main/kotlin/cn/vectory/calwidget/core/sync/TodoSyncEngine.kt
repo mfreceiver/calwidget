@@ -144,7 +144,7 @@ class TodoSyncEngine(
                     tx.exec("UPDATE calendars SET todos_initialized = 0 WHERE id = ? AND todos_enabled = 1", op.targetCalendarId)
                 }
                 try {
-                    if (target != null) verifyOccupied(op, todo, target, state)
+                    verifyOccupied(op, todo, target, state)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {

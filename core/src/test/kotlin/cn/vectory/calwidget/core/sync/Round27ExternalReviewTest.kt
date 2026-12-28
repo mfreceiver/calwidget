@@ -163,8 +163,8 @@ class Round27ExternalReviewTest {
         fake.beforeProcessing = { req ->
             if (req.method == "DELETE" && req.path == home + name && changed == null) {
                 changed = fake.resource(work, name)!!.ics.replace("DTEND;TZID=America/New_York:20260902T080000", "DURATION:P2D")
-                check(changed!!.contains("DURATION:P2D"))
-                fake.putResource(home, name, changed!!)
+                check(changed.contains("DURATION:P2D"))
+                fake.putResource(home, name, changed)
             }
             null
         }
@@ -302,7 +302,7 @@ class Round27ExternalReviewTest {
             if (req.method == "GET" && req.path == work + name && changed == null) {
                 edit(title = "Unsent edit")
                 changed = row.icalendarData
-                fake.putResource(home, name, changed!!)
+                fake.putResource(home, name, changed)
             }
             null
         }

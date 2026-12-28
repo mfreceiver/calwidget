@@ -30,6 +30,7 @@ import java.io.File
  * 用真实 DataStore（临时文件）验证待决清单意图登记的并发语义（sol 审阅 P3-1）：
  * 登记必须是一次原子更新——两个「无意图」的登记只有一个成功，与无关偏好的并发修改互不覆盖。
  */
+@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class SettingsRepositoryConcurrencyTest {
 
     @get:Rule

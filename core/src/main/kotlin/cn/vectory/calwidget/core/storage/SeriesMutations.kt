@@ -173,7 +173,7 @@ internal class SeriesMutations(
         if (queued?.isMoveCleanupOnly == true && submitted == null && event.remoteHref != null) {
             // 仅清理态意味着步骤 1 已获服务器确认：行此刻的正文就是已确认上传的那一份，按「已确认」尝试留痕（不是无结果的投影记录）
             insertPutAttempt(
-                queued, event, event.remoteHref!!, PutCondition.IF_NONE_MATCH_ANY, null, PutResult.CONFIRMED, null, nowMs,
+                queued, event, event.remoteHref, PutCondition.IF_NONE_MATCH_ANY, null, PutResult.CONFIRMED, null, nowMs,
             )?.let { projectPutSubmission(event.id, it) }
         }
         val version = maxOf(nowMs, event.updatedAtMs + 1)

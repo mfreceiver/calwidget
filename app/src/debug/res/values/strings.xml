@@ -1,0 +1,3 @@
+<resources>
+    <string name="widget_gallery_info">"%1$d. %2$s  id=%3$d  bound=%4$b  min=%5$dx%6$dpx  resizeMode=%7$d layout=%8$d"</string>
+</resources>

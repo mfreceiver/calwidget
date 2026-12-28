@@ -10,6 +10,7 @@ import android.os.Bundle
 import android.util.Log
 import android.view.View
 import android.widget.RemoteViews
+import androidx.core.net.toUri
 import cn.vectory.calwidget.R
 import cn.vectory.calwidget.core.domain.WidgetAgendaProjector
 import cn.vectory.calwidget.core.series.DefaultOccurrenceIdCodec
@@ -39,7 +40,7 @@ internal object FusionWidgetRenderer {
         val headerPending = PendingIntent.getActivity(
             ctx,
             widgetChannelRequestCode(appWidgetId, "fusion-header"),
-            Intent(loaded.openMainIntent).setData(Uri.parse("calwidget://widget-header/$appWidgetId/fusion")),
+            Intent(loaded.openMainIntent).setData("calwidget://widget-header/$appWidgetId/fusion".toUri()),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
@@ -56,7 +57,7 @@ internal object FusionWidgetRenderer {
                     PendingIntent.getActivity(
                         ctx,
                         widgetChannelRequestCode(appWidgetId, "fusion-no-account"),
-                        Intent(loaded.openMainIntent).setData(Uri.parse("calwidget://widget-empty/$appWidgetId/fusion-no-account")),
+                        Intent(loaded.openMainIntent).setData("calwidget://widget-empty/$appWidgetId/fusion-no-account".toUri()),
                         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
                     ),
                 )
@@ -72,10 +73,10 @@ internal object FusionWidgetRenderer {
         )
         val serviceIntent = Intent(ctx, FusionListService::class.java)
             .putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, appWidgetId)
-            .apply { data = Uri.parse(toUri(Intent.URI_INTENT_SCHEME)) }
+            .apply { data = toUri(Intent.URI_INTENT_SCHEME).toUri() }
 
         val templateIntent = Intent(ctx, WidgetItemRouterActivity::class.java)
-            .setData(Uri.parse("calwidget://widget-fusion-row/$appWidgetId"))
+            .setData("calwidget://widget-fusion-row/$appWidgetId".toUri())
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
 
         return RemoteViews(ctx.packageName, R.layout.widget_fusion_frame).apply {
@@ -103,7 +104,7 @@ internal object FusionWidgetRenderer {
 
     private fun switchableQuickCreateIntent(ctx: Context, appWidgetId: Int, channelSuffix: String = "add"): Intent =
         Intent(ctx, WidgetQuickCreateActivity::class.java)
-            .setData(Uri.parse(widgetAddDataString(appWidgetId, "${WidgetQuickCreateActivity.MODE_SWITCHABLE}-$channelSuffix")))
+            .setData(widgetAddDataString(appWidgetId, "${WidgetQuickCreateActivity.MODE_SWITCHABLE}-$channelSuffix").toUri())
             .putExtra(WidgetQuickCreateActivity.EXTRA_MODE, WidgetQuickCreateActivity.MODE_SWITCHABLE)
             .putExtra(WidgetQuickCreateActivity.EXTRA_WIDGET_ID, appWidgetId)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS)

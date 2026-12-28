@@ -401,7 +401,7 @@ internal fun ContactRecord.toListItem(addressBook: AddressBookRecord?, settings:
         isConflict = syncStatus == ResourceSyncStatus.CONFLICT,
         addressBookReadonly = addressBook?.isReadonly ?: false,
         sortKey = presentation.sortKey,
-        rawDisplayName = displayName?.takeIf { it.isNotBlank() },
+        rawDisplayName = displayName.takeIf { it.isNotBlank() },
     )
 }
 

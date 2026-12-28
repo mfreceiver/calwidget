@@ -89,7 +89,7 @@ class DefaultSyncEngine(
         // 删除屏障（docs/DESIGN.md §14.5）：todo_outbox 条目已按冻结清单过滤（TodoOutboxRepository.listDue），
         // 引用冻结清单或未决创建路径的重复推进日志由 TodoSyncEngine 按清单跳过，其他清单照常推送。
         val todoPushReport = if (wantsTodos) {
-            todoSync?.pushPending(zoneProvider(), skipCalendarIds = recovery.excludedCalendarIds)
+            todoSync.pushPending(zoneProvider(), skipCalendarIds = recovery.excludedCalendarIds)
         } else {
             null
         }
@@ -1906,7 +1906,7 @@ class DefaultSyncEngine(
             return null
         }
         val protocol = SyncIssue(SyncPhase.PUSH, SyncIssueKind.PROTOCOL)
-        val targetCalendarId = op.targetCalendarId ?: return retryGate(protocol)
+        val targetCalendarId = op.targetCalendarId
         val confirmed = confirmedTarget(current, op, newPath)
         if (confirmed == null) {
             // 未保存获确认正文的遗留清理态：没有独立可信的目标绑定就不能重建删除门禁——保留源副本，落错误提示核对
@@ -2752,7 +2752,7 @@ class DefaultSyncEngine(
             // 不能换来一个授权删除 B 的新 ETag。缺少提交记录 ⇒ 一律按「已变」处理：只沿用墓碑记录的已知 ETag，
             // 步骤 2 的 DELETE 将 412 并进入冲突面板，B 与它的分叉快照都得以保留
             val submitted = outbox.putSubmission(tombstone.id)?.takeIf { submittedHref ->
-                submittedHref.href.let(::canonical) == backupHref?.let(::canonical)
+                submittedHref.href.let(::canonical) == canonical(backupHref)
             }
             val backupUnchanged = submitted != null && sameResource(backup.body, submitted.ics, owner.uid, p.zone)
             val adoptedTag = directStrongEtag(backup)?.takeIf { backupUnchanged } ?: tombstone.etag
@@ -3557,7 +3557,7 @@ class DefaultSyncEngine(
             }
             return
         }
-        if (knownTodo && todoScope && cal.todosEnabled && todoSync != null) {
+        if (knownTodo && todoScope && cal.todosEnabled) {
             countTodoOutcome(todoSync.applyRemoteDelete(cal.id, href), p)
         }
         if (!eventScope || !cal.eventsEnabled) return

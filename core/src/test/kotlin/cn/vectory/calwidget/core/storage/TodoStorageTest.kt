@@ -20,7 +20,7 @@ class TodoStorageTest {
         val row = h.insertRawTodo("repair")
         val base = repairBody(row.uid!!)
         h.db.transaction { it.exec("UPDATE todos SET icalendar_data = ? WHERE id = ?", base, row.id) }
-        h.todos.updateLocal(row.id, repairBody(row.uid!!, "20260202T000000Z"), TodoFields(summary = row.summary))
+        h.todos.updateLocal(row.id, repairBody(row.uid, "20260202T000000Z"), TodoFields(summary = row.summary))
         assertEquals(0, h.todos.repairEmptyUpdates(setOf(row.calendarId)))
         assertNotNull(h.outbox.get(row.id))
         assertEquals(1, h.todos.repairEmptyUpdates())
@@ -36,12 +36,12 @@ class TodoStorageTest {
         val row = h.insertRawTodo("keep")
         val base = repairBody(row.uid!!)
         h.db.transaction { it.exec("UPDATE todos SET icalendar_data = ? WHERE id = ?", base, row.id) }
-        val changed = repairBody(row.uid!!, "20260202T000000Z", "X-PRIVATE:changed\r\n")
+        val changed = repairBody(row.uid, "20260202T000000Z", "X-PRIVATE:changed\r\n")
         h.todos.updateLocal(row.id, changed, TodoFields(summary = row.summary))
         assertEquals(0, h.todos.repairEmptyUpdates())
         assertEquals(changed, h.todos.get(row.id)!!.icalendarData)
         h.db.transaction { tx ->
-            tx.exec("UPDATE todos SET icalendar_data = ? WHERE id = ?", repairBody(row.uid!!, "20260202T000000Z"), row.id)
+            tx.exec("UPDATE todos SET icalendar_data = ? WHERE id = ?", repairBody(row.uid, "20260202T000000Z"), row.id)
             tx.exec("UPDATE calendars SET remote_missing = 1 WHERE id = ?", row.calendarId)
         }
         assertEquals(0, h.todos.repairEmptyUpdates())
@@ -60,7 +60,7 @@ class TodoStorageTest {
         val row = h.insertRawTodo("deleted")
         val base = repairBody(row.uid!!)
         h.db.transaction { it.exec("UPDATE todos SET icalendar_data = ? WHERE id = ?", base, row.id) }
-        h.todos.updateLocal(row.id, repairBody(row.uid!!, "20260202T000000Z"), TodoFields(summary = row.summary))
+        h.todos.updateLocal(row.id, repairBody(row.uid, "20260202T000000Z"), TodoFields(summary = row.summary))
         h.todos.markDeletedRemote(row.calendarId, row.remoteHref!!)
         assertEquals(1, h.todos.repairEmptyUpdates())
         assertNull(h.todos.get(row.id))
@@ -75,7 +75,7 @@ class TodoStorageTest {
             val row = h.insertRawTodo("attempt")
             val base = repairBody(row.uid!!)
             h.db.transaction { it.exec("UPDATE todos SET icalendar_data = ? WHERE id = ?", base, row.id) }
-            h.todos.updateLocal(row.id, repairBody(row.uid!!, "20260202T000000Z"), TodoFields(summary = row.summary))
+            h.todos.updateLocal(row.id, repairBody(row.uid, "20260202T000000Z"), TodoFields(summary = row.summary))
             h.todos.markDeletedRemote(row.calendarId, row.remoteHref!!)
             h.db.transaction { tx ->
                 tx.exec("UPDATE todo_outbox SET attempt_count = 2 WHERE todo_id = ?", row.id)
@@ -100,7 +100,7 @@ class TodoStorageTest {
                 tx.exec("""INSERT INTO todo_put_attempts (todo_id, generation, op_kind, calendar_id, href, icalendar_data, entity_version, cond_kind, result, created_at_ms)
                     VALUES (?, 1, 'CREATE', ?, ?, ?, 1, 'IF_NONE_MATCH', 'CONFIRMED', 1)""", row.id, row.calendarId, row.remoteHref, base)
             }
-            val edit = repairBody(row.uid!!, "20260202T000000Z", if (scenario == "changed") "X-PRIVATE:changed\r\n" else "")
+            val edit = repairBody(row.uid, "20260202T000000Z", if (scenario == "changed") "X-PRIVATE:changed\r\n" else "")
             h.todos.updateLocal(row.id, edit, TodoFields(summary = row.summary))
             val pending = h.outbox.get(row.id)!!
             h.db.transaction { tx ->

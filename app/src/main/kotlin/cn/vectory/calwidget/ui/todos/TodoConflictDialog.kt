@@ -69,7 +69,7 @@ internal fun TodoConflictDialog(todo: TodoRecord, calendar: Calendar?, onDismiss
                     if (calendar?.isReadonly == true) Text("清单只读，暂时无法处理")
                     if (writable) actions.forEach { (action, label) ->
                         if (!(tombstone && (action == Resolution.COPY || deleted && action == Resolution.LOCAL)) &&
-                            (action != Resolution.COPY || (!deleted && calendar?.canWriteTodo(newTask = true) == true))) {
+                            (action != Resolution.COPY || (!deleted && calendar.canWriteTodo(newTask = true)))) {
                             TextButton(onClick = { choice = action }) { Text(if (choice == action) "✓ $label" else label) }
                         }
                     }

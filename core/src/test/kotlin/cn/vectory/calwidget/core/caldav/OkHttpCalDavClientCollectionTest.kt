@@ -464,7 +464,7 @@ class OkHttpCalDavClientCollectionTest {
             assertEquals(1, proxy.requestCount)
             val viaProxy = proxy.takeRequest(5, TimeUnit.SECONDS)!!
             assertEquals("MKCALENDAR", viaProxy.method)
-            assertTrue("代理应收到绝对地址形式：${viaProxy.requestLine}", viaProxy.requestLine!!.startsWith("MKCALENDAR http://"))
+            assertTrue("代理应收到绝对地址形式：${viaProxy.requestLine}", viaProxy.requestLine.startsWith("MKCALENDAR http://"))
             assertNull("不得把账户凭据当作代理凭据发送", viaProxy.getHeader("Proxy-Authorization"))
             assertNull("407 不得触发重发", proxy.takeRequest(300, TimeUnit.MILLISECONDS))
             assertEquals("代理未转发：源服务器收到 0 个写请求", 0, server.requestCount)
@@ -498,7 +498,7 @@ class OkHttpCalDavClientCollectionTest {
             assertEquals(1, proxy.requestCount)
             val connect = proxy.takeRequest(5, TimeUnit.SECONDS)!!
             assertEquals("CONNECT", connect.method)
-            assertTrue(connect.requestLine!!.startsWith("CONNECT dav.invalid:443 "))
+            assertTrue(connect.requestLine.startsWith("CONNECT dav.invalid:443 "))
             assertNull("不得把账户凭据当作代理凭据发送", connect.getHeader("Proxy-Authorization"))
             assertNull("407 不得触发重发", proxy.takeRequest(300, TimeUnit.MILLISECONDS))
         } finally {

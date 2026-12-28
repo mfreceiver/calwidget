@@ -76,7 +76,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.material3.Surface
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -106,10 +106,10 @@ import java.time.ZoneOffset
 @Composable
 fun TodoEditorScreen(
     todoId: String?,
-    handoff: Map<String, String>? = null,
     onSaved: () -> Unit,
     onCancelled: () -> Unit,
     modifier: Modifier = Modifier,
+    handoff: Map<String, String>? = null,
     onOpenTodoLists: () -> Unit = {},
     onOpenTodoSync: () -> Unit = {},
 ) {

@@ -734,8 +734,8 @@ private fun ComponentEditor.setTextProp(name: String, value: String) {
 internal object RecurrenceSlots {
 
     fun compare(icsA: String, icsB: String, uid: String, recurrenceId: String?, systemZone: ZoneId): SlotVerdict = try {
-        val a = Resource(icsA, uid, recurrenceId) ?: return SlotVerdict.Unknown
-        val b = Resource(icsB, uid, recurrenceId) ?: return SlotVerdict.Unknown
+        val a = Resource(icsA, uid, recurrenceId)
+        val b = Resource(icsB, uid, recurrenceId)
         if (recurrenceId == null) return SlotVerdict.Same
         // 同一个 RECURRENCE-ID 字面对应多个 VEVENT：哪一个是这个实例无法确定（资源畸形），不下结论
         if (a.ambiguousLiteral || b.ambiguousLiteral) return SlotVerdict.Unknown

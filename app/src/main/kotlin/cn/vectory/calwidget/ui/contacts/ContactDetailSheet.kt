@@ -5,7 +5,6 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -32,7 +31,7 @@ import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Email
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.LocationOn
-import androidx.compose.material.icons.outlined.Notes
+import androidx.compose.material.icons.automirrored.outlined.Notes
 import androidx.compose.material.icons.outlined.Sms
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.AlertDialog
@@ -47,7 +46,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material3.SheetValue
+import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -60,6 +60,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.net.toUri
 import cn.vectory.calwidget.ui.theme.CalInsetDivider
 import cn.vectory.calwidget.ui.theme.CalSectionCard
 
@@ -74,7 +75,10 @@ internal fun ContactDetailSheet(
     onResolveConflict: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val sheetState = rememberBottomSheetState(
+        initialValue = SheetValue.Hidden,
+        enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+    )
     var showDeleteConfirm by remember { mutableStateOf(false) }
 
     ModalBottomSheet(
@@ -181,7 +185,7 @@ internal fun ContactDetailSheet(
                                     buildDialUriString(phone.value)?.let { uriStr ->
                                         launchSafeAction(
                                             context = context,
-                                            intent = Intent(Intent.ACTION_DIAL, Uri.parse(uriStr)),
+                                            intent = Intent(Intent.ACTION_DIAL, uriStr.toUri()),
                                             fallbackMessage = "未找到可用的拨号应用",
                                         )
                                     }
@@ -198,7 +202,7 @@ internal fun ContactDetailSheet(
                                     buildSmsUriString(phone.value)?.let { uriStr ->
                                         launchSafeAction(
                                             context = context,
-                                            intent = Intent(Intent.ACTION_SENDTO, Uri.parse(uriStr)),
+                                            intent = Intent(Intent.ACTION_SENDTO, uriStr.toUri()),
                                             fallbackMessage = "未找到可用的短信应用",
                                         )
                                     }
@@ -255,7 +259,7 @@ internal fun ContactDetailSheet(
                                     buildMailtoUriString(email.value)?.let { uriStr ->
                                         launchSafeAction(
                                             context = context,
-                                            intent = Intent(Intent.ACTION_SENDTO, Uri.parse(uriStr)),
+                                            intent = Intent(Intent.ACTION_SENDTO, uriStr.toUri()),
                                             fallbackMessage = "未找到可用的邮件应用",
                                         )
                                     }
@@ -311,7 +315,7 @@ internal fun ContactDetailSheet(
                     contact.note?.takeIf { it.isNotBlank() }?.let { note ->
                         if (renderedRows > 0) CalInsetDivider(Modifier.padding(start = 48.dp))
                         DetailInfoRow(
-                            icon = { Icon(Icons.Outlined.Notes, contentDescription = null, modifier = Modifier.size(20.dp)) },
+                            icon = { Icon(Icons.AutoMirrored.Outlined.Notes, contentDescription = null, modifier = Modifier.size(20.dp)) },
                             label = "备注",
                             value = note,
                         )

@@ -429,9 +429,9 @@ class Round30ReviewR2Test {
                 lines[stampIndex] = summary
                 reordered = lines.joinToString("\r\n")
                 assertNotEquals(target.ics, reordered)
-                assertTrue(sameBody(target.ics, reordered!!))
+                assertTrue(sameBody(target.ics, reordered))
                 val originalEtag = target.etag
-                fake.putResource(work, name, reordered!!).etag = originalEtag
+                fake.putResource(work, name, reordered).etag = originalEtag
             }
             null
         }

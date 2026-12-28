@@ -11,6 +11,7 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import cn.vectory.calwidget.R
 
 /**
  * 仅 debug 构建的挂件画廊：用平台 [AppWidgetHost]（与桌面启动器相同的绑定与渲染通道）把 5 个挂件同屏渲染，
@@ -76,9 +77,11 @@ class WidgetGalleryActivity : Activity() {
             widgetIds += id
             gallery.addView(
                 TextView(this).apply {
-                    text = "${index + 1}. ${providerInfo.loadLabel(packageManager)}  id=$id  bound=$bound  " +
-                        "min=${providerInfo.minWidth}x${providerInfo.minHeight}px  resizeMode=${providerInfo.resizeMode} " +
-                        "layout=${providerInfo.initialLayout}"
+                    text = getString(
+                        R.string.widget_gallery_info,
+                        index + 1, providerInfo.loadLabel(packageManager), id, bound,
+                        providerInfo.minWidth, providerInfo.minHeight, providerInfo.resizeMode, providerInfo.initialLayout,
+                    )
                     textSize = 12f
                     setPadding(4, 16, 4, 4)
                 },

@@ -808,7 +808,7 @@ class TodoEditorViewModelTest {
         vm.initialize(null)
         val loaded = awaitState(vm) { it.initialized && !it.loading }
         assertNotNull(loaded.fallbackMessage)
-        assertTrue(loaded.fallbackMessage!!.contains("清单 A") || loaded.fallbackMessage!!.contains("默认"))
+        assertTrue(loaded.fallbackMessage!!.contains("清单 A") || loaded.fallbackMessage.contains("默认"))
         assertEquals("cal-a", loaded.calendarId)
         assertTrue(loaded.targetValid)
         vm.consumeFallback()

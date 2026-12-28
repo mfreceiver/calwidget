@@ -15,14 +15,14 @@
 所有工具链与库版本严格对齐本机 `~/home_projects/dshdroid`（桌面挂件补充对齐 `~/home_projects/miwidget`）：
 
 - **构建工具链**：Gradle `9.9.4` + AGP `9.5.3` + Kotlin `2.5.0` + KSP `2.3.15` + Hilt `2.61`。
-  - `gradle.properties` 显式保留 `android.builtInKotlin=false` 与 `android.newDsl=false`。
-  - Kotlin 编译约束：`jvmToolchain(21)`、`jvmTarget = JvmTarget.JVM_17`、`-Xannotation-default-target=param-property`（KSP2 + Hilt 必需）。
+  - Android 模块使用 AGP 内置 Kotlin 与新 DSL，纯 JVM 模块继续使用 Kotlin JVM 插件。
+  - Kotlin 编译约束：`jvmToolchain(21)`、`jvmTarget = JvmTarget.JVM_17`，沿用 Kotlin 2.5 默认的 `param-property` 注解目标规则。
   - `settings.gradle.kts` 启用 `foojay-resolver-convention` `0.8.0`，纯 JVM 模块通过 `build-logic` 约定插件统一配置。
 - **核心依赖白名单**：
-  - AndroidX：`core-ktx 1.20.0`、`lifecycle 2.11.1`、`activity-compose 1.13.1`、`appcompat 1.7.0`、`core-splashscreen 1.0.1`、`navigation-compose 2.10.2`、`hilt-navigation-compose 1.2.0`
+  - AndroidX：`core-ktx 1.20.0`、`lifecycle 2.11.1`、`activity-compose 1.13.1`、`appcompat 1.8.0`、`core-splashscreen 1.2.0`、`navigation-compose 2.10.2`、`hilt-lifecycle-viewmodel-compose 1.4.0`
   - Compose BOM `2026.12.00`（`ui`、`material3`、`material-icons-extended`、`foundation`）
   - 桌面挂件：原生 `AppWidgetProvider` + `RemoteViews` + `RemoteViewsService`，不引入 Jetpack Glance（0.6.7 移除：`LazyColumn` 走平台 `RemoteCollectionItems` 适配器，HyperOS 桌面不渲染）。
-  - 网络 / 存储 / 后台：`okhttp 4.12.0`、`kotlinx-coroutines 1.11.0`、`kotlinx-serialization-json 1.7.3`、`datastore-preferences 1.3.0`、`work-runtime-ktx 2.10.0`、`security-crypto 1.1.0`
+  - 网络 / 存储 / 后台：`okhttp 4.12.0`、`kotlinx-coroutines 1.11.0`、`kotlinx-serialization-json 1.13.0`、`datastore-preferences 1.3.0`、`work-runtime 2.12.0`、`security-crypto 1.1.0`
   - 数据库策略：对齐 `dshdroid` 的轻量 SQL 接口模式（生产用 `android.database.sqlite.SQLiteOpenHelper`，JVM 单测用 `org.xerial:sqlite-jdbc:3.41.2.2` 跑真实 SQLite），不引入 Room/ORM 重依赖。
   - 测试：`junit 4.13.2`、`kotlinx-coroutines-test 1.11.0`、`mockwebserver 4.12.0`、`okhttp-tls 4.12.0`、`androidx-junit 1.3.0`、`espresso-core 3.7.0`、`androidx-test-runner 1.7.0`
 - **新增第三方依赖**：必须先征得用户确认（尤其是 iCalendar / RRULE 等外部库；现行方案采用纯 Kotlin 自研无损行保留解析/编辑引擎，零外部 iCalendar 依赖）。

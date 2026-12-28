@@ -30,12 +30,13 @@ class AndroidSqlDatabase private constructor(
 
     override fun <T> transaction(block: (SqlTx) -> T): T = lock.withLock {
         val tx = Tx(db)
-        if (depth.get() > 0 || db.inTransaction()) {
-            depth.set(depth.get() + 1)
+        val previousDepth = depth.get() ?: 0
+        if (previousDepth > 0 || db.inTransaction()) {
+            depth.set(previousDepth + 1)
             try {
                 return@withLock block(tx)
             } finally {
-                depth.set(depth.get() - 1)
+                depth.set(previousDepth)
             }
         }
         db.beginTransaction()

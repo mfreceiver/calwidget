@@ -57,7 +57,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.rememberDatePickerState
-import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -125,8 +125,9 @@ internal fun QuickCreateSheet(
     // 但新实例的锚点尚未建立，Material3 不会重新展开，抽屉会停在屏幕外。按 Activity 实例换存储槽，
     // 重建时以全新的隐藏状态重新展开一次（与首次打开一致）。
     val sheet = key(LocalView.current) {
-        rememberModalBottomSheetState(
-            skipPartiallyExpanded = true,
+        rememberBottomSheetState(
+            initialValue = SheetValue.Hidden,
+            enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
             confirmValueChange = { it != SheetValue.Hidden || dismissAllowed },
         )
     }
